@@ -1,0 +1,723 @@
+//! Native AI Beacon & Quota/Token Monitor for Monolith OS (04 AI + 05 TKN).
+//!
+//! Read-only data sources (zero API keys, zero secret access):
+//!   1. `%USERPROFILE%\.t3\userdata\statev2.sqlite` (via native Windows `winsqlite3.dll`, strict read-only)
+//!      — authoritative T3 Code running turns, exact start/completion timestamps, active models, pending approvals/inputs
+//!   2. `%USERPROFILE%\.t3\caches\*.json` — Codex (5H/7D) & Antigravity (4 windows) live quota & reset timers
+//!   3. `%USERPROFILE%\.t3\userdata\usage-summary-cache-v1.json` — 90D/7D/1D tokens, cost, savings, Top 3 models, 30D curve, 98D heatmap
+//!   4. Codex Desktop, CLI and T3 fallback from thread_history_1.sqlite + state_5.sqlite (turn metadata only)
+//!   5. Optional localhost-only HTTP webhook `POST http://127.0.0.1:17440/ai`
+
+use crate::serial_link::LinkSender;
+use monolith_core::wire;
+use std::collections::HashMap;
+use std::ffi::{c_char, c_int, c_void, CString};
+use std::fs;
+use std::io::{Read, Write};
+use std::net::TcpListener;
+use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Mutex, OnceLock};
+use std::thread;
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
+
+// Fixed wire order: beacon, six quotas, three usage periods, three models and history.
+pub const FRAME_COUNT: usize = 14;
+const HEARTBEAT: Duration = Duration::from_secs(5);
+const SOURCE_GRACE: Duration = Duration::from_secs(15);
+const AI_STATE_STANDBY: u8 = 0;
+const AI_STATE_WORKING: u8 = 1;
+const AI_STATE_READY: u8 = 2;
+const AI_STATE_ATTN: u8 = 3;
+
+const PROV_CODEX: u8 = 0;
+const PROV_AGY: u8 = 1;
+
+mod json;
+use json::*;
+
+mod dates;
+use dates::*;
+
+fn sanitize_field(s: &str, max_len: usize) -> String {
+    s.chars()
+        .filter(|c| c.is_ascii_graphic() || *c == ' ')
+        .map(|c| match c {
+            ',' | '|' | '*' | '$' | '\r' | '\n' => ' ',
+            _ => c.to_ascii_uppercase(),
+        })
+        .take(max_len)
+        .collect::<String>()
+        .trim()
+        .to_string()
+}
+
+fn b36_char(v: u8) -> char {
+    let v = v.min(35);
+    if v < 10 {
+        (b'0' + v) as char
+    } else {
+        (b'A' + (v - 10)) as char
+    }
+}
+
+// ---------------- Data Collector & State ----------------
+
+#[derive(Clone, Default)]
+struct WebhookOverride {
+    state: Option<u8>,
+    headline: Option<String>,
+    agent: Option<String>,
+    until: Option<Instant>,
+}
+
+#[derive(Default)]
+struct SharedAiControl {
+    acked: bool,
+    force_resync: bool,
+    webhook: WebhookOverride,
+}
+
+#[derive(Clone)]
+pub struct AiMonitorHandle {
+    ctrl: Arc<Mutex<SharedAiControl>>,
+}
+
+fn apply_control_action(c: &mut SharedAiControl, act: &str) -> bool {
+    if !is_ai_action(act) {
+        return false;
+    }
+    c.acked = true;
+    if c.webhook.state != Some(AI_STATE_WORKING) {
+        c.webhook = WebhookOverride::default();
+    }
+    c.force_resync = true;
+    true
+}
+
+impl AiMonitorHandle {
+    pub fn handle_action(&self, act: &str) -> bool {
+        let handled = {
+            let mut c = self.ctrl.lock().unwrap_or_else(|e| e.into_inner());
+            apply_control_action(&mut c, act)
+        };
+        if handled && act == "AI_FOCUS_T3" {
+            focus_t3_window();
+        }
+        handled
+    }
+
+    pub fn request_resync(&self) {
+        let mut c = self.ctrl.lock().unwrap_or_else(|e| e.into_inner());
+        c.force_resync = true;
+    }
+}
+
+pub fn is_ai_action(act: &str) -> bool {
+    matches!(act, "AI_FOCUS_T3" | "AI_ACK")
+}
+
+/// Read the same sources as the monitor, without starting any services or logging thread contents.
+pub fn diagnose() -> bool {
+    let Some(home) = user_home() else {
+        return false;
+    };
+    let now = today_epoch();
+    let t3 = read_t3_db_snapshot(&home, now);
+    let native = read_native_codex(&home, now);
+    let readable = native.is_some() || t3.codex.is_some() || t3.valid;
+    let count =
+        |v: Option<&CodexTurns>| v.map_or_else(|| "unavailable".into(), |r| r.running.to_string());
+    println!(
+        "native={} mirror={} t3_codex={} t3_gemini={} t3_auxiliary_ok={}",
+        count(native.as_ref().map(|n| &n.standalone)),
+        count(native.as_ref().map(|n| &n.t3_fallback)),
+        count(t3.codex.as_ref()),
+        t3.agy_running_cnt,
+        t3.valid
+    );
+    let combined = effective_codex(&native.unwrap_or_default(), &t3);
+    println!(
+        "codex_active={} pending={} quota_windows={} tokens_available={}",
+        combined.running,
+        t3.pending_req_kind.is_some(),
+        scan_quotas(&home, now)
+            .iter()
+            .filter(|q| q.rem_pct >= 0)
+            .count(),
+        scan_usage_summary(&home).is_some()
+    );
+    readable
+}
+
+fn effective_codex(native: &NativeCodex, t3: &T3Snapshot) -> CodexTurns {
+    native
+        .standalone
+        .combined(t3.codex.as_ref().unwrap_or(&native.t3_fallback))
+}
+
+fn user_home() -> Option<PathBuf> {
+    std::env::var_os("USERPROFILE").map(PathBuf::from)
+}
+
+mod quota;
+use quota::*;
+
+mod usage;
+use usage::*;
+
+mod activity;
+use activity::*;
+
+#[derive(Default)]
+struct Source<T> {
+    value: T,
+    success: Option<Instant>,
+}
+
+impl<T: Default> Source<T> {
+    fn record(&mut self, now: Instant, value: Option<T>) {
+        if let Some(value) = value {
+            self.value = value;
+            self.success = Some(now);
+        } else if self
+            .success
+            .is_some_and(|t| now.duration_since(t) >= SOURCE_GRACE)
+        {
+            self.value = T::default();
+            self.success = None;
+        }
+    }
+}
+
+fn resolve_beacon_display(
+    cached_db: &T3Snapshot,
+    cdx: &CodexTurns,
+    lanes: (u8, u8),
+    low_quota: bool,
+    acked: bool,
+    hook: &WebhookOverride,
+    native_ok: bool,
+) -> (u8, u8, u8, bool, String) {
+    let (mut agy_st, mut cdx_st) = lanes;
+    let t3_ok = cached_db.valid;
+    let hook_st = hook.state;
+    if let Some(hs) = hook_st {
+        match hook.agent.as_deref() {
+            Some("codex") if cdx.running == 0 => cdx_st = hs,
+            Some("antigravity" | "gemini") if cached_db.agy_running_cnt == 0 => agy_st = hs,
+            _ => {}
+        }
+    }
+
+    let agy_working = agy_st == AI_STATE_WORKING;
+    let cdx_working = cdx_st == AI_STATE_WORKING;
+    let any_working = agy_working || cdx_working || hook_st == Some(AI_STATE_WORKING);
+
+    let has_pending_req = cached_db.pending_req_kind.is_some();
+    let beacon_state = if let Some(hs) = hook_st {
+        hs
+    } else if has_pending_req && !acked {
+        AI_STATE_ATTN
+    } else if any_working {
+        AI_STATE_WORKING
+    } else if !acked && (agy_st == AI_STATE_ATTN || cdx_st == AI_STATE_ATTN) {
+        AI_STATE_ATTN
+    } else if !acked && (agy_st == AI_STATE_READY || cdx_st == AI_STATE_READY) {
+        AI_STATE_READY
+    } else if !acked && low_quota {
+        AI_STATE_ATTN
+    } else {
+        AI_STATE_STANDBY
+    };
+
+    if acked {
+        if agy_st == AI_STATE_READY || agy_st == AI_STATE_ATTN {
+            agy_st = AI_STATE_STANDBY;
+        }
+        if cdx_st == AI_STATE_READY || cdx_st == AI_STATE_ATTN {
+            cdx_st = AI_STATE_STANDBY;
+        }
+    }
+
+    let headline = hook.headline.clone().unwrap_or_else(|| match beacon_state {
+        AI_STATE_WORKING => {
+            if agy_working && cdx_working {
+                "AGY + CODEX RUNNING".into()
+            } else if agy_working {
+                if cached_db.agy_running_cnt > 1 {
+                    format!("ANTIGRAVITY x{} RUNNING", cached_db.agy_running_cnt)
+                } else {
+                    "ANTIGRAVITY RUNNING".into()
+                }
+            } else if cdx.running > 1 {
+                format!("CODEX x{} RUNNING", cdx.running)
+            } else if cdx_working {
+                "CODEX RUNNING".into()
+            } else {
+                "AI RUNNING".into()
+            }
+        }
+        AI_STATE_READY => "TASK READY • TAP TO FOCUS".into(),
+        AI_STATE_ATTN => {
+            if let Some(ref kind) = cached_db.pending_req_kind {
+                if kind.contains("approval") {
+                    "APPROVAL REQUIRED • T3".into()
+                } else {
+                    "WAITING FOR YOUR INPUT".into()
+                }
+            } else if hook_st == Some(AI_STATE_ATTN) {
+                "ATTENTION REQUIRED".into()
+            } else if agy_st == AI_STATE_ATTN || cdx_st == AI_STATE_ATTN {
+                "RUN FAILED • CHECK APP".into()
+            } else {
+                "LOW 5H QUOTA WARNING".into()
+            }
+        }
+        _ if !native_ok && !t3_ok => "SOURCES OFFLINE".into(),
+        _ if !native_ok && cached_db.codex.is_none() => "CODEX DATA UNAVAILABLE".into(),
+        _ if !t3_ok => "T3 DATA UNAVAILABLE".into(),
+        _ => "AI STANDBY".into(),
+    });
+
+    (beacon_state, agy_st, cdx_st, any_working, headline)
+}
+
+fn should_poll_t3_db(
+    last_db_sig: Option<&(FileSig, FileSig)>,
+    sig: &(FileSig, FileSig),
+    native_t3_running: u8,
+    t3: &T3Snapshot,
+    elapsed_since_poll: Duration,
+) -> bool {
+    last_db_sig != Some(sig)
+        || native_t3_running > 0
+        || t3.codex.as_ref().is_some_and(|c| c.running > 0)
+        || t3.agy_running_cnt > 0
+        || t3.pending_req_kind.is_some()
+        || elapsed_since_poll >= HEARTBEAT
+}
+
+fn lane_state(running: bool, failed: bool, done: Option<i64>, now: i64) -> (u8, u32) {
+    if running {
+        return (AI_STATE_WORKING, 0);
+    }
+    let age = done
+        .map(|ep| (now - ep).clamp(0, 604800) as u32)
+        .unwrap_or(604800);
+    let state = if age > 180 {
+        AI_STATE_STANDBY
+    } else if failed {
+        AI_STATE_ATTN
+    } else {
+        AI_STATE_READY
+    };
+    (state, age)
+}
+
+fn focus_t3_window() {
+    use windows_sys::Win32::Foundation::{BOOL, HWND, LPARAM};
+    use windows_sys::Win32::UI::WindowsAndMessaging::{
+        EnumWindows, GetWindowTextW, IsIconic, IsWindowVisible, SetForegroundWindow, ShowWindow,
+        SW_RESTORE, SW_SHOW,
+    };
+
+    unsafe extern "system" fn enum_cb(hwnd: HWND, lparam: LPARAM) -> BOOL {
+        if IsWindowVisible(hwnd) == 0 {
+            return 1;
+        }
+        let mut buf = [0u16; 256];
+        let len = GetWindowTextW(hwnd, buf.as_mut_ptr(), buf.len() as i32);
+        if len > 0 {
+            let title = String::from_utf16_lossy(&buf[..len as usize]).to_ascii_lowercase();
+            if title.contains("t3 code") || title.contains("antigravity") {
+                let target = lparam as *mut HWND;
+                *target = hwnd;
+                return 0; // stop
+            }
+        }
+        1
+    }
+
+    unsafe {
+        let mut found: HWND = std::ptr::null_mut();
+        EnumWindows(Some(enum_cb), (&mut found as *mut HWND) as LPARAM);
+        if !found.is_null() {
+            if IsIconic(found) != 0 {
+                ShowWindow(found, SW_RESTORE);
+            } else {
+                ShowWindow(found, SW_SHOW);
+            }
+            SetForegroundWindow(found);
+        }
+    }
+}
+
+mod webhook;
+use webhook::*;
+
+pub fn start(
+    sender: LinkSender,
+    stop: Arc<AtomicBool>,
+    view: Arc<Mutex<crate::application::SharedState>>,
+) -> AiMonitorHandle {
+    let ctrl = Arc::new(Mutex::new(SharedAiControl {
+        acked: false,
+        force_resync: true,
+        webhook: WebhookOverride::default(),
+    }));
+    let handle = AiMonitorHandle {
+        ctrl: Arc::clone(&ctrl),
+    };
+    spawn_webhook_server(Arc::clone(&ctrl), Arc::clone(&stop));
+
+    thread::spawn(move || {
+        if let Some(home) = user_home() {
+            run_monitor(&home, &stop, &ctrl, &view, |batch| sender.publish_ai(batch));
+        }
+    });
+    handle
+}
+
+fn run_monitor(
+    home: &Path,
+    stop: &AtomicBool,
+    ctrl: &Mutex<SharedAiControl>,
+    view: &Mutex<crate::application::SharedState>,
+    mut publish: impl FnMut(Vec<(usize, wire::Command)>),
+) {
+    let mut last_frames: Vec<wire::Command> = Vec::new();
+    // Fixture tests must never replace an interactive desktop's feed.
+    let feed = (!cfg!(test))
+        .then(monolith_bridge::ActivityFeed::start)
+        .flatten();
+    let mut last_heavy_scan = Instant::now() - Duration::from_secs(60);
+    let mut cached_quotas = [
+        QuotaRow::default(),
+        QuotaRow::default(),
+        QuotaRow::default(),
+        QuotaRow::default(),
+        QuotaRow::default(),
+        QuotaRow::default(),
+    ];
+    let mut cached_usage = UsageDigest::default();
+    let mut native = Source::<NativeCodex>::default();
+    let mut t3 = Source::<T3Snapshot>::default();
+    let mut last_db_sig = None;
+    let mut last_db_poll = Instant::now() - HEARTBEAT;
+    let mut last_heartbeat = last_db_poll;
+    let mut last_full = Instant::now() - Duration::from_secs(60);
+    let mut usage_sig = None;
+    let mut fallback_work_since: Option<Instant> = None;
+    let mut prev_working = false;
+    let mut last_seen_done_ep: i64 = 0;
+    let mut last_seen_req_ep: i64 = 0;
+
+    while !stop.load(Ordering::Acquire) {
+        let now_inst = Instant::now();
+        let now_epoch = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .map(|d| d.as_secs() as i64)
+            .unwrap_or(0);
+
+        let need_heavy = now_inst.duration_since(last_heavy_scan) >= Duration::from_secs(5);
+        if need_heavy {
+            last_heavy_scan = now_inst;
+            cached_quotas = scan_quotas(home, now_epoch);
+            let key = (
+                file_sig(&monolith_ai::t3(home).join("userdata/usage-summary-cache-v1.json")),
+                local_today_days(),
+            );
+            if usage_sig.as_ref() != Some(&key) {
+                cached_usage = scan_usage_summary(home).unwrap_or_default();
+                usage_sig = Some(key);
+            } else if cached_usage.expires_at != 0 && now_epoch > cached_usage.expires_at {
+                cached_usage = UsageDigest::default();
+            }
+        }
+
+        // WAL timestamps can be delayed on Windows while the writer keeps
+        // a handle open. Poll actual turn state independently of file dates.
+        native.record(now_inst, read_native_codex(home, now_epoch));
+        let sig = t3_db_signature(home);
+        if should_poll_t3_db(
+            last_db_sig.as_ref(),
+            &sig,
+            native.value.t3_fallback.running,
+            &t3.value,
+            now_inst.duration_since(last_db_poll),
+        ) {
+            let snapshot = read_t3_db_snapshot(home, now_epoch);
+            // A schema change in Gemini or approvals must not suppress a valid Codex projection.
+            let valid = snapshot.valid || snapshot.codex.is_some();
+            t3.record(now_inst, valid.then_some(snapshot));
+            if valid {
+                last_db_sig = Some(sig);
+            }
+            last_db_poll = now_inst;
+        }
+        let cached_db = &t3.value;
+        // T3 writes the same run to both databases. Never add its
+        // native mirror to a successful T3 projection.
+        let cdx = effective_codex(&native.value, cached_db);
+        let agy_working = cached_db.agy_running_cnt > 0;
+        let cdx_working = cdx.running > 0;
+        let db_start_ep = cached_db
+            .agy_started_epoch
+            .into_iter()
+            .chain(cdx.started)
+            .min();
+        let (agy_st, agy_age) = lane_state(
+            agy_working,
+            cached_db.agy_last_failed,
+            cached_db.agy_last_done_epoch,
+            now_epoch,
+        );
+        let (cdx_st, cdx_age) = lane_state(cdx_working, cdx.failed, cdx.last_result, now_epoch);
+
+        let low_quota = cached_quotas[0].rem_pct >= 0 && cached_quotas[0].rem_pct <= 15
+            || cached_quotas[2].rem_pct >= 0 && cached_quotas[2].rem_pct <= 15;
+
+        let latest_done_ep = cached_db
+            .agy_last_done_epoch
+            .unwrap_or(0)
+            .max(cdx.last_result.unwrap_or(0));
+        let cur_req_ep = cached_db.pending_req_epoch.unwrap_or(0);
+        let any_working_raw = agy_working || cdx_working;
+        let new_event = (any_working_raw && !prev_working)
+            || latest_done_ep > last_seen_done_ep
+            || (cur_req_ep > last_seen_req_ep && cur_req_ep > 0);
+        if latest_done_ep > last_seen_done_ep {
+            last_seen_done_ep = latest_done_ep;
+        }
+        if cur_req_ep > last_seen_req_ep {
+            last_seen_req_ep = cur_req_ep;
+        }
+
+        let (acked, force, hook) = {
+            let mut c = ctrl.lock().unwrap_or_else(|e| e.into_inner());
+            if c.webhook.until.map_or(false, |u| now_inst > u) {
+                c.webhook = WebhookOverride::default();
+            }
+            let f = std::mem::take(&mut c.force_resync);
+            if new_event {
+                c.acked = false;
+            }
+            (c.acked, f, c.webhook.clone())
+        };
+
+        let (beacon_state, agy_st, cdx_st, any_working, headline) = resolve_beacon_display(
+            cached_db,
+            &cdx,
+            (agy_st, cdx_st),
+            low_quota,
+            acked,
+            &hook,
+            native.success.is_some(),
+        );
+        // A webhook can be the only signal for a lane. Never count a T3 mirror twice.
+        let active_cnt = cached_db
+            .agy_running_cnt
+            .max(u8::from(agy_st == AI_STATE_WORKING))
+            .saturating_add(cdx.running.max(u8::from(cdx_st == AI_STATE_WORKING)))
+            .max(u8::from(any_working));
+        if any_working {
+            if !prev_working {
+                fallback_work_since = Some(now_inst);
+            }
+        } else {
+            fallback_work_since = None;
+        }
+        prev_working = any_working;
+        let run_sec = if any_working {
+            if let Some(ep) = db_start_ep {
+                (now_epoch - ep).max(0).min(86_400) as u32
+            } else {
+                fallback_work_since
+                    .map(|s| s.elapsed().as_secs() as u32)
+                    .unwrap_or(0)
+            }
+        } else {
+            0
+        };
+
+        let agy_model_name = cached_db
+            .agy_live_model
+            .as_deref()
+            .unwrap_or(&cached_usage.latest_agy_model);
+        let cdx_model_name = cdx
+            .model
+            .as_deref()
+            .unwrap_or(&cached_usage.latest_cdx_model);
+
+        let agy_model_name = if agy_model_name.is_empty() {
+            "--"
+        } else {
+            agy_model_name
+        };
+        let cdx_model_name = if cdx_model_name.is_empty() {
+            "--"
+        } else {
+            cdx_model_name
+        };
+        let mut frames = Vec::with_capacity(FRAME_COUNT);
+        let today_p = &cached_usage.periods[2];
+        let usage = if cached_usage.expires_at == 0 {
+            "暂无用量数据".into()
+        } else {
+            format!(
+                "{} tokens    /    {} 次会话    /    USD {:.2}",
+                today_p.total_tokens,
+                today_p.sessions,
+                today_p.cost_cents as f64 / 100.
+            )
+        };
+        if let Some(feed) = &feed {
+            feed.publish(monolith_bridge::Activity {
+                active: active_cnt,
+                seconds: run_sec,
+                attention: beacon_state == AI_STATE_ATTN,
+                tokens: (cached_usage.expires_at > now_epoch).then_some(today_p.total_tokens),
+            });
+        }
+        let rows: Arc<[String]> = vec![
+            headline.to_string(),
+            format!("{}    /    {} s", active_cnt, run_sec),
+            agy_model_name.to_string(),
+            cdx_model_name.to_string(),
+            usage,
+            cached_quotas
+                .iter()
+                .map(|q| format!("{} {}%", q.label, q.rem_pct))
+                .collect::<Vec<_>>()
+                .join("    "),
+        ]
+        .into();
+        {
+            let mut st = view.lock().unwrap_or_else(|e| e.into_inner());
+            st.ai_running = any_working;
+            st.ai_rows = rows;
+        }
+        frames.push(wire::Command::AiBeacon {
+            state: beacon_state,
+            active: active_cnt,
+            run_sec,
+            agy_state: agy_st,
+            agy_age: if hook
+                .agent
+                .as_deref()
+                .is_some_and(|a| matches!(a, "gemini" | "antigravity"))
+            {
+                0
+            } else {
+                agy_age
+            },
+            cdx_state: cdx_st,
+            cdx_age: if hook.agent.as_deref() == Some("codex") {
+                0
+            } else {
+                cdx_age
+            },
+            today_k: today_p.total_tokens / 1000,
+            cost_cents: today_p.cost_cents,
+            agy_model: agy_model_name.to_string(),
+            cdx_model: cdx_model_name.to_string(),
+            headline: headline.clone(),
+        });
+
+        for (idx, q) in cached_quotas.iter().enumerate() {
+            frames.push(wire::Command::AiQuota {
+                slot: idx as u8,
+                provider: q.provider,
+                rem_pct: q.rem_pct,
+                pace_pct: q.pace_pct,
+                reset_str: q.reset_str.clone(),
+                label: q.label.clone(),
+            });
+        }
+
+        for (pi, p) in cached_usage.periods.iter().enumerate() {
+            let data = (cached_usage.expires_at != 0).then(|| wire::AiUsageData {
+                total_k: p.total_tokens / 1000,
+                agy_k: p.agy_tokens / 1000,
+                cdx_k: p.codex_tokens / 1000,
+                in_k: p.input_tokens / 1000,
+                cache_k: p.cache_tokens / 1000,
+                out_k: p.output_tokens / 1000,
+                sessions: p.sessions,
+                cost_cents: p.cost_cents,
+                saved_cents: p.saved_cents,
+            });
+            frames.push(wire::Command::AiUsage {
+                period: pi as u8,
+                data,
+            });
+        }
+
+        for idx in 0..3 {
+            if let Some((prov, tk, cost, pct, name)) = cached_usage.models.get(idx) {
+                frames.push(wire::Command::AiModel {
+                    idx: idx as u8,
+                    provider: *prov,
+                    tok_k: tk / 1000,
+                    cost_cents: *cost,
+                    pct: *pct,
+                    name: name.clone(),
+                });
+            } else {
+                frames.push(wire::Command::AiModel {
+                    idx: idx as u8,
+                    provider: 0,
+                    tok_k: 0,
+                    cost_cents: 0,
+                    pct: 0,
+                    name: "--".into(),
+                });
+            }
+        }
+
+        if cached_usage.curve_agy.len() == 30 && cached_usage.heat_98.len() == 98 {
+            frames.push(wire::Command::AiHist(Some(wire::AiHistData {
+                curve_agy: cached_usage.curve_agy.clone(),
+                curve_cdx: cached_usage.curve_cdx.clone(),
+                heat_98: cached_usage.heat_98.clone(),
+                months: cached_usage.months.clone(),
+            })));
+        } else {
+            frames.push(wire::Command::AiHist(None));
+        }
+
+        debug_assert_eq!(frames.len(), FRAME_COUNT);
+        let full = force || now_inst.duration_since(last_full) >= Duration::from_secs(60);
+        let beat = now_inst.duration_since(last_heartbeat) >= HEARTBEAT;
+        let batch: Vec<_> = frames
+            .iter()
+            .enumerate()
+            .filter(|(i, s)| full || (*i == 0 && beat) || last_frames.get(*i) != Some(*s))
+            .map(|(i, s)| (i, s.clone()))
+            .collect();
+        if !batch.is_empty() {
+            publish(batch);
+        }
+        if full {
+            last_full = now_inst;
+        }
+        if beat || full {
+            last_heartbeat = now_inst;
+        }
+        last_frames = frames;
+
+        for _ in 0..10 {
+            if stop.load(Ordering::Acquire) {
+                break;
+            }
+            if ctrl.lock().map(|c| c.force_resync).unwrap_or(false) {
+                break;
+            }
+            thread::sleep(Duration::from_millis(100));
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests;

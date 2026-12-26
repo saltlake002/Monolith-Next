@@ -1,0 +1,327 @@
+{
+  "version": 5,
+  "max_payload": 1036,
+  "limits": {
+    "brightness_max": 100,
+    "mode_max": 4,
+    "face_max": 3,
+    "alert_min": 60,
+    "alert_max": 100,
+    "audio_bands": 32,
+    "audio_band_max": 35,
+    "audio_level_max": 100,
+    "ai_quota_slots": 6,
+    "ai_period_count": 3,
+    "ai_model_slots": 3,
+    "ai_curve_days": 30,
+    "ai_heat_days": 98,
+    "gallery_slots": 10,
+    "gallery_clock_slot": 254,
+    "gallery_clip_slot": 255,
+    "gallery_chunk_bytes": 4096,
+    "ota_chunk_bytes": 4096,
+    "action_max_len": 64,
+    "sha256_hex_len": 64
+  },
+  "messages": {
+    "Heartbeat": [
+      0,
+      1,
+      {}
+    ],
+    "Scene": [
+      1,
+      2,
+      {
+        "preferred": "u8",
+        "mode": "u8",
+        "face": "u8",
+        "dim": "u8"
+      }
+    ],
+    "Telemetry": [
+      2,
+      3,
+      {
+        "valid": "u16",
+        "cpu_usage": "f32",
+        "cpu_temp": "f32",
+        "cpu_clock_mhz": "f32",
+        "cpu_power_w": "f32",
+        "gpu_usage": "f32",
+        "gpu_temp": "f32",
+        "gpu_clock_mhz": "f32",
+        "gpu_power_w": "f32",
+        "vram_used_gb": "f32",
+        "vram_total_gb": "f32",
+        "ram_used_gb": "f32",
+        "ram_total_gb": "f32",
+        "fps": "f32",
+        "fps_1p_low": "f32"
+      }
+    ],
+    "Artwork": [
+      4,
+      4,
+      {
+        "total": "u32",
+        "offset": "u32",
+        "width": "u16",
+        "height": "u16",
+        "data": "bytes"
+      }
+    ]
+  },
+  "commands": {
+    "TIME": {
+      "channel": 0,
+      "kind": 32,
+      "fields": ["u16:year", "u8:mon", "u8:day", "u8:hour", "u8:min", "u8:sec", "u8:wday"]
+    },
+    "B": {
+      "channel": 1,
+      "kind": 33,
+      "fields": ["u8:0..=100"]
+    },
+    "C": {
+      "channel": 1,
+      "kind": 34,
+      "fields": ["hex6:rgb", "u8:60..=100", "u8:60..=100"]
+    },
+    "N": {
+      "channel": 1,
+      "kind": 35,
+      "fields": ["str:cpu_short", "str:cpu_full", "str:gpu_short", "str:gpu_full"]
+    },
+    "S": {
+      "channel": 1,
+      "kind": 36,
+      "fields": ["enum:SLEEP|WAKE|ROT|LIGHT|LOCK", "opt:u8:0..=1"]
+    },
+    "DIM": {
+      "channel": 1,
+      "kind": 37,
+      "fields": ["u8:0..=1"]
+    },
+    "P": {
+      "channel": 1,
+      "kind": 38,
+      "fields": ["u8:0..=3"]
+    },
+    "MODE": {
+      "channel": 1,
+      "kind": 39,
+      "fields": ["u8:0..=4"]
+    },
+    "A": {
+      "channel": 3,
+      "kind": 40,
+      "fields": ["b36[32]:bands", "u8:0..=100", "u8:0..=100", "u8:0..=100", "u8:0..=1"]
+    },
+    "MEDIA": {
+      "channel": 4,
+      "kind": 41,
+      "fields": ["u8:0..=1", "u32:pos_sec", "u32:dur_sec", "pipe3:title|artist|source"]
+    },
+    "ART_CLR": {
+      "channel": 4,
+      "kind": 42,
+      "fields": []
+    },
+    "NP_CLR": {
+      "channel": 4,
+      "kind": 43,
+      "fields": []
+    },
+    "AI_BEACON": {
+      "channel": 5,
+      "kind": 44,
+      "fields": ["u8:state", "u8:active", "u32:run_s", "u8:agy_st", "u32:agy_age", "u8:cdx_st", "u32:cdx_age", "u64:today_k", "u32:cost_c", "pipe3:agy_m|cdx_m|head"]
+    },
+    "AI_QUOTA": {
+      "channel": 5,
+      "kind": 45,
+      "fields": ["u8:0..6", "u8:provider", "i8:rem_pct", "i8:pace_pct", "str:reset", "str:label"]
+    },
+    "AI_USAGE": {
+      "channel": 5,
+      "kind": 46,
+      "fields": ["u8:0..3", "na_or:u64:total_k,u64:agy_k,u64:cdx_k,u64:in_k,u64:cache_k,u64:out_k,u32:sessions,u32:cost_c,u32:saved_c"]
+    },
+    "AI_MODEL": {
+      "channel": 5,
+      "kind": 47,
+      "fields": ["u8:0..3", "u8:provider", "u64:tok_k", "u32:cost_c", "u8:pct", "str:name"]
+    },
+    "AI_HIST": {
+      "channel": 5,
+      "kind": 48,
+      "fields": ["na_or:b36[30]:agy,b36[30]:cdx,heat[98],str:m0,str:m1,str:m2,str:m3"]
+    },
+    "GAL_LIST": {
+      "channel": 6,
+      "kind": 49,
+      "fields": []
+    },
+    "GAL_CLEAR": {
+      "channel": 6,
+      "kind": 50,
+      "fields": []
+    },
+    "GAL_DEL": {
+      "channel": 6,
+      "kind": 51,
+      "fields": ["u8:0..10"]
+    },
+    "CLIP_DEL": {
+      "channel": 6,
+      "kind": 52,
+      "fields": []
+    },
+    "GAL_PUT": {
+      "channel": 6,
+      "kind": 53,
+      "fields": ["u8:0..10", "u32:>0", "hex64:sha256"]
+    },
+    "CLIP_PUT": {
+      "channel": 6,
+      "kind": 54,
+      "fields": ["u32:>0", "hex64:sha256"]
+    },
+    "GAL_SHOW": {
+      "channel": 6,
+      "kind": 57,
+      "fields": ["u8:slot"]
+    },
+    "OTA_BEGIN": {
+      "channel": 7,
+      "kind": 55,
+      "fields": ["u32:>0", "hex64:sha256"]
+    },
+    "PERF": {
+      "channel": 8,
+      "kind": 56,
+      "fields": []
+    }
+  },
+  "events": {
+    "APPLIED": {
+      "channel": 1,
+      "kind": 128,
+      "fields": ["u32:seq", "u8:0..=4", "u8:0..=4", "u8:0..=3", "u8:0..=1"]
+    },
+    "ACT": {
+      "channel": 1,
+      "kind": 129,
+      "fields": ["str:1..=64", "opt:str:arg"]
+    },
+    "STATE": {
+      "channel": 1,
+      "kind": 130,
+      "fields": ["u8:0..=3", "u8:0..=100", "u8:0..=1", "u8:0..=1", "opt:u8:0..=4"]
+    },
+    "ASSET_OK": {
+      "channel": 4,
+      "kind": 131,
+      "fields": ["u32:seq"]
+    },
+    "ART_OK": {
+      "channel": 4,
+      "kind": 132,
+      "fields": []
+    },
+    "ART_ERR": {
+      "channel": 4,
+      "kind": 133,
+      "fields": []
+    },
+    "NP_OK": {
+      "channel": 4,
+      "kind": 134,
+      "fields": []
+    },
+    "NP_ERR": {
+      "channel": 4,
+      "kind": 135,
+      "fields": []
+    },
+    "GAL_LIST": {
+      "channel": 6,
+      "kind": 136,
+      "fields": ["u16:0..1024", "u8:0..=1"]
+    },
+    "GAL_CLEARED": {
+      "channel": 6,
+      "kind": 137,
+      "fields": []
+    },
+    "GAL_DELETED": {
+      "channel": 6,
+      "kind": 138,
+      "fields": []
+    },
+    "GAL_ERR": {
+      "channel": 6,
+      "kind": 139,
+      "fields": ["str:reason"]
+    },
+    "GAL_READY": {
+      "channel": 6,
+      "kind": 140,
+      "fields": ["u32:chunk_bytes", "u8:slot"]
+    },
+    "GAL_ACK": {
+      "channel": 6,
+      "kind": 141,
+      "fields": ["u32:offset"]
+    },
+    "GAL_OK": {
+      "channel": 6,
+      "kind": 142,
+      "fields": ["u8:slot", "u8:count"]
+    },
+    "OTA_READY": {
+      "channel": 7,
+      "kind": 143,
+      "fields": ["u32:chunk_bytes", "str:slot"]
+    },
+    "OTA_ACK": {
+      "channel": 7,
+      "kind": 144,
+      "fields": ["u32:offset"]
+    },
+    "OTA_OK": {
+      "channel": 7,
+      "kind": 145,
+      "fields": ["str:slot"]
+    },
+    "OTA_ERR": {
+      "channel": 7,
+      "kind": 146,
+      "fields": ["str:reason"]
+    },
+    "PERF": {
+      "channel": 8,
+      "kind": 147,
+      "fields": ["var:str:kv"]
+    }
+  },
+  "streams": {
+    "GALLERY_DATA": [
+      6,
+      5
+    ],
+    "OTA_DATA": [
+      7,
+      6
+    ],
+    "PREVIEW_REQUEST": [
+      8,
+      7
+    ],
+    "PREVIEW_ROWS": [
+      8,
+      8
+    ]
+  }
+}
