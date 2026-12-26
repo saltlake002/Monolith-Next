@@ -152,6 +152,7 @@ pub struct General {
 pub struct Look {
     pub theme: Theme,
     pub glass: Glass,
+    pub sync_display: bool,
     /// 0.3 (clear) – 0.95 (nearly solid).
     pub tint: f32,
     /// `#rrggbb`; empty follows the wallpaper.
@@ -306,6 +307,7 @@ impl Default for Look {
         Self {
             theme: Theme::Auto,
             glass: Glass::Live,
+            sync_display: false,
             tint: 0.62,
             accent: String::new(),
             font: String::new(),

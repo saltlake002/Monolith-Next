@@ -53,23 +53,13 @@ pub(super) fn scan_quotas(home: &Path, now_epoch: i64) -> [QuotaRow; 6] {
             ..Default::default()
         },
     ];
-    let Ok(entries) = fs::read_dir(monolith_ai::t3(home).join("caches")) else {
+    let Some(accounts) = monolith_ai::quotas(&monolith_ai::t3(home)) else {
         return out;
     };
     // Pick a whole account per device lane. Never mix one account's weekly
     // window into another account's session when a window disappears.
     let mut best = [None, None];
-    for path in entries
-        .flatten()
-        .map(|e| e.path())
-        .filter(|p| p.extension().is_some_and(|e| e == "json"))
-    {
-        let Some(q) = fs::read_to_string(path)
-            .ok()
-            .and_then(|s| monolith_ai::quota(&s))
-        else {
-            continue;
-        };
+    for q in accounts {
         let lane = match q.driver.as_str() {
             "codex" => 0,
             "antigravity" => 1,

@@ -398,13 +398,6 @@ pub struct Found {
     pub own: Vec<usize>,
 }
 
-/// Where T3 Code keeps the state of its providers, one file for each.
-fn t3_files() -> Option<Vec<PathBuf>> {
-    let dir = std::fs::read_dir(os::agents::root()?.join("caches")).ok()?;
-    let mut v: Vec<_> = dir.flatten().map(|e| e.path()).filter(|p| p.extension().is_some_and(|e| e == "json")).collect();
-    v.sort();
-    Some(v)
-}
 pub fn agents(link: &Link) {
     let link = link.clone();
     thread("agents", move || {
@@ -421,12 +414,13 @@ pub fn limits(link: &Link, cfg: &smooth_core::config::Ai) {
         if cfg.codex {
             all.extend(codex());
         }
-        let files = t3_files();
-        let mut t3: Vec<Plan> = files.iter().flatten().filter_map(|f| usage::t3(&std::fs::read_to_string(f).ok()?)).collect();
+        let accounts = os::agents::root().and_then(|root| monolith_ai::quotas(&root));
+        let available = accounts.is_some();
+        let mut t3: Vec<Plan> = accounts.into_iter().flatten().filter_map(usage::from_quota).collect();
         // It reads all accounts together, so one that stayed behind was removed there.
         let newest = t3.iter().map(|p| p.seen).max().unwrap_or(0);
         t3.retain(|p| p.seen > newest - 86400);
-        let mut found = Found { t3: files.map(|_| t3.len()), own: vec![] };
+        let mut found = Found { t3: available.then_some(t3.len()), own: vec![] };
         if cfg.t3 {
             all.extend(t3);
         }

@@ -1,53 +1,49 @@
 # Monolith Desktop
 
-一个 Windows 11 x64 桌面和一块 ESP32-P4 机箱副屏。两个前端可以独立运行，连接后共享硬件数据、AI 活动摘要与音频频谱。本仓库自带源码、依赖锁和设备协议，不需要在旁边放原仓库。
+Windows 11 x64 桌面与 ESP32-P4 机箱副屏共用一个入口 [Monolith.exe](dist/Monolith.exe)。主界面沿用 Smooth 的 Windows Composition 实时玻璃、动态取色、弹簧动画和多屏布局。Windows 关闭透明效果时会使用实色背景。
 
-## 从哪里开始
+## 先试用
 
-- 桌面程序在 [crates/shell](crates/shell/src/main.rs)。CPU 组件显示温度，展开后看 GPU、功耗、显存或游戏帧率。AI 组件显示运行数或待处理标记，展开后看持续时间和今日 Token。设置 → 常规 → Monolith Studio 可以打开已运行的 Agent 控制台。
-- 副屏 Agent 在 [host-agent-rs](host-agent-rs/src/main.rs)，负责本机硬件采集、USB、Studio、场景切换和 AI 信标。管理员采集端与普通权限的桌面分离。
-- [monolith-ai](crates/ai/src/lib.rs) 统一 T3 额度窗口、时间和活动状态的解释。[monolith-bridge](crates/bridge/src/lib.rs) 在当前登录会话内传递最新数据。
-- [firmware](firmware/README.md)、[protocol](protocol/schema.json) 和 [simulator](simulator/live.py) 保留现有设备链路。新桌面功能无需修改副屏协议。
+在普通权限 PowerShell 中运行。试用默认使用独立目录 %LOCALAPPDATA%\Monolith\Trial，不接管任务栏和快捷键，不自动启动副屏服务或同步外观。若已设置 SMOOTH_HOME，则该目录优先。试用会读取本机数据源，现有悬浮栏可能与试用栏重叠。
 
-## 构建
+~~~powershell
+Set-Location D:\Project\Monolith
+.\dist\Monolith.exe --try --display
+~~~
 
-本机使用 Rust stable x86_64-pc-windows-gnu、llvm-tools、rustfmt、Clippy 和 Python 3.12。运行以下命令会检查并生成两个 Release 程序，不会停止进程、安装程序或连接串口。
+结束试用可从界面退出，或在同一环境中运行下列命令。
+
+~~~powershell
+.\dist\Monolith.exe --quit --try
+~~~
+
+试用仍能控制已经运行的兼容 Agent。手动点击启动、改配置或操作设备会产生实际效果。没有 Agent 时面板只提供本机概览和启动按钮。旧版 Agent 运行时保留 Studio 入口，完整控制需要新版 Agent。
+
+## 日常使用
+
+- 正式切换前先退出原版 Smooth 与旧副屏 Agent，避免桌面、串口和开机启动项冲突。普通权限双击 Monolith.exe 使用原桌面配置，默认替换系统任务栏。已有 Agent 会继续运行，未运行时程序启动自己的副屏服务，退出桌面时一并关闭。独立启动的 Agent 仍可单独工作。
+- 用 **设置 → 机箱副屏**、Win+A 底部屏幕图标、任务栏右键菜单或搜索“机箱副屏”进入。也可以运行 Monolith.exe --display。点击 CPU、GPU、内存或 AI 概览可查看详情。
+- 玻璃面板提供监控、音乐、画廊、AI、用量五页切换，支持亮度、表盘、旋转、温度提醒、自动场景、空闲延时和图库槽位。确认状态仅指页面与表盘。清除 AI 提醒不会批准任务。
+- “同步外观”立即应用桌面的深浅模式和强调色。“跟随桌面外观”默认关闭，开启后在桌面外观改变或新 Agent 上线时同步。手动修改会保留到下次同步。玻璃效果用于 Windows 桌面，副屏保留原生 LVGL 界面。
+- 高级操作保留在 Monolith Studio，包括图库上传、设备诊断、硬件权限与固件维护。Studio 中的开机任务只管理副屏服务。桌面开机启动由常规设置管理。
+- --desktop 只启动桌面，--agent 独立启动副屏服务，--agent --studio 打开高级控制台，--quit 退出当前配置的桌面，--restore 恢复 Windows 任务栏。配置仍存放在 %LOCALAPPDATA%\Smooth 和 %LOCALAPPDATA%\CaseSubscreen。卸载保留共享数据。
+
+## 构建与只读诊断
+
+本机使用 Rust stable x86_64-pc-windows-gnu、llvm-tools、rustfmt、Clippy 和 Python 3.12。构建无需原仓库，不安装程序、不接管桌面、不连接串口。
 
 ~~~powershell
 Set-Location D:\Project\Monolith
 powershell.exe -NoProfile -ExecutionPolicy Bypass -File .\scripts\build.ps1 -Check
+.\dist\Monolith.exe --check-ai
+.\dist\Monolith.exe --agent --demo --once
 ~~~
 
-单独使用 -DebugBuild 可快速生成调试版。构建脚本使用当前用户的 GNU 工具链和 LLD。-Check 覆盖格式、设备协议生成物、OTA 工具单测、桌面与两个新共享库的严格 Clippy，以及全工作区默认 Rust 测试。
+-Check 覆盖格式、设备协议生成物、OTA 工具单测、桌面与共享库的严格 Clippy 和工作区默认 Rust 测试。发布目录只需一个 exe。target\release 中另有兼容旧安装流程的 case-subscreen-agent.exe。-DebugBuild 生成调试版，不更新 dist。
 
-### 只读诊断
+--check-ai 的 native 只计 Desktop 和 CLI，mirror 是原生库中的 T3 副本。T3 投影查询成功时以 t3_codex 为准，失败才回退 mirror。codex_active 是去重结果。诊断不输出对话内容，不开启 Webhook，不连接设备。--agent --demo --once 输出一帧模拟数据后退出。
 
-~~~powershell
-Set-Location D:\Project\Monolith
-.\target\release\case-subscreen-agent.exe --check-ai
-~~~
-
-native 只计 Desktop / CLI，mirror 是原生库中 T3 的副本。T3 投影查询成功时，以 t3_codex 为准，即使结果为零。查询不可用才回退 mirror。codex_active 是去重结果。诊断不输出对话内容，不开启 Webhook，不连接设备。
-
-### 兼容性与试用
-
-保留 smooth.exe、case-subscreen-agent.exe 的原文件名、单实例规则及默认配置目录 %LOCALAPPDATA%\Smooth 和 %LOCALAPPDATA%\CaseSubscreen。原版还在运行时，直接双击可能只会激活旧程序。原版不认识共享数据通道，完整联动需要同一 Windows 会话内的新版本两端。
-
-用新数据目录单独试用桌面，默认不接管任务栏和快捷键。试用仍会读取启用的本机数据源。若原任务栏替代程序在运行，两条悬浮栏可能重叠。试用结束时在同一 PowerShell 窗口执行下面的退出命令。
-
-~~~powershell
-$env:SMOOTH_HOME = Join-Path $env:LOCALAPPDATA 'Monolith\Trial'
-& 'D:\Project\Monolith\target\release\smooth.exe' --try
-~~~
-
-~~~powershell
-& 'D:\Project\Monolith\target\release\smooth.exe' --quit
-Remove-Item Env:SMOOTH_HOME
-~~~
-
-正式接管时，桌面使用普通权限运行。确认旧程序已退出再切换，避免同时争用桌面或 USB。任务栏异常时可用与启动时相同的配置目录执行 smooth.exe --restore。手动安装、开机自启和固件写入不属于构建流程。
-
-### 固件离线验证
+## 固件离线验证
 
 ~~~powershell
 Set-Location D:\Project\Monolith\firmware
@@ -58,6 +54,6 @@ python tools/check_lvgl_glyphs.py
 python tools/check_ui_frames.py
 ~~~
 
-ESP-IDF 6.1.1 构建输出在 firmware/build。QEMU 在本机的 D:\Tool\qemu 目录。上述命令不会刷写硬件。
+ESP-IDF 6.1.1 构建输出位于 firmware/build。本机 QEMU 位于 D:\Tool\qemu。上述命令不会刷写硬件。
 
 见 [架构与取舍](docs/architecture.md) 了解来源、数据边界和实机验收项目。

@@ -37,7 +37,7 @@ try {
         if ($LASTEXITCODE) { throw "Wire contract check failed" }
         python -m unittest discover -s tools -p 'test_*.py'
         if ($LASTEXITCODE) { throw "OTA tests failed" }
-        cargo clippy --locked -p monolith-ai -p monolith-bridge -p smooth-shell --all-targets -- -D warnings
+        cargo clippy --locked -p monolith-ai -p monolith-bridge -p smooth-shell -p smooth-platform -p smooth-compose -p smooth-motion -p smooth-shapes -p smooth-core --no-deps --all-targets -- -D warnings
         if ($LASTEXITCODE) { throw "Desktop or shared library lint failed" }
         cargo test --workspace --locked
         if ($LASTEXITCODE) { throw "Tests failed" }
@@ -46,6 +46,10 @@ try {
     if (-not $DebugBuild) { $buildArgs += "--release" }
     cargo @buildArgs
     if ($LASTEXITCODE) { throw "Build failed" }
+    if (-not $DebugBuild) {
+        New-Item -ItemType Directory -Force -Path dist | Out-Null
+        Copy-Item -LiteralPath target\release\monolith.exe -Destination dist\Monolith.exe -Force
+    }
 } finally {
     $env:PATH, $env:RUSTFLAGS = $oldPath, $oldFlags
     Pop-Location

@@ -1,4 +1,4 @@
-//! Latest-value channels for one interactive Windows session. No commands,
+//! Latest-value channels and bounded display controls for one session. No executable code,
 //! paths, titles, credentials, raw audio or USB handles cross this boundary.
 use std::sync::atomic::{AtomicU64, Ordering::SeqCst};
 use windows_sys::Win32::{
@@ -6,10 +6,13 @@ use windows_sys::Win32::{
     System::{Memory::*, SystemInformation::GetTickCount64},
 };
 
+mod display;
+pub use display::*;
+
 const TELEMETRY: &str = r"Local\Monolith.v1.telemetry";
 const AUDIO: &str = r"Local\Monolith.v1.audio";
 const AI: &str = r"Local\Monolith.v1.ai";
-const BAR: &str = r"Local\Monolith.v1.bar";
+const BAR: &str = r"Local\Monolith.v2.bar";
 
 #[repr(C)]
 struct Frame<const N: usize> {
@@ -91,14 +94,31 @@ impl<const N: usize> Drop for Mapping<N> {
 }
 
 pub struct BarLease {
-    _map: Mapping<0>,
+    map: Mapping<2>,
 }
 impl BarLease {
     pub fn claim() -> Option<Self> {
-        Some(Self { _map: Mapping::open(BAR, true)? })
+        let lease = Self { map: Mapping::open(BAR, true)? };
+        lease.publish(None);
+        Some(lease)
     }
     pub fn active() -> bool {
-        Mapping::<0>::open(BAR, false).is_some()
+        Mapping::<2>::open(BAR, false).is_some()
+    }
+    fn owner() -> Option<u32> {
+        let [pid, _] = Mapping::latest(BAR, u64::MAX)?;
+        pid.try_into().ok().filter(|pid| *pid != 0)
+    }
+    /// Only the single-session case is unambiguous. Never send player names or tracks.
+    pub fn publish(&self, playing: Option<bool>) {
+        self.map.write([std::process::id().into(), playing.map_or(0, |on| 1 + u64::from(on))]);
+    }
+    pub fn playing() -> Option<bool> {
+        match Mapping::<2>::latest(BAR, 4500)?[1] {
+            1 => Some(false),
+            2 => Some(true),
+            _ => None,
+        }
     }
 }
 
@@ -210,12 +230,24 @@ impl Spectrum {
 /// Reuse the Agent's existing Studio activation message. No process launch,
 /// command parameters, elevation or device operation is involved.
 pub const TRAY_CLASS: &str = "CaseSubscreenTrayWnd";
+fn tray_class() -> Vec<u16> {
+    #[cfg(test)]
+    let class = format!("MonolithTrayTest-{}", std::env::var("MONOLITH_TEST_PARENT").unwrap_or_else(|_| std::process::id().to_string()));
+    #[cfg(not(test))]
+    let class = TRAY_CLASS;
+    class.encode_utf16().chain([0]).collect()
+}
+
 pub fn studio_message() -> u32 {
     unsafe { windows_sys::Win32::UI::WindowsAndMessaging::RegisterWindowMessageW(windows_sys::w!("CaseSubscreenOpenStudio")) }
 }
+pub fn agent_running() -> bool {
+    let class = tray_class();
+    unsafe { !windows_sys::Win32::UI::WindowsAndMessaging::FindWindowW(class.as_ptr(), std::ptr::null()).is_null() }
+}
 pub fn open_studio() -> bool {
     use windows_sys::Win32::UI::WindowsAndMessaging::*;
-    let class: Vec<_> = TRAY_CLASS.encode_utf16().chain([0]).collect();
+    let class = tray_class();
     unsafe {
         let window = FindWindowW(class.as_ptr(), std::ptr::null());
         let mut pid = 0;
@@ -267,11 +299,17 @@ mod tests {
             assert_eq!(Hardware::latest().unwrap().cpu, Some(42.));
             assert_eq!(Activity::latest(), Some(activity));
             assert!(BarLease::active());
+            assert_eq!(BarLease::playing(), Some(true));
+            assert_eq!(BarLease::owner(), std::env::var("MONOLITH_TEST_PARENT").unwrap().parse().ok());
             return;
         }
         assert!(!BarLease::active());
         {
-            let _lease = BarLease::claim().unwrap();
+            let lease = BarLease::claim().unwrap();
+            assert_eq!(BarLease::playing(), None);
+            lease.publish(Some(false));
+            assert_eq!(BarLease::playing(), Some(false));
+            lease.publish(Some(true));
             let hw = HardwareFeed::start().unwrap();
             hw.publish(1, [42.; 14]);
             let ai = ActivityFeed::start().unwrap();

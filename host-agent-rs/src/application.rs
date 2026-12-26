@@ -14,8 +14,13 @@ pub enum ControlCmd {
     SetPage(u8),
     SetMode(u8),
     ShowGallerySlot(u8),
+    ReadGallery,
     SetBrightness(u8),
     SetAccent(u32),
+    SetAppearance {
+        light: bool,
+        accent: u32,
+    },
     SetCpuAlert(u8),
     SetGpuAlert(u8),
     Applied(Option<Target>),
@@ -50,6 +55,51 @@ pub enum ControlCmd {
     Quit,
 }
 
+impl From<monolith_bridge::Choice> for ControlCmd {
+    fn from(c: monolith_bridge::Choice) -> Self {
+        use monolith_bridge::Choice::*;
+        match c {
+            Mode(v) => Self::SetMode(v),
+            Face(v) => Self::SetPage(v),
+            Brightness(v) => Self::SetBrightness(v),
+            Auto(v) => Self::SetAutoPilot(v),
+            Light(v) => Self::SetLightTheme(v),
+            Rotate(v) => Self::SetRot180(v),
+            Accent(v) => Self::SetAccent(v),
+            Appearance { light, accent } => Self::SetAppearance { light, accent },
+            CpuLimit(v) => Self::SetCpuAlert(v),
+            GpuLimit(v) => Self::SetGpuAlert(v),
+            Idle(v) => Self::SetIdle(v),
+            Rescan => Self::RescanUsb,
+            Gallery(v) => Self::ShowGallerySlot(v),
+            ReadGallery => Self::ReadGallery,
+            Ack => Self::DeviceAction("AI_ACK".into()),
+        }
+    }
+}
+impl SharedState {
+    pub fn display(&self) -> monolith_bridge::DisplayState {
+        monolith_bridge::DisplayState {
+            gallery: self.gallery_manifest.map(|m| m.0 & 1023),
+            connected: self.connected_port.is_some(),
+            applied: self
+                .reported
+                .is_some_and(|r| r.mode == self.device_mode && r.face == self.active_face),
+            auto: self.auto_pilot,
+            light: self.light_theme,
+            rotated: self.rot180,
+            mode: self.device_mode,
+            face: self.active_face,
+            brightness: self.brightness,
+            cpu_limit: self.cpu_alert_c,
+            gpu_limit: self.gpu_alert_c,
+            accent: self.accent_rgb,
+            idle: self.idle_timeout_sec,
+            demo: self.demo_mode,
+        }
+    }
+}
+
 #[derive(Clone)]
 pub struct SharedState {
     pub preview: Option<Arc<[u8]>>,
@@ -60,6 +110,7 @@ pub struct SharedState {
     pub preview_supported: bool,
     pub gallery_manifest: Option<(u16, bool)>,
     pub gallery_refresh: bool,
+    pub desktop_gallery_refresh: bool,
     pub gallery_visible: bool,
     pub connection: u64,
     pub connected_port: Option<Arc<str>>,
@@ -114,6 +165,7 @@ impl Default for SharedState {
             preview_supported: false,
             gallery_manifest: None,
             gallery_refresh: false,
+            desktop_gallery_refresh: false,
             gallery_visible: false,
             connection: 0,
             connected_port: None,
@@ -206,6 +258,10 @@ pub fn configure(cmd: ControlCmd, state: &Shared, link: &Link) {
         ControlCmd::SetCpuAlert(v) => p.cpu_alert_c = v.clamp(60, 100),
         ControlCmd::SetGpuAlert(v) => p.gpu_alert_c = v.clamp(60, 100),
         ControlCmd::SetAccent(v) => p.accent_rgb = v & 0xffffff,
+        ControlCmd::SetAppearance { light, accent } => {
+            p.light_theme = light;
+            p.accent_rgb = accent & 0xffffff;
+        }
         _ => unreachable!(),
     });
     let mut s = state.lock().unwrap_or_else(|e| e.into_inner());
@@ -220,6 +276,10 @@ pub fn configure(cmd: ControlCmd, state: &Shared, link: &Link) {
         ControlCmd::SetBrightness(_) => link.set_brightness(p.brightness),
         ControlCmd::SetLightTheme(_) => link.set_light_theme(p.light_theme),
         ControlCmd::SetRot180(_) => link.set_rot180(p.rot180),
+        ControlCmd::SetAppearance { .. } => {
+            link.set_light_theme(p.light_theme);
+            link.set_theme(p.accent_rgb, p.cpu_alert_c, p.gpu_alert_c);
+        }
         _ => link.set_theme(p.accent_rgb, p.cpu_alert_c, p.gpu_alert_c),
     }
 }

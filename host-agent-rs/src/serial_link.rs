@@ -863,7 +863,9 @@ fn run_link(
                     }
                     (
                         st.preview_wanted,
-                        sleep != Some(true) && st.gallery_refresh && st.gallery_visible,
+                        sleep != Some(true)
+                            && (st.desktop_gallery_refresh
+                                || st.gallery_refresh && st.gallery_visible),
                         poll_perf,
                     )
                 };
@@ -887,6 +889,7 @@ fn run_link(
                     let mut st = state.lock().unwrap_or_else(|e| e.into_inner());
                     st.gallery_manifest = result.ok();
                     st.gallery_refresh = false;
+                    st.desktop_gallery_refresh = false;
                 } else if poll_perf && !session.sending() && Instant::now() >= next_perf {
                     sp.send_command(&wire::Command::Perf)?;
                     next_perf = Instant::now() + Duration::from_secs(2);

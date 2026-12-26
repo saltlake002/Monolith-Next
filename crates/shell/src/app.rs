@@ -37,6 +37,7 @@ pub enum Tick {
     Minute,
     Second,
     Stats,
+    Device,
     /// Something the pill shows has run out.
     Pill,
     Windows,
@@ -126,6 +127,8 @@ pub struct Services {
 /// How it was started.
 #[derive(Clone, Copy, Default)]
 pub struct Run {
+    pub desktop_only: bool,
+    pub display: bool,
     /// Beside the Windows taskbar: no keys taken, nothing hidden.
     pub trial: bool,
     /// Never take the keyboard; for automatic checks.
@@ -136,6 +139,7 @@ pub struct Run {
 
 pub struct App {
     bar_lease: Option<monolith_bridge::BarLease>,
+    synced_display: Option<(u32, monolith_bridge::Choice)>,
     pub gfx: Rc<Gfx>,
     pub st: State,
     pub motion: Motion,
@@ -228,6 +232,7 @@ impl App {
         let gfx = Gfx::new()?;
         gfx.shared.set_family(&cfg.look.font);
         let mut st = State::new(cfg, look);
+        st.allow_display_sync = !run.trial && !run.hands_off;
         st.user = util::user_name();
         st.todos = store::load(&file("todos.json"));
         st.own = store::load(&file("events.json"));
@@ -250,6 +255,7 @@ impl App {
         };
         let mut a = App {
             bar_lease: None,
+            synced_display: None,
             gfx,
             st,
             motion: Motion::default(),
@@ -309,6 +315,11 @@ impl App {
         a.windows();
         a.build()?;
         a.take_over();
+        if !a.run.trial && !a.run.hands_off && !a.run.desktop_only {
+            if let Err(e) = crate::start_agent() {
+                a.say("Monolith", &e.to_string());
+            }
+        }
         // Everything else arrives while the bar is already there.
         wins::watch(a.link.post(Msg::Windows));
         os::privacy::watch(a.link.post(Msg::InUse));
@@ -321,6 +332,9 @@ impl App {
             a.at(t, now);
         }
         a.arrived();
+        if a.run.display {
+            a.open(What::Settings(Page::Display), None, None);
+        }
         a.after(Tick::Trim, 12_000);
         Ok(a)
     }
@@ -452,14 +466,18 @@ impl App {
             _ => None,
         };
         let measured = |i: &Island| matches!(i, Island::Ai | Island::Memory | Island::Cpu | Island::Disk | Island::Network);
-        let stats = widget.is_some_and(|i| measured(&i)) || bar && self.st.cfg.bar.order.iter().any(measured);
+        let control = self.panel() == Some(&What::Settings(Page::Display));
+        if control && !self.waiting(Tick::Device) {
+            self.after(Tick::Device, 0);
+        }
+        let stats = control || widget.is_some_and(|i| measured(&i)) || bar && self.st.cfg.bar.order.iter().any(measured);
         if stats && !self.waiting(Tick::Stats) {
             // Real numbers as soon as possible: the processor's load needs two looks.
             self.after(
                 Tick::Stats,
                 if self.st.cpu.len() < 2 {
                     250
-                } else if widget.is_some() {
+                } else if widget.is_some() || control {
                     1000
                 } else {
                     2000
@@ -514,13 +532,29 @@ impl App {
                 }
                 self.dirty |= topic::TIMER | if self.shown.panel.as_ref().is_some_and(|p| p.what == What::Home) { topic::MEDIA } else { 0 };
             }
+            Tick::Device => {
+                if self.panel() == Some(&What::Settings(Page::Display)) {
+                    let next = monolith_bridge::DisplayState::latest();
+                    let present = next.is_some() || monolith_bridge::agent_running();
+                    if next != self.st.display || present != self.st.agent_present {
+                        if next.is_some_and(|s| s.connected) && self.st.display.is_none_or(|s| !s.connected) {
+                            monolith_bridge::Choice::ReadGallery.send();
+                        }
+                        self.st.agent_present = present;
+                        self.st.display = next;
+                        self.dirty |= topic::VIEW;
+                    }
+                    self.after(Tick::Device, 500);
+                }
+            }
             Tick::Stats => {
                 let bar = self.visible && !self.game && self.screens.iter().any(|s| s.side == Side::Here);
                 let widget = match self.shown.panel.as_ref().map(|p| &p.what) {
                     Some(What::Widget(i)) => Some(*i),
                     _ => None,
                 };
-                let want = |i: Island| widget == Some(i) || bar && self.st.cfg.bar.order.contains(&i);
+                let control = self.panel() == Some(&What::Settings(Page::Display));
+                let want = |i: Island| widget == Some(i) || bar && self.st.cfg.bar.order.contains(&i) || control && matches!(i, Island::Ai | Island::Cpu | Island::Memory);
                 let mask = os::stats::SampleMask { ai: want(Island::Ai), cpu: want(Island::Cpu), mem: want(Island::Memory), disks: want(Island::Disk), net: want(Island::Network) };
                 if mask != os::stats::SampleMask::default() {
                     let top = match widget {
@@ -563,6 +597,10 @@ impl App {
             }
             Tick::Haul => self.haul(),
             Tick::Look => {
+                self.sync_display();
+                if let Some(bar) = &self.bar_lease {
+                    bar.publish(self.st.single_player());
+                }
                 if self.visible {
                     self.look_around();
                     self.after(Tick::Look, 2000);
@@ -740,6 +778,7 @@ impl App {
                 self.screen_time();
                 self.save();
             }
+            Ev::Call(Call::Display) => self.open(What::Settings(Page::Display), None, None),
             Ev::Call(Call::Quit) => self.quit(),
             Ev::Call(Call::Show) => self.open(What::Settings(Page::General), None, None),
             Ev::Drop(h, files, text) => self.dropped(h, files, text),
@@ -863,6 +902,9 @@ impl App {
                     None => st.cover = None,
                 }
                 st.track = t;
+                if let Some(bar) = &self.bar_lease {
+                    bar.publish(st.single_player());
+                }
                 self.dirty |= topic::MEDIA;
             }
             Msg::Levels(v) => {
@@ -1057,6 +1099,24 @@ impl App {
     // The desktop around.
 
     /// Everything about how it looks: language, colours, motion.
+    /// A device-side override lasts until the next desktop theme change.
+    /// Never repeat a settings write on a periodic tick.
+    fn sync_display(&mut self) {
+        if !self.st.allow_display_sync || !self.st.cfg.look.sync_display {
+            self.synced_display = None;
+            return;
+        }
+        let Some((d, pid)) = monolith_bridge::DisplayState::with_publisher() else { return };
+        let desired = self.st.display_appearance();
+        if self.synced_display == Some((pid, desired)) {
+            return;
+        }
+        let current = monolith_bridge::Choice::Appearance { light: d.light, accent: d.accent };
+        if current == desired || desired.send() {
+            self.synced_display = Some((pid, desired));
+        }
+    }
+
     pub fn look(&mut self) {
         let (cfg, sys) = (&self.st.cfg, self.st.look);
         smooth_core::i18n::set_locale(match cfg.general.language {
@@ -1546,6 +1606,7 @@ impl App {
     }
     /// Have ready what a panel is going to show.
     fn prepare(&mut self, w: &What) {
+        self.st.panel_light = None;
         self.st.mixer = false;
         let watch = matches!(w, What::Quick(Quick::Sound));
         let _ = self.to.audio.send(audio::Cmd::Watch(watch));
@@ -1592,7 +1653,16 @@ impl App {
                 self.st.top.clear();
                 self.later(Tick::Stats, 0);
             }
-            What::Settings(_) => {
+            What::Settings(page) => {
+                if page == &Page::Display {
+                    self.st.display = monolith_bridge::DisplayState::latest();
+                    self.st.agent_present = self.st.display.is_some() || monolith_bridge::agent_running();
+                    if self.st.display.is_some_and(|d| d.connected) {
+                        monolith_bridge::Choice::ReadGallery.send();
+                    }
+                    self.after(Tick::Stats, 0);
+                    self.after(Tick::Device, 0);
+                }
                 let c = &self.st.cfg;
                 for (f, t) in [(Field::Name, &c.general.name), (Field::Font, &c.look.font), (Field::Github, &c.feeds.github)] {
                     self.st.drafts.insert(f, TextBox::new(t));
@@ -1609,6 +1679,7 @@ impl App {
         self.close_menu();
         self.shown.tip = None;
         let Some(_p) = self.shown.panel.take() else { return };
+        self.st.panel_light = None;
         self.commit_field();
         self.set_field(None);
         self.forget_password();
@@ -1894,6 +1965,7 @@ impl App {
                 self.gfx.shared.set_family(&now.look.font);
             }
             self.look();
+            self.sync_display();
             if was.look.glass != now.look.glass {
                 self.wallpaper();
             }
@@ -1941,6 +2013,9 @@ impl App {
                     let _ = m.send(media::Cmd::Stop);
                 }
                 (self.st.track, self.st.cover) = (None, None);
+                if let Some(bar) = &self.bar_lease {
+                    bar.publish(None);
+                }
                 self.st.players.clear();
             }
         }

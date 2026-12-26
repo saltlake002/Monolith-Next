@@ -241,7 +241,7 @@ fn format_tooltip(st: &SharedState) -> String {
     };
     if m.fps > 0.5 {
         format!(
-            "CaseSubscreen [{}]\nCPU {:.0}C {:.0}W | GPU {:.0}C | {:.0} FPS",
+            "Monolith [{}]\nCPU {:.0}C {:.0}W | GPU {:.0}C | {:.0} FPS",
             link,
             m.reading(crate::metrics::CPU_TEMP, m.cpu_temp),
             m.reading(crate::metrics::CPU_POWER_W, m.cpu_power_w),
@@ -250,7 +250,7 @@ fn format_tooltip(st: &SharedState) -> String {
         )
     } else {
         format!(
-            "CaseSubscreen [{}]\nCPU {:.0}C {:.0}W | GPU {:.0}C {:.0}W",
+            "Monolith [{}]\nCPU {:.0}C {:.0}W | GPU {:.0}C {:.0}W",
             link,
             m.reading(crate::metrics::CPU_TEMP, m.cpu_temp),
             m.reading(crate::metrics::CPU_POWER_W, m.cpu_power_w),
@@ -676,12 +676,7 @@ unsafe fn show_context_menu(hwnd: HWND) {
     );
 
     AppendMenuW(menu, MF_SEPARATOR, 0, ptr::null());
-    AppendMenuW(
-        menu,
-        MF_STRING,
-        CMD_QUIT,
-        to_wide("退出 CaseSubscreen").as_ptr(),
-    );
+    AppendMenuW(menu, MF_STRING, CMD_QUIT, to_wide("退出副屏服务").as_ptr());
 
     let mut pt = POINT { x: 0, y: 0 };
     GetCursorPos(&mut pt);
@@ -710,7 +705,7 @@ unsafe extern "system" fn wnd_proc(
             let ev = (lparam & 0xFFFF) as u32;
             if ev == WM_RBUTTONUP {
                 show_context_menu(hwnd);
-            } else if ev == WM_LBUTTONUP {
+            } else if ev == WM_LBUTTONUP && !monolith_bridge::show_display() {
                 with_studio(|s| s.open_or_focus());
             }
             0
@@ -877,6 +872,24 @@ unsafe extern "system" fn wnd_proc(
             0
         }
         _ => {
+            if msg != 0 && msg == monolith_bridge::display_message() {
+                if let Some(choice) = monolith_bridge::Choice::decode(wparam, lparam) {
+                    if let monolith_bridge::Choice::Gallery(slot) = choice {
+                        let guard = TRAY_CTX.lock().unwrap_or_else(|e| e.into_inner());
+                        if !guard.as_ref().is_some_and(|ctx| {
+                            let st = ctx.state.lock().unwrap_or_else(|e| e.into_inner());
+                            st.connected_port.is_some()
+                                && st
+                                    .gallery_manifest
+                                    .is_some_and(|(mask, _)| mask & (1 << slot) != 0)
+                        }) {
+                            return 0;
+                        }
+                    }
+                    send_cmd(choice.into());
+                }
+                return 0;
+            }
             let open_msg = WM_OPEN_STUDIO_IPC.load(Ordering::Relaxed);
             if open_msg != 0 && msg == open_msg {
                 with_studio(|s| s.open_or_focus());
@@ -977,17 +990,18 @@ pub fn run_tray_loop(
 
         let hicon = create_tray_icon();
 
-        let initial_tip = "CaseSubscreen（左键打开控制中心 / 右键菜单）";
+        let initial_tip = "Monolith（左键打开副屏控制 / 右键菜单）";
         let tb_msg = RegisterWindowMessageW(to_wide("TaskbarCreated").as_ptr());
         WM_TASKBAR_CREATED.store(tb_msg, Ordering::Relaxed);
         let _ = open_studio_ipc_msg();
+        let _ = monolith_bridge::display_message();
         let added = add_tray_icon(hwnd, hicon, initial_tip);
         {
             let mut guard = TRAY_CTX.lock().unwrap_or_else(|e| e.into_inner());
             *guard = Some(TrayContext {
                 state,
                 tx,
-                stop_flag,
+                stop_flag: stop_flag.clone(),
                 studio,
                 taskbar,
                 hicon,
@@ -1007,6 +1021,9 @@ pub fn run_tray_loop(
             windows_sys::Win32::System::RemoteDesktop::NOTIFY_FOR_THIS_SESSION,
         );
 
+        if stop_flag.load(Ordering::Acquire) {
+            request_tray_quit();
+        }
         let mut msg: MSG = std::mem::zeroed();
         while GetMessageW(&mut msg, ptr::null_mut(), 0, 0) > 0 {
             TranslateMessage(&msg);

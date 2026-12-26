@@ -4,11 +4,15 @@ use std::path::{Path, PathBuf};
 fn main() {
     println!("cargo:rerun-if-changed=res");
     let mut r = winresource::WindowsResource::new();
-    r.set_icon("res/smooth.ico").set_manifest_file("res/smooth.manifest").set("ProductName", "Smooth").set("FileDescription", "Smooth").set("LegalCopyright", "Smooth contributors, GPL-3.0");
+    r.set_icon("res/smooth.ico")
+        .set_manifest_file("res/smooth.manifest")
+        .set("ProductName", "Monolith Desktop")
+        .set("FileDescription", "Monolith Desktop")
+        .set("LegalCopyright", "Smooth contributors, GPL-3.0");
     if let Err(e) = r.compile() {
         // Fallback for GNU/LLD toolchains without windres or rc.exe: emit a PE/COFF .rsrc object directly.
         match embed_coff_resources() {
-            Ok(obj) => println!("cargo:rustc-link-arg-bin=smooth={}", obj.display()),
+            Ok(obj) => println!("cargo:rustc-link-arg-bin=monolith={}", obj.display()),
             Err(fb) => println!("cargo:warning=no icon: {e} (fallback failed: {fb})"),
         }
     }

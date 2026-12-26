@@ -562,11 +562,20 @@ impl App {
                     self.dirty |= topic::MEDIA;
                 }
             }
+            Slide::PanelLight => {
+                self.st.panel_light = Some((15. + 85. * v).round() as u8);
+                self.dirty |= topic::VIEW;
+            }
             Slide::Tint => self.set(|c| c.look.tint = 0.3 + 0.65 * v),
             Slide::IconSize => self.set(|c| c.bar.icon_size = (Bar::ICON_SIZE_MIN + (Bar::ICON_SIZE_MAX - Bar::ICON_SIZE_MIN) * v).round()),
         }
     }
     fn slide_end(&mut self, s: &Slide) {
+        if matches!(s, Slide::PanelLight) {
+            if let Some(b) = self.st.panel_light.take() {
+                self.device(monolith_bridge::Choice::Brightness(b));
+            }
+        }
         // A song is moved once, when the finger lifts.
         if let (Slide::Seek, Some(t)) = (s, &self.st.track) {
             if let Some(m) = &self.to.media {

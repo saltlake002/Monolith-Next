@@ -192,6 +192,7 @@ dependencies = [
 name = "smooth-shell"
 version = "0.5.0"
 dependencies = [
+ "case-subscreen-agent",
  "monolith-ai",
  "monolith-bridge",
  "serde_json",

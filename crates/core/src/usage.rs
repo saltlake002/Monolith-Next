@@ -176,7 +176,10 @@ pub fn codex(jsonl: &str, seen: i64) -> Option<Plan> {
 
 /// One of the files in which T3 Code keeps what it knows about a provider.
 pub fn t3(json: &str) -> Option<Plan> {
-    let q = monolith_ai::quota(json)?;
+    from_quota(monolith_ai::quota(json)?)
+}
+
+pub fn from_quota(q: monolith_ai::Quota) -> Option<Plan> {
     let windows = q
         .windows
         .into_iter()

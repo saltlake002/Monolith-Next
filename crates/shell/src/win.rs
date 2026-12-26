@@ -69,6 +69,7 @@ pub enum Ev {
 pub enum Call {
     Show = 1,
     Quit = 2,
+    Display = 3,
 }
 
 thread_local! {
@@ -120,7 +121,7 @@ pub fn text_cursor(on: bool) {
 }
 
 fn call_message() -> u32 {
-    unsafe { RegisterWindowMessageW(w!("SmoothShellCall")) }
+    unsafe { RegisterWindowMessageW(w!("MonolithShellCall")) }
 }
 
 unsafe extern "system" fn proc(h: HWND, m: u32, w: WPARAM, l: LPARAM) -> LRESULT {
@@ -240,9 +241,16 @@ unsafe extern "system" fn proc(h: HWND, m: u32, w: WPARAM, l: LPARAM) -> LRESULT
             WM_ENDSESSION if w.0 != 0 => smooth_platform::taskbar::give_back(std::time::Duration::from_secs(2)),
             // ABN_FULLSCREENAPP and friends: look at the windows again.
             STRIP => push(Ev::Shell(4, 0)),
+            _ if m >= 0xc000 && m == monolith_bridge::show_display_message() => push(Ev::Call(Call::Display)),
             _ if m == shell && shell != 0 => push(Ev::Shell(w.0 as u32, l.0)),
             _ if m == explorer && explorer != 0 => push(Ev::Explorer),
-            _ if m == call && call != 0 => push(Ev::Call(if w.0 == Call::Quit as usize { Call::Quit } else { Call::Show })),
+            _ if m == call && call != 0 => push(Ev::Call(if w.0 == Call::Quit as usize {
+                Call::Quit
+            } else if w.0 == Call::Display as usize {
+                Call::Display
+            } else {
+                Call::Show
+            })),
             _ => return DefWindowProcW(h, m, w, l),
         }
         LRESULT(0)
@@ -250,7 +258,11 @@ unsafe extern "system" fn proc(h: HWND, m: u32, w: WPARAM, l: LPARAM) -> LRESULT
 }
 
 pub const CLASS: PCWSTR = w!("SmoothShell");
-const HOST: PCWSTR = w!("SmoothShellHost");
+const HOST: PCWSTR = w!("MonolithShellHost");
+
+pub fn legacy_running() -> bool {
+    unsafe { FindWindowW(w!("SmoothShellHost"), &home()).is_ok() }
+}
 
 pub fn register() -> Result<()> {
     unsafe {

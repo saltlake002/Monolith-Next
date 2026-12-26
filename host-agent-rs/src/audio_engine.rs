@@ -1051,13 +1051,15 @@ fn run_audio_thread(
             // When Auto-Pilot is enabled, gently check SMTC playing status every 2s (no WASAPI)
             if auto_pilot && !session_locked && Instant::now() >= next_idle_smtc {
                 next_idle_smtc = Instant::now() + Duration::from_secs(2);
-                if smtc.is_none() && Instant::now() >= next_smtc_init {
-                    smtc = GlobalSystemMediaTransportControlsSessionManager::RequestAsync()
-                        .ok()
-                        .and_then(|op| media_result(op, &stop));
-                    next_smtc_init = Instant::now() + Duration::from_secs(10);
-                }
-                let playing = poll_smtc(&stop, &smtc).map(|m| m.playing).unwrap_or(false);
+                let playing = monolith_bridge::BarLease::playing().unwrap_or_else(|| {
+                    if smtc.is_none() && Instant::now() >= next_smtc_init {
+                        smtc = GlobalSystemMediaTransportControlsSessionManager::RequestAsync()
+                            .ok()
+                            .and_then(|op| media_result(op, &stop));
+                        next_smtc_init = Instant::now() + Duration::from_secs(10);
+                    }
+                    poll_smtc(&stop, &smtc).map(|m| m.playing).unwrap_or(false)
+                });
                 let mut st = state.lock().unwrap_or_else(|e| e.into_inner());
                 st.audio.playing = playing;
             }

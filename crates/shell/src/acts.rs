@@ -25,6 +25,12 @@ pub struct At {
 }
 
 impl App {
+    pub fn device(&mut self, choice: monolith_bridge::Choice) {
+        if !choice.send() {
+            self.say("Monolith", tr("Display agent unavailable"));
+        }
+        self.after(Tick::Device, 90);
+    }
     pub fn act(&mut self, a: Act, at: At) {
         // A menu is gone once something was chosen from it.
         if at.slot == Slot::Menu {
@@ -382,6 +388,13 @@ impl App {
                 self.close(false);
                 crate::pick::colour(&self.link);
             }
+            Act::StartAgent => {
+                if let Err(e) = crate::start_agent() {
+                    self.say("Monolith", &e.to_string());
+                }
+                self.after(Tick::Device, 150);
+            }
+            Act::Device(c) => self.device(c),
             Act::Studio => {
                 if monolith_bridge::open_studio() {
                     self.close(false);

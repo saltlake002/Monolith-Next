@@ -70,6 +70,7 @@ pub enum Menu {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Page {
     General,
+    Display,
     Look,
     Bar,
     Home,
@@ -82,7 +83,7 @@ pub enum Page {
     About,
 }
 impl Page {
-    pub const ALL: [Page; 11] = [Page::General, Page::Look, Page::Bar, Page::Home, Page::Search, Page::Alerts, Page::Keys, Page::Ai, Page::Feeds, Page::Privacy, Page::About];
+    pub const ALL: [Page; 12] = [Page::General, Page::Display, Page::Look, Page::Bar, Page::Home, Page::Search, Page::Alerts, Page::Keys, Page::Ai, Page::Feeds, Page::Privacy, Page::About];
 }
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -116,6 +117,7 @@ pub enum Field {
 pub enum Slide {
     Volume,
     Brightness(isize),
+    PanelLight,
     App(String),
     Seek,
     Tint,
@@ -209,6 +211,8 @@ pub enum Act {
     Town(Town),
     Set(Change),
     Studio,
+    StartAgent,
+    Device(monolith_bridge::Choice),
     Autostart(bool),
     ClaudeSetup,
     ColorPicker,
@@ -342,6 +346,10 @@ pub struct State {
     pub plans: Vec<os::power::Plan>,
     pub in_use: os::privacy::InUse,
 
+    pub display: Option<monolith_bridge::DisplayState>,
+    pub panel_light: Option<u8>,
+    pub agent_present: bool,
+    pub allow_display_sync: bool,
     pub stats: os::stats::Stats,
     pub cpu: VecDeque<f32>,
     pub traffic: VecDeque<(f32, f32)>,
@@ -396,11 +404,20 @@ pub struct State {
 }
 
 impl State {
+    pub fn display_appearance(&self) -> monolith_bridge::Choice {
+        let color = self.pal.accent.hex();
+        monolith_bridge::Choice::Appearance { light: !self.pal.dark, accent: u32::from_str_radix(&color[1..], 16).unwrap() }
+    }
+
+    pub fn single_player(&self) -> Option<bool> {
+        self.track.as_ref().filter(|t| self.cfg.home.media && t.sources == 1).map(|t| t.playing)
+    }
+
     pub fn new(cfg: Config, look: os::util::SystemLook) -> State {
         let accent = smooth_core::color::rgb(0x7aa2f7);
         let now = os::util::local_now();
         State {
-            pal: Palette::new(true, accent, cfg.look.tint),
+            pal: Palette::new(look.dark, accent, cfg.look.tint),
             cfg,
             look,
             accent,
@@ -431,6 +448,10 @@ impl State {
             mode: None,
             plans: vec![],
             in_use: Default::default(),
+            display: None,
+            panel_light: None,
+            agent_present: false,
+            allow_display_sync: true,
             stats: Default::default(),
             cpu: Default::default(),
             traffic: Default::default(),

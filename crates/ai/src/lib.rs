@@ -23,6 +23,7 @@ pub fn working(status: &str) -> bool {
     matches!(status, "starting" | "preparing" | "running" | "waiting" | "inProgress")
 }
 
+#[derive(Clone)]
 pub struct Quota {
     pub driver: String,
     pub instance: String,
@@ -31,6 +32,7 @@ pub struct Quota {
     pub spare: u32,
     pub windows: Vec<Window>,
 }
+#[derive(Clone)]
 pub struct Window {
     pub id: String,
     pub kind: String,
@@ -86,9 +88,61 @@ pub fn quota(raw: &str) -> Option<Quota> {
     })
 }
 
+/// Both clients read the same sorted provider list. Cache only parsed quota
+/// fields, never entire JSON files. A failed read is retried on the next scan.
+pub fn quotas(root: &Path) -> Option<Vec<Quota>> {
+    use std::{
+        collections::BTreeMap,
+        fs,
+        sync::{Mutex, OnceLock},
+        time::SystemTime,
+    };
+    type Cache = BTreeMap<PathBuf, (SystemTime, u64, Quota)>;
+    static CACHE: OnceLock<Mutex<Cache>> = OnceLock::new();
+    let dir = fs::read_dir(root.join("caches")).ok()?;
+    let mut prev = CACHE.get_or_init(Default::default).lock().unwrap_or_else(|e| e.into_inner());
+    let mut next = Cache::new();
+    for entry in dir.flatten() {
+        let path = entry.path();
+        if path.extension().is_none_or(|e| e != "json") {
+            continue;
+        }
+        let Ok(meta) = entry.metadata() else { continue };
+        let Ok(time) = meta.modified() else { continue };
+        if let Some(item) = prev.remove(&path).filter(|(at, len, _)| *at == time && *len == meta.len()) {
+            next.insert(path, item);
+        } else if let Some(q) = fs::read_to_string(&path).ok().and_then(|raw| quota(&raw)) {
+            next.insert(path, (time, meta.len(), q));
+        }
+    }
+    *prev = next;
+    Some(prev.values().map(|(_, _, q)| q.clone()).collect())
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn quota_list_recovers_from_torn_files_and_evicts_removed_accounts() {
+        let root = std::env::temp_dir().join(format!("monolith-quota-{}-{}", std::process::id(), std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_nanos()));
+        let dir = root.join("caches");
+        assert!(quotas(&root).is_none());
+        std::fs::create_dir_all(&dir).unwrap();
+        let f = dir.join("account.json");
+        std::fs::write(&f, "{").unwrap();
+        assert!(quotas(&root).unwrap().is_empty());
+        let sample = r#"{"usageLimits":{"windows":[{"usedPercent":8}]}}"#;
+        std::fs::write(&f, sample).unwrap();
+        for _ in 0..2 {
+            assert_eq!(quotas(&root).unwrap()[0].windows[0].used, 8.);
+        }
+        std::fs::write(&f, sample.replace('8', "23")).unwrap();
+        assert_eq!(quotas(&root).unwrap()[0].windows[0].used, 23.);
+        std::fs::remove_file(f).unwrap();
+        assert!(quotas(&root).unwrap().is_empty());
+        std::fs::remove_dir(dir).unwrap();
+        std::fs::remove_dir(root).unwrap();
+    }
     #[test]
     fn skips_invalid_windows_and_handles_offsets() {
         let q = quota(r#"{"driver":"codex","usageLimits":{"checkedAt":"2026-12-15T08:00:00+08:00","windows":[{"usedPercent":"NaN"},{"usedPercent":7.5,"resetsAt":"2026-12-15T01:00:00Z"}]}}"#).unwrap();

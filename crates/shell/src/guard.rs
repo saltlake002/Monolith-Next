@@ -14,7 +14,12 @@ pub const PANIC: u32 = 101;
 fn spawn(how: &str, pid: u32) {
     if let Ok(exe) = std::env::current_exe() {
         // Its own process group, so closing a console does not take it along.
-        let _ = Command::new(exe).args([how, &pid.to_string()]).creation_flags(CREATE_NEW_PROCESS_GROUP.0 | DETACHED_PROCESS.0).spawn();
+        let mut child = Command::new(exe);
+        child.args([how, &pid.to_string()]);
+        if std::env::args().any(|a| a == "--desktop") {
+            child.arg("--desktop");
+        }
+        let _ = child.creation_flags(CREATE_NEW_PROCESS_GROUP.0 | DETACHED_PROCESS.0).spawn();
     }
 }
 pub fn start() {
@@ -52,7 +57,11 @@ pub fn watch(pid: u32) {
     let (code, lived) = code;
     if (code == PANIC || code >= 0xC000_0000) && lived > 60 {
         if let Ok(exe) = std::env::current_exe() {
-            let _ = Command::new(exe).spawn();
+            let mut child = Command::new(exe);
+            if std::env::args().any(|a| a == "--desktop") {
+                child.arg("--desktop");
+            }
+            let _ = child.spawn();
         }
         return;
     }
