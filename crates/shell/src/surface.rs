@@ -527,7 +527,7 @@ impl Page {
 
     /// The side of a picture that is towards the edge of the screen.
     fn ground(&self, cx: &Cx, h: f32) -> f32 {
-        if cx.st.cfg.bar.edge == Edge::Bottom {
+        if cx.st.cfg.bar.position() == Edge::Bottom {
             h
         } else {
             0.0
@@ -536,7 +536,7 @@ impl Page {
     /// Let a picture feel what happened to it.
     pub fn poke(&self, cx: &Cx, key: &str, p: Poke) -> Result<()> {
         let Some((_, l)) = self.sprites.get(key).and_then(|l| l.pic.as_ref()) else { return Ok(()) };
-        let up = if cx.st.cfg.bar.edge == Edge::Bottom { cx.scale } else { -cx.scale };
+        let up = if cx.st.cfg.bar.position() == Edge::Bottom { cx.scale } else { -cx.scale };
         let v: Visual = l.visual.cast()?;
         match p {
             _ if cx.motion.reduced => Ok(()),
@@ -550,7 +550,7 @@ impl Page {
     }
     /// The pictures come out one after another, starting at the pointer. `x` is where that is on the page.
     pub fn emerge(&self, cx: &Cx, x: f32, after: Duration) -> Result<()> {
-        let down = if cx.st.cfg.bar.edge == Edge::Bottom { 30.0 } else { -30.0 } * cx.scale;
+        let down = if cx.st.cfg.bar.position() == Edge::Bottom { 30.0 } else { -30.0 } * cx.scale;
         for l in self.sprites.values().filter(|l| l.sprite.magnify) {
             let Some((_, p)) = &l.pic else { continue };
             let far = (l.sprite.r.cx() - x).abs();
@@ -806,7 +806,7 @@ impl Surface {
         if matches!(what, What::Menu(_)) {
             glass.over()?;
         }
-        glass.style(style, &cx.st.pal)?;
+        glass.style(style, &cx.st.pal, cx.st.cfg.bar.island)?;
         glass.set_anchor(anchor.0, anchor.1)?;
         let mut s = Surface { what: what.clone(), key: views::key(cx.st, what), swapped: false, page: Page::new(cx, &glass)?, glass, old: vec![], rect: r };
         s.glass.move_to(s.shape(cx, r), None)?;
@@ -867,7 +867,7 @@ impl Surface {
     }
     /// Colours or sizes changed: start over, without a transition.
     pub fn redo(&mut self, cx: &Cx, style: &GlassStyle) -> Result<()> {
-        self.glass.style(style, &cx.st.pal)?;
+        self.glass.style(style, &cx.st.pal, cx.st.cfg.bar.island)?;
         for (p, _) in self.old.drain(..) {
             p.remove(&self.glass);
         }

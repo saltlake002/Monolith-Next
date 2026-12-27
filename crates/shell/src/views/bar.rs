@@ -55,18 +55,27 @@ impl<'a, 'p> Flow<'_, 'a, 'p> {
 }
 
 pub fn size(st: &State, sh: &Shared, ctx: Ctx, i: Island) -> (f32, f32) {
+    if st.cfg.bar.island && i == Island::Pill {
+        return super::island::size(st);
+    }
     let h = if i == Island::Pill { pill_height(st) } else { H };
     let mut f = Flow { ui: None, sh, c: st.pal, x: 0.0, h };
     island(&mut f, st, ctx, i);
     (f.x.ceil(), h)
 }
 pub fn pill_height(st: &State) -> f32 {
+    if st.cfg.bar.island {
+        return super::island::size(st).1;
+    }
     match st.pill() {
         Pill::Toast => 62.0,
         _ => PILL_H,
     }
 }
 pub fn draw(ui: &mut Ui, i: Island) {
+    if ui.st.cfg.bar.island && i == Island::Pill {
+        return super::island::pill(ui);
+    }
     let (st, ctx, c, h) = (ui.st, ui.ctx, ui.c, ui.p.area().h);
     let sh = ui.p.shared();
     if let Some(whole) = whole(st, i) {

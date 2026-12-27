@@ -533,18 +533,18 @@ impl App {
             _ => None,
         };
         let measured = |i: &Island| matches!(i, Island::Ai | Island::Memory | Island::Cpu | Island::Disk | Island::Network);
-        let control = self.panel() == Some(&What::Settings(Page::Display));
+        let control = matches!(self.panel(), Some(What::Settings(Page::Display) | What::Control));
         if control && !self.waiting(Tick::Device) {
             self.after(Tick::Device, 0);
         }
-        let stats = control || widget.is_some_and(|i| measured(&i)) || bar && self.st.cfg.bar.order.iter().any(measured);
+        let stats = control || widget.is_some_and(|i| measured(&i)) || bar && (self.st.cfg.bar.island || self.st.cfg.bar.order.iter().any(measured));
         if stats && !self.waiting(Tick::Stats) {
             // Real numbers as soon as possible: the processor's load needs two looks.
             self.after(
                 Tick::Stats,
                 if self.st.cpu.len() < 2 {
                     250
-                } else if widget.is_some() || control {
+                } else if widget.is_some() || control || self.st.cfg.bar.island && self.st.stats.activity.is_some_and(|a| a.active > 0) {
                     1000
                 } else {
                     2000
@@ -554,7 +554,7 @@ impl App {
             self.cancel(Tick::Stats);
         }
         // The second hand: a running timer, or a song that is being looked at.
-        let home = self.shown.panel.as_ref().is_some_and(|p| p.what == What::Home);
+        let home = self.shown.panel.as_ref().is_some_and(|p| matches!(p.what, What::Home | What::Control));
         let playing = self.st.track.as_ref().is_some_and(|t| t.playing);
         let running = self.st.timer.as_ref().filter(|t| t.paused.is_none()).map(|t| t.left());
         if let Some(left) = running {
@@ -597,10 +597,10 @@ impl App {
                 if self.st.timer.as_ref().is_some_and(|t| t.paused.is_none() && t.left().is_zero()) {
                     self.timer_done();
                 }
-                self.dirty |= topic::TIMER | if self.shown.panel.as_ref().is_some_and(|p| p.what == What::Home) { topic::MEDIA } else { 0 };
+                self.dirty |= topic::TIMER | if self.shown.panel.as_ref().is_some_and(|p| matches!(p.what, What::Home | What::Control)) { topic::MEDIA } else { 0 };
             }
             Tick::Device => {
-                if self.panel() == Some(&What::Settings(Page::Display)) {
+                if matches!(self.panel(), Some(What::Settings(Page::Display) | What::Control)) {
                     let pair = monolith_bridge::DisplayState::with_publisher();
                     let next = pair.map(|(device, _)| device);
                     let scene = pair.and_then(|(_, pid)| monolith_bridge::SceneInfo::latest(pid));
@@ -612,7 +612,7 @@ impl App {
                                 self.grab = crate::input::Grab::None;
                                 win::capture(None);
                             }
-                        } else if next.is_some_and(|s| s.connected) && self.st.display.is_none_or(|s| !s.connected) {
+                        } else if self.panel() != Some(&What::Control) && next.is_some_and(|s| s.connected) && self.st.display.is_none_or(|s| !s.connected) {
                             monolith_bridge::Choice::ReadGallery.send();
                         }
                         self.st.agent_present = present;
@@ -629,8 +629,12 @@ impl App {
                     Some(What::Widget(i)) => Some(*i),
                     _ => None,
                 };
-                let control = self.panel() == Some(&What::Settings(Page::Display));
-                let want = |i: Island| widget == Some(i) || bar && self.st.cfg.bar.order.contains(&i) || control && matches!(i, Island::Ai | Island::Cpu | Island::Memory);
+                let control = matches!(self.panel(), Some(What::Settings(Page::Display) | What::Control));
+                let want = |i: Island| {
+                    widget == Some(i)
+                        || bar && (if self.st.cfg.bar.island { matches!(i, Island::Cpu | Island::Ai) } else { self.st.cfg.bar.order.contains(&i) })
+                        || control && matches!(i, Island::Ai | Island::Cpu | Island::Memory)
+                };
                 let mask = os::stats::SampleMask { ai: want(Island::Ai), cpu: want(Island::Cpu), mem: want(Island::Memory), disks: want(Island::Disk), net: want(Island::Network) };
                 if mask != os::stats::SampleMask::default() {
                     let top = match widget {
@@ -847,6 +851,16 @@ impl App {
                 self.dirty |= topic::CLOCK;
             }
             Ev::Power => self.power(),
+            Ev::Control => {
+                if self.st.control_key && self.visible && !self.game && self.covered.is_empty() {
+                    if self.panel() == Some(&What::Control) {
+                        self.close(true);
+                    } else {
+                        self.open(What::Control, None, None);
+                    }
+                }
+            }
+            Ev::Explorer if self.st.cfg.bar.island => (),
             Ev::Explorer => {
                 // A new taskbar knows nothing about the old one, nor about our strips.
                 if !self.run.trial {
@@ -1041,13 +1055,21 @@ impl App {
             }
             Msg::Windows(wins::Change::Moved) => self.after(Tick::Look, 60),
             Msg::Windows(wins::Change::Taskbar) => {
-                if !self.run.trial {
+                if !self.run.trial && !st.cfg.bar.island {
                     taskbar::cover();
                     self.after(Tick::Cover, 300);
                 }
             }
             Msg::Stats(s, top) => {
                 st.cpu.push_back(s.cpu);
+                if let Some(v) = s.hardware.and_then(|h| h.gpu) {
+                    st.gpu.push_back((v / 100.).clamp(0., 1.));
+                    if st.gpu.len() > 60 {
+                        st.gpu.pop_front();
+                    }
+                } else {
+                    st.gpu.clear();
+                }
                 st.traffic.push_back((s.down as f32, s.up as f32));
                 while st.cpu.len() > 60 {
                     st.cpu.pop_front();
@@ -1342,7 +1364,8 @@ impl App {
     /// Hide the taskbar, take the keys: whatever the settings say.
     pub fn take_over(&mut self) {
         let g = &self.st.cfg.general;
-        let on = !self.run.trial;
+        let on = !self.run.trial && !self.st.cfg.bar.island;
+        self.st.control_key = win::control_hotkey(self.host, !self.run.trial && self.st.cfg.bar.island && self.covered.is_empty());
         keys::WIN.store(on && g.win_key, Relaxed);
         keys::ALT_TAB.store(on && g.alt_tab, Relaxed);
         keys::VOLUME.store(on && g.media_keys, Relaxed);
@@ -1364,8 +1387,10 @@ impl App {
             // Better before there is a tray host of ours in between, but not at any price.
             taskbar::finish(Duration::from_millis(300));
             tray::start(self.link.post(Msg::Tray));
-        } else if on {
-            self.bar_lease = None;
+        } else if !self.run.trial {
+            self.cancel(Tick::Cover);
+            // Pixel also yields to the compact desktop, even though Explorer owns the taskbar.
+            self.bar_lease = if self.st.cfg.bar.island { self.bar_lease.take().or_else(monolith_bridge::BarLease::claim) } else { None };
             tray::stop();
             taskbar::give_back(Duration::ZERO);
             self.st.tray.clear();
@@ -1375,8 +1400,8 @@ impl App {
     /// Keep maximised windows off the bar, or keep an eye on whether they reach it.
     fn reserve(&mut self) {
         let c = &self.st.cfg;
-        wins::FOLLOW.store(c.bar.hide == Hide::Covered, Relaxed);
-        let on = c.bar.reserve_space && c.bar.hide == Hide::Never && c.general.replace_taskbar && !self.run.trial;
+        wins::FOLLOW.store(!c.bar.island && c.bar.hide == Hide::Covered, Relaxed);
+        let on = !c.bar.island && c.bar.reserve_space && c.bar.hide == Hide::Never && c.general.replace_taskbar && !self.run.trial;
         for s in &mut self.screens {
             s.reserve(&self.st, on);
         }
@@ -1468,7 +1493,7 @@ impl App {
     /// foreground until its closing animation ends, so resume on focus return.
     fn follow_start(&mut self, front: isize, full: Option<isize>) {
         let cfg = &self.st.cfg;
-        if self.run.trial || self.run.hands_off || !self.visible || !cfg.general.win_key || cfg.games.release_keys || self.screens.is_empty() {
+        if self.run.trial || self.run.hands_off || !self.visible || cfg.bar.island || !cfg.general.win_key || cfg.games.release_keys || self.screens.is_empty() {
             self.start_handoff = StartHandoff::default();
             return;
         }
@@ -1509,7 +1534,7 @@ impl App {
         self.reached.clear();
         for s in &self.screens {
             let reaches = |w: &wins::Win| !w.minimized && wins::reaches(w.hwnd, s.m.id, s.area(&self.st));
-            if self.st.cfg.bar.hide == Hide::Covered && self.st.wins.iter().any(reaches) {
+            if !self.st.cfg.bar.island && self.st.cfg.bar.hide == Hide::Covered && self.st.wins.iter().any(reaches) {
                 self.reached.push(s.m.id);
             }
             // What is in front on that screen decides, not only what has the keyboard.
@@ -1550,6 +1575,10 @@ impl App {
                 self.after(Tick::Look, 400);
             }
         }
+        // Never consume the control shortcut or activate an invisible panel over a full-screen app.
+        if self.st.cfg.bar.island && !self.run.trial && self.covered.is_empty() != covered.is_empty() {
+            self.st.control_key = win::control_hotkey(self.host, covered.is_empty());
+        }
         self.covered = covered;
         self.aside();
     }
@@ -1560,7 +1589,7 @@ impl App {
             let full = self.covered.contains(&id);
             self.screens[n].keep_off(&self.st, full);
             let s = &self.screens[n];
-            let away = full || self.st.cfg.bar.hide == Hide::Always || self.reached.contains(&id);
+            let away = full || !self.st.cfg.bar.island && (self.st.cfg.bar.hide == Hide::Always || self.reached.contains(&id));
             // It does not leave from under the pointer, except for something that is full screen.
             if away && !full && s.side == Side::Here && self.revealed.is_none() && self.near(s) {
                 self.revealed = Some(id);
@@ -1574,13 +1603,17 @@ impl App {
             let shot = panel.is_some() && self.panel() == Some(&What::Shot);
             // Nor does the pill, while it is pointed at.
             let pointed = s.side == Side::Pill && matches!(self.hover, Some((w, Slot::Bar(Island::Pill), _)) if w == s.input);
-            let side = Side::of(Scene {
-                away,
-                revealed: self.revealed == Some(id),
-                used: panel == Some(false) && !shot || panel.is_none() && menu,
-                middle: panel == Some(true) || cargo || self.shown.picker.as_ref().is_some_and(|p| p.monitor == id),
-                news: pointed || shot || self.news(full),
-            });
+            let side = if full && self.st.cfg.bar.island {
+                Side::Gone
+            } else {
+                Side::of(Scene {
+                    away,
+                    revealed: self.revealed == Some(id),
+                    used: panel == Some(false) && !shot || panel.is_none() && menu,
+                    middle: panel == Some(true) || cargo || self.shown.picker.as_ref().is_some_and(|p| p.monitor == id),
+                    news: pointed || shot || self.news(full),
+                })
+            };
             if s.side != side {
                 let from = self.along(&self.screens[n]);
                 self.screens[n].step_aside(&self.st, self.motion, side, from);
@@ -1611,7 +1644,7 @@ impl App {
     /// How far the pointer is from the edge the bar is at, if it is on that screen.
     pub fn depth(&self, s: &Overlay) -> Option<i32> {
         let (x, y) = self.pointer();
-        (util::monitor_at(x, y) == s.m.id).then_some(if self.st.cfg.bar.edge == Edge::Bottom { s.m.y + s.m.h - y } else { y - s.m.y })
+        (util::monitor_at(x, y) == s.m.id).then_some(if self.st.cfg.bar.position() == Edge::Bottom { s.m.y + s.m.h - y } else { y - s.m.y })
     }
     /// Where along the bar the pointer is, if it is on that screen.
     fn along(&self, s: &Overlay) -> Option<f32> {
@@ -1704,7 +1737,7 @@ impl App {
         };
         let from = from.or_else(|| {
             let s = self.screen(monitor)?;
-            if !self.st.cfg.bar.floating_panels || crate::overlay::panel_owner(&what).is_none() {
+            if self.st.cfg.bar.island || !self.st.cfg.bar.floating_panels || crate::overlay::panel_owner(&what).is_none() {
                 return s.island(island).or_else(|| s.island(Island::Pill));
             }
             // Keyboard shortcuts and deeper Quick settings pages use the same button as a click.
@@ -2125,7 +2158,7 @@ impl App {
             }
             self.after(Tick::Restyle, 25);
         }
-        if was.general.size != now.general.size || was.bar.edge != now.bar.edge || was.bar.all_screens != now.bar.all_screens {
+        if was.general.size != now.general.size || was.bar.island != now.bar.island || was.bar.edge != now.bar.edge || was.bar.all_screens != now.bar.all_screens {
             let open = self.shown.panel.clone();
             self.start_over();
             // Stay in the settings while trying things out.
@@ -2137,7 +2170,7 @@ impl App {
             let g = &c.general;
             (g.replace_taskbar, g.win_key, g.alt_tab, g.media_keys, g.clips_key && c.feeds.clipboard, c.bar.reserve_space, c.bar.hide, c.games.step_aside, c.games.release_keys)
         };
-        if g(&was) != g(&now) {
+        if was.bar.island != now.bar.island || g(&was) != g(&now) {
             self.take_over();
             self.look_around();
         }

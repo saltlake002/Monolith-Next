@@ -23,6 +23,7 @@ use std::time::{Duration, Instant};
 #[derive(Clone, Debug, PartialEq)]
 pub enum What {
     Island(Island),
+    Control,
     Home,
     Start,
     Code,
@@ -316,6 +317,7 @@ pub struct State {
     pub accent: Color,
     /// Local time in seconds.
     pub now: i64,
+    pub control_key: bool,
     pub user: String,
 
     pub apps: Vec<os::apps::App>,
@@ -353,6 +355,7 @@ pub struct State {
     pub allow_display_sync: bool,
     pub stats: os::stats::Stats,
     pub cpu: VecDeque<f32>,
+    pub gpu: VecDeque<f32>,
     pub traffic: VecDeque<(f32, f32)>,
     pub top: Vec<os::stats::Process>,
 
@@ -423,6 +426,7 @@ impl State {
             look,
             accent,
             now,
+            control_key: false,
             user: String::new(),
             apps: vec![],
             wins: vec![],
@@ -456,6 +460,7 @@ impl State {
             allow_display_sync: true,
             stats: Default::default(),
             cpu: Default::default(),
+            gpu: Default::default(),
             traffic: Default::default(),
             top: vec![],
             notes: vec![],

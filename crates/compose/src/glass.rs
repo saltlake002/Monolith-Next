@@ -5,7 +5,7 @@
 use crate::effect::Effect;
 use crate::gfx::Gfx;
 use smooth_motion::{Animated, Spring};
-use smooth_shapes::color::{Color, Palette};
+use smooth_shapes::color::{rgb, Color, Palette};
 use smooth_shapes::{rect, Rect};
 use std::cell::{Cell, RefCell};
 use std::rc::Rc;
@@ -92,6 +92,9 @@ pub struct Glass {
     props: CompositionPropertySet,
     backdrop: SpriteVisual,
     tint: SpriteVisual,
+    sheen: SpriteVisual,
+    reflection: SpriteVisual,
+    light: RefCell<Option<CompositionRadialGradientBrush>>,
     shadow: SpriteVisual,
     rim: ShapeVisual,
     /// Clipped to the shape; its origin is the overlay's origin.
@@ -139,7 +142,9 @@ impl Glass {
         body.SetSize(Vector2 { X: overlay.0, Y: overlay.1 })?;
         body.SetClip(&c.CreateGeometricClipWithGeometry(&geo)?)?;
         let (backdrop, tint) = (c.CreateSpriteVisual()?, c.CreateSpriteVisual()?);
-        for v in [&backdrop, &tint] {
+        let sheen = c.CreateSpriteVisual()?;
+        let reflection = c.CreateSpriteVisual()?;
+        for v in [&backdrop, &tint, &sheen, &reflection] {
             v.StartAnimation(h!("Offset"), &pos3)?;
             v.StartAnimation(h!("Size"), &size)?;
             body.Children()?.InsertAtTop(v)?;
@@ -157,6 +162,15 @@ impl Glass {
         let shape = c.CreateSpriteShapeWithGeometry(&line)?;
         shape.SetStrokeThickness(1.0)?;
         rim.Shapes()?.Append(&shape)?;
+        // A second, softer reflection just inside the edge. Both contours follow the
+        // compositor spring, including while the capsule changes its corner radius.
+        let bevel = c.CreateRoundedRectangleGeometry()?;
+        bevel.StartAnimation(h!("Offset"), &expr(h!("Vector2(g.px - g.w * g.ax + 2, g.py - g.h * g.ay + 2)"))?)?;
+        bevel.StartAnimation(h!("Size"), &expr(h!("Vector2(Max(g.w - 4, 0), Max(g.h - 4, 0))"))?)?;
+        bevel.StartAnimation(h!("CornerRadius"), &expr(h!("Vector2(Max(Min(g.r, g.h / 2) - 2, 0), Max(Min(g.r, g.h / 2) - 2, 0))"))?)?;
+        let inner = c.CreateSpriteShapeWithGeometry(&bevel)?;
+        inner.SetStrokeThickness(2.)?;
+        rim.Shapes()?.Append(&inner)?;
 
         let kids = root.Children()?;
         kids.InsertAtTop(&shadow)?;
@@ -170,6 +184,9 @@ impl Glass {
             props,
             backdrop,
             tint,
+            sheen,
+            reflection,
+            light: RefCell::new(None),
             shadow,
             rim,
             content,
@@ -201,14 +218,23 @@ impl Glass {
         Ok(x)
     }
 
-    pub fn style(&self, s: &GlassStyle, p: &Palette) -> Result<()> {
+    pub fn style(&self, s: &GlassStyle, p: &Palette, crystal: bool) -> Result<()> {
         let c = &self.gfx.compositor;
         match &s.backdrop {
             Backdrop::Live => {
                 if let Ok(behind) = c.CreateHostBackdropBrush() {
                     // Raw blur washes colours out; put some life back.
                     let src = CompositionEffectSourceParameter::Create(h!("behind"))?;
-                    let fx = Effect::saturation(src.cast::<IGraphicsEffectSource>()?, if p.dark { 1.55 } else { 1.35 });
+                    let fx = Effect::saturation(
+                        src.cast::<IGraphicsEffectSource>()?,
+                        if crystal {
+                            1.25
+                        } else if p.dark {
+                            1.55
+                        } else {
+                            1.35
+                        },
+                    );
                     let brush = c.CreateEffectFactory(&fx)?.CreateBrush()?;
                     brush.SetSourceParameter(h!("behind"), &behind)?;
                     self.backdrop.SetBrush(&brush)?;
@@ -240,24 +266,64 @@ impl Glass {
             self.backdrop.StartAnimation(h!("Offset"), &expr(h!("Vector3(g.px - g.w * g.ax, g.py - g.h * g.ay, 0)"))?)?;
             self.backdrop.StartAnimation(h!("Size"), &expr(h!("Vector2(g.w, g.h)"))?)?;
         }
-        let tint = c.CreateLinearGradientBrush()?;
-        tint.SetStartPoint(Vector2 { X: 0.0, Y: 0.0 })?;
-        tint.SetEndPoint(Vector2 { X: 0.0, Y: 1.0 })?;
-        tint.ColorStops()?.Append(&c.CreateColorGradientStopWithOffsetAndColor(0.0, ui_color(p.tint.0))?)?;
-        tint.ColorStops()?.Append(&c.CreateColorGradientStopWithOffsetAndColor(1.0, ui_color(p.tint.1))?)?;
-        self.tint.SetBrush(&tint)?;
-
-        let rim = c.CreateLinearGradientBrush()?;
-        rim.SetStartPoint(Vector2 { X: 0.0, Y: 0.0 })?;
-        rim.SetEndPoint(Vector2 { X: 0.0, Y: 1.0 })?;
-        rim.ColorStops()?.Append(&c.CreateColorGradientStopWithOffsetAndColor(0.0, ui_color(p.rim))?)?;
-        rim.ColorStops()?.Append(&c.CreateColorGradientStopWithOffsetAndColor(1.0, ui_color(p.rim.alpha(p.rim.a * 0.3)))?)?;
-        self.rim.Shapes()?.GetAt(0)?.cast::<CompositionSpriteShape>()?.SetStrokeBrush(&rim)?;
+        let gradient = |dx: f32, stops: &[(f32, Color)]| -> Result<CompositionLinearGradientBrush> {
+            let b = c.CreateLinearGradientBrush()?;
+            b.SetStartPoint(Vector2 { X: 0., Y: 0. })?;
+            b.SetEndPoint(Vector2 { X: dx, Y: 1. })?;
+            for &(at, color) in stops {
+                b.ColorStops()?.Append(&c.CreateColorGradientStopWithOffsetAndColor(at, ui_color(color))?)?;
+            }
+            Ok(b)
+        };
+        let outline = self.rim.Shapes()?.GetAt(0)?.cast::<CompositionSpriteShape>()?;
+        let bevel = self.rim.Shapes()?.GetAt(1)?.cast::<CompositionSpriteShape>()?;
+        let clear = crystal && !matches!(s.backdrop, Backdrop::Solid);
+        self.sheen.SetIsVisible(clear)?;
+        self.reflection.SetIsVisible(clear)?;
+        self.light.replace(None);
+        if clear {
+            let white = Color::WHITE;
+            let ice = rgb(0xdaf4ff);
+            let (a, b) = p.tint;
+            let base = if p.dark { rgb(0x101823) } else { rgb(0xeff8ff) };
+            let body = |tone: Color, factor: f32| tone.mix(base, 0.55).alpha(tone.a * factor);
+            self.tint.SetBrush(&gradient(0.0, &[(0., body(a, 0.84)), (0.45, body(a, 0.78)), (1., body(b, 0.84))])?)?;
+            // Specular highlights arrive from the upper left and return at the lower right.
+            self.sheen.SetBrush(&gradient(1., &[(0., white.alpha(0.15)), (0.24, ice.alpha(0.032)), (0.52, ice.alpha(0.0)), (0.81, white.alpha(0.018)), (1., ice.alpha(0.115))])?)?;
+            outline.SetStrokeBrush(&gradient(
+                1.,
+                &[(0., white.alpha(0.9)), (0.13, white.alpha(0.42)), (0.32, ice.alpha(0.14)), (0.48, ice.alpha(0.055)), (0.76, white.alpha(0.135)), (1., white.alpha(0.79))],
+            )?)?;
+            // Move the reflection independently of the backdrop and the text. There
+            // is no screen capture or CPU redraw when the pointer crosses the glass.
+            if let Ok(light) = c.CreateRadialGradientBrush() {
+                light.SetEllipseRadius(Vector2 { X: 0.67, Y: 0.76 })?;
+                for (at, color) in [(0., rgb(0xc1edff).alpha(0.13)), (0.58, rgb(0x93c9ff).alpha(0.04)), (1., ice.alpha(0.))] {
+                    light.ColorStops()?.Append(&c.CreateColorGradientStopWithOffsetAndColor(at, ui_color(color))?)?;
+                }
+                self.reflection.SetBrush(&light)?;
+                self.light.replace(Some(light));
+                self.reflect(None)?;
+            }
+            bevel.SetStrokeBrush(&gradient(0., &[(0., white.alpha(0.16)), (0.18, ice.alpha(0.015)), (0.56, white.alpha(0.)), (0.94, ice.alpha(0.025)), (1., ice.alpha(0.13))])?)?;
+        } else {
+            self.tint.SetBrush(&gradient(0., &[(0., p.tint.0), (1., p.tint.1)])?)?;
+            outline.SetStrokeBrush(&gradient(0., &[(0., p.rim), (1., p.rim.alpha(p.rim.a * 0.3))])?)?;
+            bevel.SetStrokeBrush(&c.CreateColorBrushWithColor(ui_color(Color::WHITE.alpha(0.)))?)?;
+        }
 
         self.shadow.SetBrush(&s.shadow)?;
         let r = s.shadow_reach;
         self.shadow.StartAnimation(h!("Offset"), &expr(&HSTRING::from(format!("Vector3(g.px - g.w * g.ax - {r}, g.py - g.h * g.ay - {r} + {}, 0)", (r * 0.18).round())))?)?;
         self.shadow.StartAnimation(h!("Size"), &expr(&HSTRING::from(format!("Vector2(g.w + {}, g.h + {})", r * 2.0, r * 2.0)))?)
+    }
+
+    pub fn reflect(&self, point: Option<(f32, f32)>) -> Result<()> {
+        if let Some(brush) = self.light.borrow().as_ref() {
+            let (x, y) = point.unwrap_or((0.18, 0.));
+            brush.SetEllipseCenter(Vector2 { X: x, Y: y })?;
+        }
+        Ok(())
     }
 
     pub fn resize_overlay(&self, w: f32, h: f32) -> Result<()> {

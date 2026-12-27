@@ -49,6 +49,7 @@ pub enum Ev {
     Shell(u32, isize),
     Clipboard,
     Settings(u32),
+    Control,
     Display,
     /// Woke up from sleep.
     Resumed,
@@ -218,6 +219,7 @@ unsafe extern "system" fn proc(h: HWND, m: u32, w: WPARAM, l: LPARAM) -> LRESULT
             }
             WM_CLIPBOARDUPDATE => push(Ev::Clipboard),
             WM_SETTINGCHANGE => push(Ev::Settings(w.0 as u32)),
+            WM_HOTKEY if w.0 == CONTROL_ID as usize => push(Ev::Control),
             WM_DISPLAYCHANGE | WM_DPICHANGED => push(Ev::Display),
             WM_POWERBROADCAST => match w.0 as u32 {
                 PBT_APMRESUMEAUTOMATIC => push(Ev::Resumed),
@@ -438,6 +440,14 @@ pub fn call(c: Call) -> Option<u32> {
         let mut pid = 0;
         GetWindowThreadProcessId(h, Some(&mut pid));
         PostMessageW(Some(h), call_message(), WPARAM(c as usize), LPARAM(0)).ok().map(|_| pid)
+    }
+}
+
+const CONTROL_ID: i32 = 0x4d49;
+pub fn control_hotkey(host: isize, on: bool) -> bool {
+    unsafe {
+        let _ = UnregisterHotKey(Some(hwnd(host)), CONTROL_ID);
+        on && RegisterHotKey(Some(hwnd(host)), CONTROL_ID, MOD_CONTROL | MOD_ALT | MOD_NOREPEAT, VK_SPACE.0 as u32).is_ok()
     }
 }
 

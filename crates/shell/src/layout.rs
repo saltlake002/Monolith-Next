@@ -16,6 +16,12 @@ pub const STRIP: f32 = bar::PILL_H + MARGIN * 2.0 - 4.0;
 /// Places in units of the interface, on a screen of `w`×`h` such units. Fills in `ctx.apps`.
 /// `grown`: an island that has turned into a panel of that size; the others make room for it.
 pub fn islands(st: &State, sh: &Shared, ctx: &mut Ctx, grown: Option<(Island, (f32, f32))>) -> Vec<(Island, Rect)> {
+    if st.cfg.bar.island {
+        ctx.apps = 0;
+        let (w, h) = grown.map(|(_, size)| size).unwrap_or_else(|| bar::size(st, sh, *ctx, Island::Pill));
+        let w = w.min((ctx.w - MARGIN * 2.).max(1.));
+        return vec![(Island::Pill, rect((ctx.w - w) * 0.5, 9., w, h.min((ctx.h - 72.).max(1.))))];
+    }
     let order = &st.cfg.bar.order;
     let mid = order.iter().position(|i| *i == Island::Pill).unwrap_or(0);
     let mut items: Vec<_> = order.iter().map(|i| Item { kind: *i, w: if *i == Island::Apps { 0.0 } else { bar::size(st, sh, *ctx, *i).0 } }).collect();
@@ -49,7 +55,7 @@ pub fn islands(st: &State, sh: &Shared, ctx: &mut Ctx, grown: Option<(Island, (f
         };
         placed = grow(&placed, i, s.0, hold, ctx.w, GAP, MARGIN);
     }
-    let bottom = st.cfg.bar.edge == Edge::Bottom;
+    let bottom = st.cfg.bar.position() == Edge::Bottom;
     let line = if bottom { ctx.h - MARGIN - bar::PILL_H / 2.0 } else { MARGIN + bar::PILL_H / 2.0 };
     let place = |p: Placed<Island>| {
         let rest = if p.kind == Island::Pill { bar::PILL_H } else { bar::H };
@@ -71,7 +77,7 @@ pub fn popover(st: &State, ctx: Ctx, from: Rect, size: (f32, f32)) -> Rect {
     let w = size.0.min((ctx.w - 2.0 * MARGIN).max(1.0));
     let h = size.1.min((ctx.h - inset - MARGIN).max(1.0));
     let x = (from.cx() - w / 2.0).clamp(MARGIN, (ctx.w - w - MARGIN).max(MARGIN));
-    let y = if st.cfg.bar.edge == Edge::Bottom { ctx.h - inset - h } else { inset };
+    let y = if st.cfg.bar.position() == Edge::Bottom { ctx.h - inset - h } else { inset };
     rect(x, y, w, h)
 }
 
@@ -79,12 +85,12 @@ pub fn popover(st: &State, ctx: Ctx, from: Rect, size: (f32, f32)) -> Rect {
 pub fn above(st: &State, ctx: Ctx, from: Rect, s: (f32, f32), gap: f32) -> Rect {
     let x = (from.cx() - s.0 / 2.0).clamp(MARGIN, (ctx.w - s.0 - MARGIN).max(MARGIN));
     let bottom = ctx.h - MARGIN - bar::PILL_H;
-    let y = if st.cfg.bar.edge == Edge::Bottom { from.y.min(bottom + 3.0) - gap - s.1 } else { from.bottom().max(MARGIN + bar::PILL_H - 3.0) + gap };
+    let y = if st.cfg.bar.position() == Edge::Bottom { from.y.min(bottom + 3.0) - gap - s.1 } else { from.bottom().max(MARGIN + bar::PILL_H - 3.0) + gap };
     rect(x, y.clamp(MARGIN, (ctx.h - s.1 - MARGIN).max(MARGIN)), s.0, s.1)
 }
 /// A menu at a point: beside the pointer, or next to the bar, never off the screen.
 pub fn at(st: &State, ctx: Ctx, x: f32, y: f32, s: (f32, f32)) -> Rect {
-    let bottom = st.cfg.bar.edge == Edge::Bottom;
+    let bottom = st.cfg.bar.position() == Edge::Bottom;
     if if bottom { y > ctx.h - STRIP } else { y < STRIP } {
         return above(st, ctx, rect(x, if bottom { ctx.h - STRIP } else { STRIP }, 0.0, 0.0), s, 4.0);
     }
@@ -133,6 +139,25 @@ mod tests {
         assert!(width > 42.0 && width <= ctx.w * 0.2);
     }
 
+    #[test]
+    fn compact_desktop_preserves_the_classic_layout() {
+        let sh = shared();
+        let (mut ctx, mut st) = screen(1920., 1080.);
+        st.cfg.bar.edge = Edge::Bottom;
+        let classic = islands(&st, &sh, &mut ctx, None);
+        st.cfg.bar.island = true;
+        for grown in [None, Some((Island::Pill, (416., 428.)))] {
+            let v = islands(&st, &sh, &mut ctx, grown);
+            assert_eq!(v.len(), 1);
+            let (kind, r) = v[0];
+            assert_eq!(kind, Island::Pill);
+            assert_eq!(r.cx(), 960.);
+            assert_eq!(r.y, 9.);
+            assert_eq!(r.h, if grown.is_none() { 38. } else { 428. });
+        }
+        st.cfg.bar.island = false;
+        assert_eq!(islands(&st, &sh, &mut ctx, None), classic);
+    }
     #[test]
     fn neighbours_make_room_for_an_open_panel() {
         let sh = shared();

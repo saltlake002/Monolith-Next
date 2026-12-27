@@ -194,9 +194,13 @@ fn rows(l: &mut List, p: Page) {
             l.pick(tr("Clock"), "", picks!(cfg.general.clock, general.clock; tr("Automatic") => Clock::Auto, "24 h" => Clock::H24, "12 h" => Clock::H12));
             l.toggle(tr("Week starts on Monday"), "", cfg.general.week_starts_monday, |c| c.general.week_starts_monday ^= true);
             l.section("Monolith");
+            l.pick(tr("Desktop mode"), "", picks!(cfg.bar.island,bar.island; tr("Island") => true, tr("Full bar") => false));
             l.button(tr("Case display"), tr("Display, gallery and sensors"), tr("Open"), Act::Open(What::Settings(Page::Display)));
             l.section("Windows");
             l.switch(tr("Start with Windows"), "", st.autostart, Act::Autostart(!st.autostart));
+            if cfg.bar.island {
+                return;
+            }
             l.toggle(tr("Replace the taskbar"), tr("The Windows taskbar hides while this runs"), cfg.general.replace_taskbar, |c| c.general.replace_taskbar ^= true);
             l.toggle(tr("Step aside for games"), tr("Hides the bar while a game is full screen"), cfg.games.step_aside, |c| c.games.step_aside ^= true);
             if cfg.games.step_aside {
@@ -227,6 +231,13 @@ fn rows(l: &mut List, p: Page) {
             if !st.look.animations {
                 l.note(tr("Animation effects are switched off in Windows, so everything appears at once here too."));
             }
+        }
+        Page::Bar | Page::Keys if cfg.bar.island => {
+            l.section(tr("Island"));
+            l.pick(tr("Desktop mode"), "", picks!(cfg.bar.island,bar.island; tr("Island") => true, tr("Full bar") => false));
+            l.toggle(tr("On every screen"), "", cfg.bar.all_screens, |c| c.bar.all_screens ^= true);
+            l.button(tr("Control center"), if st.control_key { "Ctrl + Alt + Space" } else { tr("Click the island") }, tr("Open"), Act::Open(What::Control));
+            l.section(tr("Windows keeps its taskbar and shortcuts"));
         }
         Page::Bar => {
             l.section(tr("Position"));

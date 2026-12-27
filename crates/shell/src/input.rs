@@ -241,6 +241,13 @@ impl App {
         let win = self.screens[n].input;
         let hit = at.and_then(|(x, y)| self.screens[n].hit(&self.st, x, y)).map(|(s, p)| (win, s, p));
         self.pointer = at.map(|(x, y)| (win, x, y));
+        if self.st.cfg.bar.island && !self.motion.reduced {
+            if let Some(s) = self.screens[n].surface(Slot::Bar(Island::Pill)) {
+                let r = s.rect;
+                let light = at.filter(|(x, y)| r.contains(*x, *y)).map(|(x, y)| ((x - r.x) / r.w, (y - r.y) / r.h));
+                let _ = s.glass.reflect(light);
+            }
+        }
         let over_apps = matches!(hit, Some((_, Slot::Bar(Island::Apps), _)));
         if hit == self.hover {
             if let (true, Some((x, _))) = (over_apps, at) {

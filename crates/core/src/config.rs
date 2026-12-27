@@ -167,6 +167,7 @@ pub struct Look {
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct Bar {
+    pub island: bool,
     pub edge: Edge,
     pub order: Vec<Island>,
     pub all_screens: bool,
@@ -193,6 +194,14 @@ pub struct Bar {
 }
 
 impl Bar {
+    pub fn position(&self) -> Edge {
+        if self.island {
+            Edge::Top
+        } else {
+            self.edge
+        }
+    }
+
     pub fn toggle_tray_pin(&mut self, key: &str) {
         if self.tray_pins.iter().any(|k| k == key) {
             self.tray_pins.retain(|k| k != key);
@@ -322,6 +331,7 @@ impl Default for Bar {
     fn default() -> Self {
         use Island::*;
         Self {
+            island: false,
             edge: Edge::Bottom,
             order: vec![Disk, Memory, Cpu, Status, Pill, Apps, Ai],
             all_screens: true,
