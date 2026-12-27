@@ -6,7 +6,7 @@
 
 typedef struct {
     lv_obj_t *root;
-    lv_obj_t *hits[UI_DOCK_COUNT], *bars[UI_DOCK_COUNT];
+    lv_obj_t *tiles[UI_DOCK_COUNT], *bars[UI_DOCK_COUNT];
     lv_obj_t *nums[UI_DOCK_COUNT], *labels[UI_DOCK_COUNT];
 } ui_dock_t;
 

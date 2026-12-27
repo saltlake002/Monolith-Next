@@ -129,13 +129,20 @@ def render(temp, elf, sample_count):
 def main():
     parser = argparse.ArgumentParser()
     parser.add_argument("--export", type=Path, help="write actual LVGL scene frames as PPM")
+    parser.add_argument("--save-raw", type=Path, help="save raw BGR888 frames (72 faces + 10 scenes) without overwriting existing files")
     args = parser.parse_args()
     output = args.export.resolve() if args.export else None
+    raw_out = args.save_raw.resolve() if args.save_raw else None
+    if raw_out and raw_out.exists():
+        raise SystemExit(f"Refusing to overwrite existing raw evidence: {raw_out}")
     os.chdir(ROOT)
     expected = [line.split() for line in Path("tests/faces.sha256").read_text().splitlines()]
     with tempfile.TemporaryDirectory(dir="build", prefix="faces-") as work:
         temp = Path(work).relative_to(ROOT) if Path(work).is_absolute() else Path(work)
         frames = render(temp, compile_fixture(temp), len(expected) + 10)
+        if raw_out:
+            raw_out.parent.mkdir(parents=True, exist_ok=True)
+            shutil.copyfile(frames, raw_out)
         with frames.open("rb") as f:
             changed = [name for digest, name in expected if hashlib.sha256(f.read(FRAME_BYTES)).hexdigest() != digest]
             if output:

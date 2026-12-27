@@ -6,6 +6,7 @@
 // 4. 最近 98 天（14x7）双层泛光圆点活动热力图 + MATRIX 点状分隔线
 #include "mode_ai_stats.h"
 #include "widgets/ui_base.h"
+#include "ai_format.h"
 
 #include <stdio.h>
 #include <string.h>
@@ -79,25 +80,12 @@ static inline lv_color_t ui_green_col(void)
     return ui_theme_is_light() ? lv_color_hex(0x16A34A) : lv_color_hex(0x22C55E);
 }
 
-static void fmt_tok_k(uint64_t tok_k, char *buf, size_t sz)
-{
-    if (tok_k >= 1000000ULL) {
-        snprintf(buf, sz, "%.2fB", (double)tok_k / 1000000.0);
-    } else if (tok_k >= 1000ULL) {
-        const double m = (double)tok_k / 1000.0;
-        if (m >= 100.0) snprintf(buf, sz, "%.0fM", m);
-        else snprintf(buf, sz, "%.1fM", m);
-    } else if (tok_k > 0ULL) {
-        snprintf(buf, sz, "%lluK", (unsigned long long)tok_k);
-    } else {
-        snprintf(buf, sz, "0");
-    }
-}
-
 static void fmt_usd(uint32_t cents, char *buf, size_t sz)
 {
     const double usd = (double)cents / 100.0;
-    if (usd >= 1000.0) {
+    if (usd >= 1000000.0) {
+        snprintf(buf, sz, "$%.1fM", usd / 1000000.0);
+    } else if (usd >= 1000.0) {
         snprintf(buf, sz, "$%.2fK", usd / 1000.0);
     } else if (usd >= 100.0) {
         snprintf(buf, sz, "$%.0f", usd);
@@ -444,8 +432,9 @@ static void refresh_period_pills(void)
     for (uint8_t i = 0; i < AI_PERIOD_COUNT; i++) {
         if (s_per_btns[i] == NULL) continue;
         const bool act = (i == s_period);
-        ui_set_bg_color_if_changed(s_per_btns[i], act ? s_accent_col : UI_COLOR_SURFACE);
-        ui_set_text_color_if_changed(s_per_lbls[i], act ? lv_color_hex(0xFFFFFF) : UI_COLOR_MUTED);
+        ui_set_bg_color_if_changed(s_per_btns[i], act ? UI_COLOR_SURFACE_HI : UI_COLOR_BG);
+        ui_set_border_color_if_changed(s_per_btns[i], act ? s_accent_col : UI_COLOR_RULE);
+        ui_set_text_color_if_changed(s_per_lbls[i], act ? UI_COLOR_WHITE : UI_COLOR_SILVER);
     }
 }
 
@@ -476,12 +465,17 @@ static void create_quota_row(lv_obj_t *parent, uint8_t idx, int32_t y, const cha
 
     // 放大字号：左侧窗名 20px、中右剩余百分比 28px、最右重置倒计时 20px
     qr->lbl = ui_create_label(parent, def_lbl, &font_monolith_20, UI_COLOR_WHITE, 0);
+    lv_obj_set_width(qr->lbl, 218);
+    lv_label_set_long_mode(qr->lbl, LV_LABEL_LONG_DOT);
     lv_obj_set_pos(qr->lbl, 24, y + 6);
 
     qr->pct_lbl = ui_create_label(parent, "--%", &font_monolith_28, UI_COLOR_WHITE, 0);
     lv_obj_align(qr->pct_lbl, LV_ALIGN_TOP_RIGHT, -112, y);
 
     qr->rst_lbl = ui_create_label(parent, "--", &font_monolith_20, UI_COLOR_MUTED, 0);
+    lv_obj_set_width(qr->rst_lbl, 84);
+    lv_obj_set_style_text_align(qr->rst_lbl, LV_TEXT_ALIGN_RIGHT, 0);
+    lv_label_set_long_mode(qr->rst_lbl, LV_LABEL_LONG_DOT);
     lv_obj_align(qr->rst_lbl, LV_ALIGN_TOP_RIGHT, -24, y + 6);
 
     // 38x3 双层泛光点阵 LED 轨道（高 40px，上下留足 7px 泛光与标尺外扩，零裁剪）
@@ -525,7 +519,7 @@ void mode_ai_stats_create(lv_obj_t *parent)
     memset(s_heat, 0, sizeof(s_heat));
 
     // 1. 顶部标题 + 周期切换胶囊（90D / 7D / 1D，y=0..58）
-    lv_obj_t *hdr = ui_create_label(parent, "05 // QUOTA & TOKENS", &font_monolith_16, UI_COLOR_MUTED, 1);
+    lv_obj_t *hdr = ui_create_label(parent, "05 // TOKENS", &font_monolith_16, UI_COLOR_MUTED, 1);
     lv_obj_set_pos(hdr, 24, 22);
 
     static const char *per_names[AI_PERIOD_COUNT] = { "90D", "7D", "1D" };
@@ -550,32 +544,32 @@ void mode_ai_stats_create(lv_obj_t *parent)
     refresh_period_pills();
     ui_create_dotted_rule(parent, 24, 58, 392);
 
-    // 2. 剩余额度区（y=70..680，行距 90px，大字号标题与读数）
+    // 2. 剩余额度区（y=156..732，行距 84px，大字号标题与读数）
     lv_obj_t *c_hdr = ui_create_label(parent, "CODEX QUOTA", &font_monolith_20, UI_COLOR_MUTED, 2);
-    lv_obj_set_pos(c_hdr, 24, 70);
-    create_quota_row(parent, 0, 102, "SESSION 5H", AI_PROV_CODEX);
-    create_quota_row(parent, 1, 192, "WEEKLY 7D",  AI_PROV_CODEX);
+    lv_obj_set_pos(c_hdr, 24, 156);
+    create_quota_row(parent, 0, 188, "SESSION 5H", AI_PROV_CODEX);
+    create_quota_row(parent, 1, 272, "WEEKLY 7D",  AI_PROV_CODEX);
 
     lv_obj_t *a_hdr = ui_create_label(parent, "ANTIGRAVITY QUOTA", &font_monolith_20, UI_COLOR_MUTED, 2);
-    lv_obj_set_pos(a_hdr, 24, 288);
-    create_quota_row(parent, 2, 320, "GEMINI 5H",     AI_PROV_ANTIGRAVITY);
-    create_quota_row(parent, 3, 410, "GEMINI 7D",     AI_PROV_ANTIGRAVITY);
-    create_quota_row(parent, 4, 500, "CLAUDE/GPT 5H", AI_PROV_ANTIGRAVITY);
-    create_quota_row(parent, 5, 590, "CLAUDE/GPT 7D", AI_PROV_ANTIGRAVITY);
+    lv_obj_set_pos(a_hdr, 24, 356);
+    create_quota_row(parent, 2, 388, "GEMINI 5H",     AI_PROV_ANTIGRAVITY);
+    create_quota_row(parent, 3, 472, "GEMINI 7D",     AI_PROV_ANTIGRAVITY);
+    create_quota_row(parent, 4, 556, "CLAUDE/GPT 5H", AI_PROV_ANTIGRAVITY);
+    create_quota_row(parent, 5, 640, "CLAUDE/GPT 7D", AI_PROV_ANTIGRAVITY);
 
-    ui_create_dotted_rule(parent, 24, 680, 392);
+    ui_create_dotted_rule(parent, 24, 732, 392);
 
-    // 3. Token 总量与点阵构成（y=694..1194）
+    // 3. Token 总量与点阵构成（y=76..128 / 762..1194）
     s_total_lbl = ui_create_label(parent, "0", &font_monolith_44, UI_COLOR_WHITE, 0);
-    lv_obj_set_pos(s_total_lbl, 24, 694);
+    lv_obj_set_pos(s_total_lbl, 24, 76);
     lv_obj_add_flag(s_total_lbl, LV_OBJ_FLAG_CLICKABLE);
     lv_obj_add_event_cb(s_total_lbl, on_total_clicked, LV_EVENT_CLICKED, NULL);
 
     s_sess_lbl = ui_create_label(parent, "0 SESSIONS", &font_monolith_20, UI_COLOR_MUTED, 0);
-    lv_obj_align(s_sess_lbl, LV_ALIGN_TOP_RIGHT, -24, 694);
+    lv_obj_align(s_sess_lbl, LV_ALIGN_TOP_RIGHT, -24, 76);
 
     s_saved_lbl = ui_create_label(parent, "SAVED $0", &font_monolith_20, ui_green_col(), 0);
-    lv_obj_align(s_saved_lbl, LV_ALIGN_TOP_RIGHT, -24, 722);
+    lv_obj_align(s_saved_lbl, LV_ALIGN_TOP_RIGHT, -24, 104);
 
     // Antigravity vs Codex 38x2 泛光点阵占比条
     s_agy_split_lbl = ui_create_label(parent, "ANTIGRAVITY  --", &font_monolith_20, UI_COLOR_WHITE, 0);
@@ -605,6 +599,8 @@ void mode_ai_stats_create(lv_obj_t *parent)
     for (uint8_t i = 0; i < AI_MODEL_SLOTS; i++) {
         const int32_t my = 992 + (int32_t)i * 70;
         s_mrows[i].name_lbl = ui_create_label(parent, "--", &font_monolith_20, UI_COLOR_WHITE, 0);
+        lv_obj_set_width(s_mrows[i].name_lbl, 176);
+        lv_label_set_long_mode(s_mrows[i].name_lbl, LV_LABEL_LONG_DOT);
         lv_obj_set_pos(s_mrows[i].name_lbl, 24, my);
 
         s_mrows[i].val_lbl = ui_create_label(parent, "--", &font_monolith_16, UI_COLOR_MUTED, 0);
@@ -720,10 +716,16 @@ void mode_ai_stats_update(const ai_snapshot_t *ai, const telemetry_snapshot_t *t
     const bool valid = (ai->usage_mask & (1U << s_period)) != 0;
     const ai_usage_period_t *p = &ai->periods[s_period];
     char tbuf[20], sbuf[28], svbuf[28];
-    fmt_tok_k(p->total_k, tbuf, sizeof(tbuf));
+    ui_format_tokens(p->total_k, tbuf, sizeof(tbuf));
     ui_label_set_text_if_changed(s_total_lbl, valid ? tbuf : "--");
 
-    snprintf(sbuf, sizeof(sbuf), "%lu SESSIONS", (unsigned long)p->sessions);
+    if (p->sessions >= 1000000) {
+        char compact[16];
+        ui_format_tokens(p->sessions / 1000, compact, sizeof(compact));
+        snprintf(sbuf, sizeof(sbuf), "%s SESSIONS", compact);
+    } else {
+        snprintf(sbuf, sizeof(sbuf), "%lu SESSIONS", (unsigned long)p->sessions);
+    }
     ui_label_set_text_if_changed(s_sess_lbl, valid ? sbuf : "-- SESSIONS");
 
     char usd_sv[16];
@@ -731,13 +733,13 @@ void mode_ai_stats_update(const ai_snapshot_t *ai, const telemetry_snapshot_t *t
     snprintf(svbuf, sizeof(svbuf), "SAVED %s", usd_sv);
     ui_label_set_text_if_changed(s_saved_lbl, valid ? svbuf : "SAVED --");
 
-    const uint64_t split_tot = p->agy_k + p->codex_k;
-    const int32_t agy_pct = (split_tot > 0) ? (int32_t)((p->agy_k * 100ULL) / split_tot) : 0;
+    const double split_tot = valid ? (double)p->agy_k + p->codex_k : 0;
+    const int32_t agy_pct = (split_tot > 0) ? (int32_t)((p->agy_k * 100.0) / split_tot) : 0;
     const int32_t cdx_pct = (split_tot > 0) ? (100 - agy_pct) : 0;
 
     char atok[16], ctok[16], line[48];
-    fmt_tok_k(p->agy_k, atok, sizeof(atok));
-    fmt_tok_k(p->codex_k, ctok, sizeof(ctok));
+    ui_format_tokens(p->agy_k, atok, sizeof(atok));
+    ui_format_tokens(p->codex_k, ctok, sizeof(ctok));
     snprintf(line, sizeof(line), "ANTIGRAVITY  %s (%d%%)", atok, (int)agy_pct);
     ui_label_set_text_if_changed(s_agy_split_lbl, valid ? line : "ANTIGRAVITY  --");
     update_simple_dotbar(&s_agy_split_bar, agy_pct,
@@ -748,15 +750,18 @@ void mode_ai_stats_update(const ai_snapshot_t *ai, const telemetry_snapshot_t *t
     update_simple_dotbar(&s_cdx_split_bar, cdx_pct, UI_COLOR_WHITE);
 
     // 三段构成点阵条
-    const uint64_t tsum = p->input_k + p->cache_k + p->output_k;
+    const double tsum = valid ? (double)p->input_k + p->cache_k + p->output_k : 0;
     int32_t cin = 0, ccache = 0, cout = 0;
     if (tsum > 0) {
-        cin = (int32_t)((p->input_k * (uint64_t)DOTBAR_COLS + tsum / 2ULL) / tsum);
-        cout = (int32_t)((p->output_k * (uint64_t)DOTBAR_COLS + tsum / 2ULL) / tsum);
+        cin = (int32_t)(((double)p->input_k * DOTBAR_COLS / tsum) + 0.5);
+        cout = (int32_t)(((double)p->output_k * DOTBAR_COLS / tsum) + 0.5);
         if (p->input_k > 0 && cin < 1) cin = 1;
         if (p->output_k > 0 && cout < 1) cout = 1;
+        if (cin + cout > DOTBAR_COLS) {
+            if (cin > cout) --cin;
+            else --cout;
+        }
         ccache = DOTBAR_COLS - cin - cout;
-        if (ccache < 0) ccache = 0;
     }
     if (cin != s_type_cols_in || ccache != s_type_cols_cache || cout != s_type_cols_out) {
         s_type_cols_in = cin;
@@ -766,9 +771,9 @@ void mode_ai_stats_update(const ai_snapshot_t *ai, const telemetry_snapshot_t *t
     }
 
     char in_s[16], ca_s[16], ou_s[16], leg_s[96];
-    fmt_tok_k(p->input_k, in_s, sizeof(in_s));
-    fmt_tok_k(p->cache_k, ca_s, sizeof(ca_s));
-    fmt_tok_k(p->output_k, ou_s, sizeof(ou_s));
+    ui_format_tokens(p->input_k, in_s, sizeof(in_s));
+    ui_format_tokens(p->cache_k, ca_s, sizeof(ca_s));
+    ui_format_tokens(p->output_k, ou_s, sizeof(ou_s));
     snprintf(leg_s, sizeof(leg_s), "IN %s  •  CACHE %s  •  OUT %s", in_s, ca_s, ou_s);
     ui_label_set_text_if_changed(s_type_legend_lbl, valid ? leg_s : "IN --  •  CACHE --  •  OUT --");
 
@@ -778,7 +783,7 @@ void mode_ai_stats_update(const ai_snapshot_t *ai, const telemetry_snapshot_t *t
         char nm[36], vl[64], mt[16], mc[16];
         if (m->tok_k > 0 && m->name[0]) {
             snprintf(nm, sizeof(nm), "%u %s", (unsigned)(i + 1U), m->name);
-            fmt_tok_k(m->tok_k, mt, sizeof(mt));
+            ui_format_tokens(m->tok_k, mt, sizeof(mt));
             fmt_usd(m->cost_cents, mc, sizeof(mc));
             snprintf(vl, sizeof(vl), "%s • %s (%u%%)", mc, mt, (unsigned)m->pct);
             const lv_color_t bc = (m->provider == AI_PROV_ANTIGRAVITY)

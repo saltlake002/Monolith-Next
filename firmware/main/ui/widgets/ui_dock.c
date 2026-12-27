@@ -23,29 +23,38 @@ void ui_dock_create(ui_dock_t *dock, lv_obj_t *parent, const char *const labels[
         lv_obj_set_pos(hit, i * tab_w, 0);
         lv_obj_set_style_bg_color(hit, UI_COLOR_BG, 0);
         lv_obj_set_style_bg_opa(hit, LV_OPA_TRANSP, 0);
-        lv_obj_set_style_border_width(hit, i > 0 ? 1 : 0, 0);
-        lv_obj_set_style_border_side(hit, LV_BORDER_SIDE_LEFT, 0);
-        lv_obj_set_style_border_color(hit, UI_COLOR_RULE_DIM, 0);
+        lv_obj_set_style_border_width(hit, 0, 0);
         lv_obj_set_style_radius(hit, 0, 0);
         lv_obj_set_style_shadow_width(hit, 0, 0);
         lv_obj_set_style_pad_all(hit, 0, 0);
         lv_obj_add_event_cb(hit, click, LV_EVENT_CLICKED, (void *)(uintptr_t)i);
-        dock->hits[i] = hit;
+        lv_obj_clear_flag(hit, LV_OBJ_FLAG_SCROLLABLE);
+
+        // Keep the whole 88 x 76 area interactive, including the gutters.
+        lv_obj_t *tile = lv_obj_create(hit);
+        dock->tiles[i] = tile;
+        lv_obj_remove_style_all(tile);
+        lv_obj_set_size(tile, tab_w - 10, UI_FOOTER_H - 12);
+        lv_obj_center(tile);
+        lv_obj_set_style_radius(tile, 12, 0);
+        lv_obj_set_style_bg_color(tile, UI_COLOR_SURFACE_HI, 0);
+        lv_obj_set_style_bg_opa(tile, LV_OPA_TRANSP, 0);
+        lv_obj_clear_flag(tile, LV_OBJ_FLAG_CLICKABLE | LV_OBJ_FLAG_SCROLLABLE);
 
         dock->bars[i] = lv_obj_create(hit);
-        lv_obj_set_size(dock->bars[i], tab_w - 16, 3);
-        lv_obj_set_style_radius(dock->bars[i], 0, 0);
+        lv_obj_set_size(dock->bars[i], 22, 3);
+        lv_obj_set_style_radius(dock->bars[i], 2, 0);
         lv_obj_set_style_border_width(dock->bars[i], 0, 0);
         lv_obj_set_style_bg_color(dock->bars[i], UI_COLOR_BG, 0);
         lv_obj_set_style_bg_opa(dock->bars[i], LV_OPA_TRANSP, 0);
         lv_obj_clear_flag(dock->bars[i], LV_OBJ_FLAG_CLICKABLE | LV_OBJ_FLAG_SCROLLABLE);
-        lv_obj_align(dock->bars[i], LV_ALIGN_TOP_MID, 0, 0);
+        lv_obj_align(dock->bars[i], LV_ALIGN_BOTTOM_MID, 0, -10);
 
         dock->nums[i] = ui_create_label(hit, s_mode_nums[i], &font_monolith_14, UI_COLOR_DIM, 1);
-        lv_obj_align(dock->nums[i], LV_ALIGN_TOP_MID, 0, 14);
+        lv_obj_align(dock->nums[i], LV_ALIGN_TOP_MID, 0, 12);
 
-        dock->labels[i] = ui_create_label(hit, labels[i], &font_monolith_16, UI_COLOR_MUTED, 2);
-        lv_obj_align(dock->labels[i], LV_ALIGN_BOTTOM_MID, 0, -14);
+        dock->labels[i] = ui_create_label(hit, labels[i], &font_monolith_20, UI_COLOR_SILVER, 1);
+        lv_obj_align(dock->labels[i], LV_ALIGN_TOP_MID, 0, 34);
     }
 }
 
@@ -55,8 +64,8 @@ void ui_dock_restyle(ui_dock_t *dock)
         lv_obj_set_style_bg_color(dock->root, UI_COLOR_BG, 0);
         lv_obj_set_style_border_color(dock->root, UI_COLOR_RULE, 0);
         for (uint8_t i = 0; i < UI_DOCK_COUNT; i++) {
-            if (dock->hits[i] != NULL) {
-                lv_obj_set_style_border_color(dock->hits[i], UI_COLOR_RULE_DIM, 0);
+            if (dock->tiles[i] != NULL) {
+                ui_set_bg_color_if_changed(dock->tiles[i], UI_COLOR_SURFACE_HI);
             }
         }
     }
@@ -66,10 +75,13 @@ void ui_dock_select(ui_dock_t *dock, uint8_t mode, lv_color_t accent)
 {
     for (uint8_t i = 0; i < UI_DOCK_COUNT; i++) {
         const bool active = (i == mode);
-        ui_set_text_color_if_changed(dock->nums[i], active ? accent : UI_COLOR_DIM);
-        ui_set_text_color_if_changed(dock->labels[i], active ? UI_COLOR_WHITE : UI_COLOR_MUTED);
+        ui_set_text_color_if_changed(dock->nums[i], active ? UI_COLOR_WHITE : UI_COLOR_MUTED);
+        ui_set_text_color_if_changed(dock->labels[i], active ? UI_COLOR_WHITE : UI_COLOR_SILVER);
         ui_set_bg_color_if_changed(dock->bars[i], active ? accent : UI_COLOR_BG);
         const lv_opa_t opa = active ? LV_OPA_COVER : LV_OPA_TRANSP;
+        if (lv_obj_get_style_bg_opa(dock->tiles[i], 0) != opa) {
+            lv_obj_set_style_bg_opa(dock->tiles[i], opa, 0);
+        }
         if (lv_obj_get_style_bg_opa(dock->bars[i], 0) != opa) {
             lv_obj_set_style_bg_opa(dock->bars[i], opa, 0);
         }

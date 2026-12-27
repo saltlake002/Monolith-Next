@@ -6,6 +6,7 @@
 #endif
 #include <string.h>
 #include "ui/ui_theme.h"
+#include "ui/ai_format.h"
 #include "ui/scenes.h"
 int test_runtime(void);
 #include "ui/widgets/ui_dock.h"
@@ -135,8 +136,27 @@ int main(void)
         sample(&tel, 0);
         ai_snapshot_t ai = {.has_live=true, .version=1, .active_cnt=1,
             .beacon_state=AI_STATE_WORKING, .codex_state=AI_STATE_WORKING, .usage_mask=7};
-        ai.quotas[0].rem_pct=73;
-        ai.periods[0].total_k=14200;
+        // Synthetic users exercise real zeroes, expired quotas and long sessions.
+        ai.run_sec = light ? 6000 : 85;
+        ai.beacon_state = ai.codex_state = light ? AI_STATE_ATTN : AI_STATE_WORKING;
+        strcpy(ai.headline, light ? "NEEDS ATTENTION" : "CODEX + T3");
+        strcpy(ai.codex_model, "CODEX");
+        ai.today_tok_k = ai.periods[2].codex_k = 860;
+        ai.periods[0] = (ai_usage_period_t){.total_k=14200, .agy_k=3100, .codex_k=11100,
+            .input_k=5200, .cache_k=7000, .output_k=2000, .sessions=128, .saved_cents=6195};
+        ai.quotas[0] = (ai_quota_slot_t){AI_PROV_CODEX, 73, 65, "2H 18M", "SESSION 5H"};
+        ai.quotas[1] = (ai_quota_slot_t){AI_PROV_CODEX, 46, 30, "3D", "WEEKLY 7D"};
+        ai.quotas[2] = (ai_quota_slot_t){AI_PROV_ANTIGRAVITY, 0, 2, "6M", "GEMINI 5H"};
+        ai.quotas[3] = (ai_quota_slot_t){AI_PROV_ANTIGRAVITY, 29, 31, "4D", "GEMINI 7D"};
+        ai.quotas[4] = (ai_quota_slot_t){AI_PROV_ANTIGRAVITY, -1, -1, "--", "CLAUDE/GPT 5H"};
+        ai.quotas[5] = (ai_quota_slot_t){AI_PROV_ANTIGRAVITY, -1, -1, "--", "CLAUDE/GPT 7D"};
+        ai.models[0] = (ai_model_entry_t){AI_PROV_CODEX, 11100, 8500, 78, "CODEX"};
+        ai.models[1] = (ai_model_entry_t){AI_PROV_ANTIGRAVITY, 3100, 1000, 22, "GEMINI"};
+        for (unsigned j=0; j<AI_CURVE_DAYS; ++j) {
+            ai.curve_agy[j] = (j * 7 + j / 3) % 15;
+            ai.curve_codex[j] = 8 + (j * 3 + j / 5) % 28;
+        }
+        for (unsigned j=0; j<AI_HEAT_DAYS; ++j) ai.heat[j] = (j * 13 + j / 4 + j / 7) % 5;
         for (int i = 0; i < UI_DOCK_COUNT; ++i) {
             for (int j = 0; j < UI_DOCK_COUNT; ++j) {
                 if (i == j) lv_obj_clear_flag(pages[j], LV_OBJ_FLAG_HIDDEN);
@@ -146,8 +166,30 @@ int main(void)
             scenes_refresh(&tel, &ai, i, false, NULL);
             ui_dock_select(&dock, i, ui_accent_color(tel.accent_rgb));
             lv_refr_now(disp);
+            for (int j = 0; j < UI_DOCK_COUNT; ++j) {
+                lv_obj_t *hit = lv_obj_get_parent(dock.tiles[j]);
+                if (lv_obj_get_width(hit) != 88 || lv_obj_get_height(hit) != 76 ||
+                    !lv_obj_has_flag(hit, LV_OBJ_FLAG_CLICKABLE) ||
+                    lv_obj_has_flag(dock.tiles[j], LV_OBJ_FLAG_CLICKABLE) ||
+                    (lv_obj_get_style_bg_opa(dock.tiles[j], 0) == LV_OPA_COVER) != (j == i)) return 1;
+            }
             if (fwrite(pixels, sizeof(pixels), 1, stdout) != 1) return 1;
         }
+        lv_color_t white = ui_accent_color(0xf5f5f3);
+        ui_dock_select(&dock, 4, white);
+        lv_refr_now(disp);
+        if (lv_color_eq(white, UI_COLOR_SURFACE_HI) ||
+            !lv_color_eq(lv_obj_get_style_bg_color(dock.bars[4], 0), white)) return 1;
     }
+    char text[16];
+    const uint64_t counts[] = {0, 999, 1000, 999499, 999500, UINT64_MAX};
+    const char *expected[] = {"0", "999K", "1.0M", "999M", "1.0B", "18.4Z"};
+    for (unsigned i = 0; i < sizeof(counts) / sizeof(counts[0]); ++i) {
+        ui_format_tokens(counts[i], text, sizeof(text));
+        if (strcmp(text, expected[i])) return 1;
+    }
+    if (strcmp(ui_format_elapsed(3599, text, sizeof(text)), "MM:SS") || strcmp(text, "59:59")) return 1;
+    if (strcmp(ui_format_elapsed(6000, text, sizeof(text)), "HH:MM") || strcmp(text, "01:40")) return 1;
+    if (strcmp(ui_format_elapsed(360000, text, sizeof(text)), "HOURS") || strcmp(text, "100H")) return 1;
     return fflush(stdout) == 0 ? 0 : 1;
 }

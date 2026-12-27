@@ -5,6 +5,7 @@
 // 底段：无边框 32x12 MATRIX 纵深渐变 + 峰顶双层泛光实时并发脉搏均衡器（点按任意位置置顶 T3 Code 并消警）
 #include "mode_ai_beacon.h"
 #include "widgets/ui_base.h"
+#include "ai_format.h"
 
 #include <math.h>
 #include <stdio.h>
@@ -70,21 +71,6 @@ static const char *state_word(uint8_t st)
         case AI_STATE_READY:   return "READY";
         case AI_STATE_ATTN:    return "ATTN";
         default:               return "STANDBY";
-    }
-}
-
-static void fmt_tokens_k(uint64_t tok_k, char *buf, size_t sz)
-{
-    if (tok_k >= 1000000ULL) {
-        snprintf(buf, sz, "%.2fB", (double)tok_k / 1000000.0);
-    } else if (tok_k >= 1000ULL) {
-        const double m = (double)tok_k / 1000.0;
-        if (m >= 100.0) snprintf(buf, sz, "%.0fM", m);
-        else snprintf(buf, sz, "%.1fM", m);
-    } else if (tok_k > 0ULL) {
-        snprintf(buf, sz, "%lluK", (unsigned long long)tok_k);
-    } else {
-        snprintf(buf, sz, "0");
     }
 }
 
@@ -248,7 +234,7 @@ static void beacon_matrix_draw_cb(lv_event_t *e)
 
             const int32_t px = ox + c * pitch_x;
             const int32_t py = oy + r * pitch_y;
-            draw_led_dot_bloom(layer, px, py, rad, col, intensity, true);
+            draw_led_dot_bloom(layer, px, py, rad, col, intensity * (s_beacon_state == AI_STATE_WORKING ? 0.72f : 1.0f), true);
         }
     }
 }
@@ -421,12 +407,12 @@ void mode_ai_beacon_create(lv_obj_t *parent, const mode_ai_beacon_callbacks_t *c
     s_hero_state_lbl = ui_create_label(parent, "STANDBY", &font_monolith_44, UI_COLOR_WHITE, 2);
     lv_obj_set_pos(s_hero_state_lbl, 56, 74);
 
-    s_hero_active_lbl = ui_create_label(parent, "0 ACTIVE", &font_monolith_20, UI_COLOR_MUTED, 1);
+    s_hero_active_lbl = ui_create_label(parent, "0 ACTIVE", &font_monolith_20, UI_COLOR_SILVER, 1);
     lv_obj_align(s_hero_active_lbl, LV_ALIGN_TOP_RIGHT, -24, 88);
 
-    // 3. 巨幅 20x12 全宽无边框双层泛光点阵图腾（y=146..502）
+    // 3. 巨幅 20x12 全宽无边框双层泛光点阵图腾（y=354..710）
     s_beacon_canvas = lv_obj_create(parent);
-    lv_obj_set_pos(s_beacon_canvas, 8, 146);
+    lv_obj_set_pos(s_beacon_canvas, 8, 354);
     lv_obj_set_size(s_beacon_canvas, 424, 356);
     lv_obj_set_style_bg_opa(s_beacon_canvas, LV_OPA_TRANSP, 0);
     lv_obj_set_style_border_width(s_beacon_canvas, 0, 0);
@@ -434,16 +420,16 @@ void mode_ai_beacon_create(lv_obj_t *parent, const mode_ai_beacon_callbacks_t *c
     lv_obj_clear_flag(s_beacon_canvas, LV_OBJ_FLAG_CLICKABLE | LV_OBJ_FLAG_SCROLLABLE);
     lv_obj_add_event_cb(s_beacon_canvas, beacon_matrix_draw_cb, LV_EVENT_DRAW_MAIN, NULL);
 
-    // 4. 悬浮 144px 读秒计时 + 一句话状态 + 今日实时快报（y=514..812）
+    // 4. 悬浮 144px 读秒计时 + 一句话状态 + 今日实时快报（y=148..340 / 728..810）
     s_timer_lbl = ui_create_label(parent, "00:00", &font_monolith_144, UI_COLOR_WHITE, 0);
     lv_obj_set_style_text_letter_space(s_timer_lbl, -4, 0);
-    lv_obj_align(s_timer_lbl, LV_ALIGN_TOP_MID, 0, 514);
+    lv_obj_align(s_timer_lbl, LV_ALIGN_TOP_MID, 0, 148);
 
     s_headline_lbl = ui_create_label(parent, "AI STANDBY", &font_monolith_20, UI_COLOR_MUTED, 1);
     lv_obj_set_width(s_headline_lbl, 392);
     lv_obj_set_style_text_align(s_headline_lbl, LV_TEXT_ALIGN_CENTER, 0);
-    lv_label_set_long_mode(s_headline_lbl, LV_LABEL_LONG_CLIP);
-    lv_obj_align(s_headline_lbl, LV_ALIGN_TOP_MID, 0, 678);
+    lv_label_set_long_mode(s_headline_lbl, LV_LABEL_LONG_DOT);
+    lv_obj_align(s_headline_lbl, LV_ALIGN_TOP_MID, 0, 308);
 
     lv_obj_t *tk_h = ui_create_label(parent, "TODAY TOKENS", &font_monolith_16, UI_COLOR_DIM, 1);
     lv_obj_set_pos(tk_h, 24, 728);
@@ -553,7 +539,7 @@ static void update_lane(engine_lane_t *ln, uint8_t st, uint32_t age_s, const cha
     ui_set_text_color_if_changed(ln->age_lbl, active ? col : UI_COLOR_DIM);
 
     char tk[16], tb[28];
-    fmt_tokens_k(today_tok_k, tk, sizeof(tk));
+    ui_format_tokens(today_tok_k, tk, sizeof(tk));
     snprintf(tb, sizeof(tb), "TODAY %s", tk);
     ui_label_set_text_if_changed(ln->tok_lbl, today_valid ? tb : "TODAY --");
 
@@ -574,32 +560,43 @@ void mode_ai_beacon_update(const ai_snapshot_t *ai, const telemetry_snapshot_t *
     s_last_ver = ai->version;
 
     const lv_color_t st_col = state_color(ai->beacon_state, s_accent_col);
-    ui_label_set_text_if_changed(s_hdr_status, ai->has_live ? "AI • LIVE" : "AI • IDLE");
+    char tbuf[16], header[32];
+    const char *unit = ui_format_elapsed(ai->run_sec, tbuf, sizeof(tbuf));
+    snprintf(header, sizeof(header), "LIVE • %s", unit);
+    ui_label_set_text_if_changed(s_hdr_status, ai->has_live ? header : "OFFLINE");
     ui_set_text_color_if_changed(s_hdr_status, ai->has_live ? st_col : UI_COLOR_DIM);
 
     if (s_hero_dot_canvas != NULL) {
         lv_obj_invalidate(s_hero_dot_canvas);
     }
-    ui_label_set_text_if_changed(s_hero_state_lbl, state_word(ai->beacon_state));
+    ui_label_set_text_if_changed(s_hero_state_lbl, ai->beacon_state == AI_STATE_ATTN ? "REVIEW" : state_word(ai->beacon_state));
     ui_set_text_color_if_changed(s_hero_state_lbl,
-                                 (ai->beacon_state == AI_STATE_STANDBY) ? UI_COLOR_WHITE : st_col);
+                                 (ai->beacon_state == AI_STATE_ATTN) ? st_col : UI_COLOR_WHITE);
 
     char act_buf[24];
     snprintf(act_buf, sizeof(act_buf), "%u ACTIVE", (unsigned)ai->active_cnt);
-    ui_label_set_text_if_changed(s_hero_active_lbl, act_buf);
+    ui_label_set_text_if_changed(s_hero_active_lbl, ai->has_live ? act_buf : "-- ACTIVE");
 
-    char tbuf[16];
-    const uint32_t mins = (ai->run_sec / 60U) % 100U;
-    const uint32_t secs = ai->run_sec % 60U;
-    snprintf(tbuf, sizeof(tbuf), "%02u:%02u", (unsigned)mins, (unsigned)secs);
+    const bool long_run = ai->run_sec >= 360000;
+    const lv_font_t *font = long_run ? &font_monolith_44 : &font_monolith_144;
+    if (lv_obj_get_style_text_font(s_timer_lbl, 0) != font) {
+        lv_obj_set_style_text_font(s_timer_lbl, font, 0);
+        lv_obj_set_style_text_letter_space(s_timer_lbl, long_run ? 0 : -4, 0);
+        lv_obj_align(s_timer_lbl, LV_ALIGN_TOP_MID, 0, long_run ? 197 : 148);
+    }
     ui_label_set_text_if_changed(s_timer_lbl, tbuf);
     ui_set_text_color_if_changed(s_timer_lbl,
                                  (ai->beacon_state == AI_STATE_WORKING) ? UI_COLOR_WHITE : UI_COLOR_MUTED);
 
-    ui_label_set_text_if_changed(s_headline_lbl, ai->headline[0] ? ai->headline : "AI STANDBY");
+    const char *fallback = !ai->has_live ? "WAITING FOR AGENT" :
+                           ai->beacon_state == AI_STATE_ATTN ? "NEEDS ATTENTION" :
+                           ai->codex_state == AI_STATE_WORKING ? "CODEX" :
+                           ai->agy_state == AI_STATE_WORKING ? "ANTIGRAVITY" : "";
+    ui_label_set_text_if_changed(s_headline_lbl, ai->headline[0] ? ai->headline : fallback);
+    ui_set_text_color_if_changed(s_headline_lbl, ai->beacon_state == AI_STATE_ATTN ? st_col : UI_COLOR_SILVER);
 
     char tok_buf[20], cost_buf[20];
-    fmt_tokens_k(ai->today_tok_k, tok_buf, sizeof(tok_buf));
+    ui_format_tokens(ai->today_tok_k, tok_buf, sizeof(tok_buf));
     fmt_cost_cents(ai->today_cost_cents, cost_buf, sizeof(cost_buf));
     const bool today_valid = (ai->usage_mask & (1U << 2)) != 0;
     ui_label_set_text_if_changed(s_today_tok_lbl, today_valid ? tok_buf : "--");
