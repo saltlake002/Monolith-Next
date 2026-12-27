@@ -203,9 +203,9 @@ impl StudioRenderer {
             "PROGRAM FILES · SHA-256",
         );
         let auto_txt = if rt_state.autostart_enabled {
-            "自启任务: 已启用 (CaseSubscreenAgent · 最高权限无 UAC)"
+            "自启任务: 已启用 (MonolithAgent · 独立高权限采集)"
         } else {
-            "自启任务: 未启用（开机不会自动启动后台监控守护）"
+            "自启任务: 未启用（桌面自带普通权限采集）"
         };
         self.text(
             rt,

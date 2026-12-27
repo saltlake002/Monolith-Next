@@ -1325,7 +1325,7 @@ fn detect_project_root() -> PathBuf {
         .to_owned()
 }
 
-fn check_autostart_enabled() -> bool {
+pub fn check_autostart_enabled() -> bool {
     let Some((ps, cmd)) = crate::tray::autostart_command("Check") else {
         return false;
     };
@@ -1435,12 +1435,11 @@ fn collect_inventory_blocking(project_root: &Path) -> InventorySnapshot {
         Err(_) => (None, None),
     };
     let autostart_enabled = check_autostart_enabled();
-    let installed_exe =
-        crate::program_files().map(|p| p.join("CaseSubscreen").join("case-subscreen-agent.exe"));
+    let installed_exe = crate::program_files().map(|p| p.join("Monolith").join("Monolith.exe"));
     let dev_release = project_root
         .join("target")
         .join("release")
-        .join("case-subscreen-agent.exe");
+        .join("Monolith.exe");
     let install_status = InstallStatus::from_paths(
         std::env::current_exe().ok(),
         installed_exe,
@@ -2163,7 +2162,7 @@ impl StudioRuntime {
                         let hwnd_raw = self.hwnd.0 as isize;
                         thread::spawn(move || {
                             let prompt = format!(
-                                "确认将新构建原子部署到 Program Files 并热重启？\n\n源文件: {}\n目标: C:\\Program Files\\CaseSubscreen\\case-subscreen-agent.exe\n版本变更: {} -> {}\nSHA-256: {}",
+                                "确认将新构建原子部署到 Program Files 并热重启？\n\n源文件: {}\n目标: C:\\Program Files\\Monolith\\Monolith.exe\n版本变更: {} -> {}\nSHA-256: {}",
                                 src.display(),
                                 old_short,
                                 new_short,
@@ -2790,10 +2789,8 @@ mod deploy_tests {
 
     #[test]
     fn install_status_detects_dev_and_installed_updates() {
-        let pf = PathBuf::from(r"C:\Program Files\CaseSubscreen\case-subscreen-agent.exe");
-        let dev = PathBuf::from(
-            r"D:\Project\case-subscreen\host-agent-rs\target\release\case-subscreen-agent.exe",
-        );
+        let pf = PathBuf::from(r"C:\Program Files\Monolith\Monolith.exe");
+        let dev = PathBuf::from(r"D:\Project\Monolith\target\release\Monolith.exe");
 
         // 1. Running from Program Files, newer dev build exists
         let st =

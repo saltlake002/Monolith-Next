@@ -21,12 +21,24 @@ Set-Location D:\Project\Monolith
 
 ## 日常使用
 
-- 正式切换前先退出原版 Smooth 与旧副屏 Agent，避免桌面、串口和开机启动项冲突。普通权限双击 Monolith.exe 使用原桌面配置，默认替换系统任务栏。已有 Agent 会继续运行，未运行时程序启动自己的副屏服务，退出桌面时一并关闭。独立启动的 Agent 仍可单独工作。
+- 正式切换前先退出原版 Smooth 与旧副屏 Agent，避免桌面、串口和开机启动项冲突。普通权限双击 Monolith.exe 使用原桌面配置，默认替换系统任务栏。已有 Agent 会继续运行。配置了 MonolithAgent 计划任务时，桌面会让计划任务启动副屏服务，避免普通权限实例抢先占用串口。没有此任务时桌面会启动自己的副屏服务，退出桌面时一并关闭。
 - 用 **设置 → 机箱副屏**、Win+A 底部屏幕图标、任务栏右键菜单或搜索“机箱副屏”进入。也可以运行 Monolith.exe --display。点击 CPU、GPU、内存或 AI 概览可查看详情。
 - 玻璃面板提供监控、音乐、画廊、AI、用量五页切换，支持亮度、表盘、旋转、温度提醒、自动场景、空闲延时和图库槽位。确认状态仅指页面与表盘。清除 AI 提醒不会批准任务。
 - “同步外观”立即应用桌面的深浅模式和强调色。“跟随桌面外观”默认关闭，开启后在桌面外观改变或新 Agent 上线时同步。手动修改会保留到下次同步。玻璃效果用于 Windows 桌面，副屏保留原生 LVGL 界面。
 - 高级操作保留在 Monolith Studio，包括图库上传、设备诊断、硬件权限与固件维护。Studio 中的开机任务只管理副屏服务。桌面开机启动由常规设置管理。
 - --desktop 只启动桌面，--agent 独立启动副屏服务，--agent --studio 打开高级控制台，--quit 退出当前配置的桌面，--restore 恢复 Windows 任务栏。配置仍存放在 %LOCALAPPDATA%\Smooth 和 %LOCALAPPDATA%\CaseSubscreen。卸载保留共享数据。
+
+## CPU 温度、频率和功耗
+
+本机 Ryzen 处理器通过 PawnIO 读取这些数据。普通权限下 CPU 使用率仍有值，其余三项可能缺失。桌面及托盘以普通权限运行，独立的代理与采集进程通过 MonolithAgent 登录任务获得管理员权限。只有受保护的安装副本参与高权限启动。
+
+在 Monolith 根目录执行下列命令可安装并立即接管副屏服务。Windows 会请求管理员授权。执行前请结束图库上传和固件升级。该命令不会重启桌面或修改旧项目的计划任务。
+
+~~~powershell
+powershell.exe -NoProfile -ExecutionPolicy Bypass -File .\host-agent-rs\scripts\install_autostart.ps1 -Mode Install -ExePath .\dist\Monolith.exe -StartTask
+~~~
+
+任务使用 C:\Program Files\Monolith\Monolith.exe --autostart。桌面的“随 Windows 启动”控制当前用户的 Run 项。Studio 的自启选项单独管理 MonolithAgent。更新开发版后，可在 Studio 中更新安装件，或重新运行上方命令。旧版 CaseSubscreenAgent 需要保持禁用，避免发生单实例冲突。
 
 ## 构建与只读诊断
 
@@ -39,7 +51,7 @@ powershell.exe -NoProfile -ExecutionPolicy Bypass -File .\scripts\build.ps1 -Che
 .\dist\Monolith.exe --agent --demo --once
 ~~~
 
--Check 覆盖格式、设备协议生成物、OTA 工具单测、桌面与共享库的严格 Clippy 和工作区默认 Rust 测试。发布目录只需一个 exe。target\release 中另有兼容旧安装流程的 case-subscreen-agent.exe。-DebugBuild 生成调试版，不更新 dist。
+-Check 覆盖格式、设备协议生成物、OTA 工具单测、桌面与共享库的严格 Clippy 和工作区默认 Rust 测试。发布目录只需一个 exe。target\release 中另有兼容旧安装流程的 case-subscreen-agent.exe。-DebugBuild 生成调试版，不更新 dist。-StageOnly 只生成 target 下的构建产物，适用于 dist 正在使用的情况。
 
 --check-ai 的 native 只计 Desktop 和 CLI，mirror 是原生库中的 T3 副本。T3 投影查询成功时以 t3_codex 为准，失败才回退 mirror。codex_active 是去重结果。诊断不输出对话内容，不开启 Webhook，不连接设备。--agent --demo --once 输出一帧模拟数据后退出。
 

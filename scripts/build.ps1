@@ -1,6 +1,7 @@
 [CmdletBinding()]
 param(
     [switch]$Check,
+    [switch]$StageOnly,
     [switch]$DebugBuild
 )
 
@@ -46,7 +47,7 @@ try {
     if (-not $DebugBuild) { $buildArgs += "--release" }
     cargo @buildArgs
     if ($LASTEXITCODE) { throw "Build failed" }
-    if (-not $DebugBuild) {
+    if (-not $DebugBuild -and -not $StageOnly) {
         New-Item -ItemType Directory -Force -Path dist | Out-Null
         Copy-Item -LiteralPath target\release\monolith.exe -Destination dist\Monolith.exe -Force
     }

@@ -257,6 +257,13 @@ fn install_panic_logger() {
     }));
 }
 
+/// The desktop cannot race the scheduled broker for the Agent singleton.
+/// Only query Task Scheduler when the protected install is present.
+pub fn scheduled_agent() -> bool {
+    program_files().is_some_and(|p| p.join("Monolith").join("Monolith.exe").is_file())
+        && studio_window::check_autostart_enabled()
+}
+
 pub fn elevated() -> bool {
     sys_info::is_elevated()
 }

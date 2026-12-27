@@ -4,18 +4,20 @@ param(
     [ValidateSet('Install','Update','Remove','Check')][string]$Mode = 'Install',
     [ValidatePattern('^(|[A-Fa-f0-9]{64})$')][string]$ExpectedHash,
     [switch]$Restart,
+    [switch]$StartTask,
     [switch]$OpenStudio,
     [string]$ReadyPidFile
 )
 $ErrorActionPreference = 'Stop'
-$name = 'CaseSubscreenAgent'
+$name = 'MonolithAgent'
 $taskArgument = '--autostart'
+if ($StartTask -and ($Mode -ne 'Install' -or $Restart -or $OpenStudio)) {throw 'Use -StartTask with -Mode Install only.'}
 $programs = [Environment]::GetFolderPath('ProgramFiles')
-$dir = Join-Path $programs 'CaseSubscreen'
-$destination = Join-Path $dir 'case-subscreen-agent.exe'
+$dir = Join-Path $programs 'Monolith'
+$destination = Join-Path $dir 'Monolith.exe'
 $user = [Security.Principal.WindowsIdentity]::GetCurrent()
 if ($Mode -eq 'Check') {
-    $task = Get-ScheduledTask -TaskName $name -ErrorAction SilentlyContinue
+    $task = Get-ScheduledTask -TaskName $name -TaskPath '\' -ErrorAction SilentlyContinue
     function Matches-User($id) {
         if (!$id) {return $false}
         try {
@@ -26,14 +28,14 @@ if ($Mode -eq 'Check') {
     if ($task -and $task.Settings.Enabled -and $task.Actions.Count -eq 1 -and
         $task.Actions[0].Execute -eq $destination -and $task.Principal.RunLevel -eq 'Highest' -and
         $task.Actions[0].WorkingDirectory -eq $dir -and
-        (!$task.Actions[0].Arguments -or $task.Actions[0].Arguments -ceq $taskArgument) -and
+        ($task.Actions[0].Arguments -ceq $taskArgument) -and
         (Matches-User $task.Principal.UserId) -and
         @($task.Triggers | Where-Object { $_.CimClass.CimClassName -eq 'MSFT_TaskLogonTrigger' -and $_.Enabled -and (Matches-User $_.UserId) }).Count -ge 1 -and
         $task.Settings.RestartCount -ge 3 -and (Test-Path -LiteralPath $destination -PathType Leaf)) { 'enabled' }
     return
 }
 if ($Mode -eq 'Install' -or $Mode -eq 'Update') {
-    if (!$ExePath) { $ExePath = Join-Path $PSScriptRoot '..\..\target\release\case-subscreen-agent.exe' }
+    if (!$ExePath) { $ExePath = Join-Path $PSScriptRoot '..\..\target\release\Monolith.exe' }
     $ExePath = (Resolve-Path -LiteralPath $ExePath).Path
     if (!$ExpectedHash) { $ExpectedHash = (Get-FileHash -LiteralPath $ExePath -Algorithm SHA256).Hash }
 }
@@ -41,6 +43,7 @@ if (!(New-Object Security.Principal.WindowsPrincipal($user)).IsInRole([Security.
     $source = [IO.File]::ReadAllText($PSCommandPath)
     $flags = ''
     if ($Restart) { $flags += ' -Restart' }
+    if ($StartTask) { $flags += ' -StartTask' }
     if ($OpenStudio) { $flags += ' -OpenStudio' }
     if ($ReadyPidFile) { $flags += " -ReadyPidFile '$($ReadyPidFile.Replace("'","''"))'" }
     $cmd = "& { $source } -Mode '$Mode' -ExePath '$(([string]$ExePath).Replace("'","''"))' -ExpectedHash '$ExpectedHash'$flags"
@@ -54,8 +57,8 @@ if (!(New-Object Security.Principal.WindowsPrincipal($user)).IsInRole([Security.
     return
 }
 if ($Mode -eq 'Remove') {
-    if (Get-ScheduledTask -TaskName $name -ErrorAction SilentlyContinue) {
-        Unregister-ScheduledTask -TaskName $name -Confirm:$false
+    if (Get-ScheduledTask -TaskName $name -TaskPath '\' -ErrorAction SilentlyContinue) {
+        Unregister-ScheduledTask -TaskName $name -TaskPath '\' -Confirm:$false
     }
     return
 }
@@ -88,7 +91,7 @@ if (!(Test-Path -LiteralPath $destination) -or (Get-FileHash -LiteralPath $desti
     } finally { if ([IO.File]::Exists($temp)) { [IO.File]::Delete($temp) } }
 }
 Assert-Protected $destination
-$hasTask = $null -ne (Get-ScheduledTask -TaskName $name -ErrorAction SilentlyContinue)
+$hasTask = $null -ne (Get-ScheduledTask -TaskName $name -TaskPath '\' -ErrorAction SilentlyContinue)
 if ($Mode -eq 'Install' -or $hasTask) {
     $action = New-ScheduledTaskAction -Execute $destination -WorkingDirectory $dir -Argument $taskArgument
     $trigger = New-ScheduledTaskTrigger -AtLogOn -User $user.Name
@@ -96,15 +99,23 @@ if ($Mode -eq 'Install' -or $hasTask) {
     $settings = New-ScheduledTaskSettingsSet -AllowStartIfOnBatteries -DontStopIfGoingOnBatteries -ExecutionTimeLimit (New-TimeSpan -Days 0) -RestartCount 3 -RestartInterval (New-TimeSpan -Minutes 1)
     Register-ScheduledTask -TaskName $name -Action $action -Trigger $trigger -Principal $principal -Settings $settings -Force | Out-Null
 }
-if ($Restart) {
+if ($Restart -or $StartTask) {
     if (-not ('CaseSubscreenWin32V2' -as [type])) {
         Add-Type -TypeDefinition 'using System; using System.Runtime.InteropServices; public static class CaseSubscreenWin32V2 { [DllImport("user32.dll", CharSet=CharSet.Unicode)] public static extern IntPtr FindWindowExW(IntPtr p, IntPtr a, string c, IntPtr t); [DllImport("user32.dll")] public static extern bool PostMessageW(IntPtr h, uint m, IntPtr w, IntPtr l); [DllImport("user32.dll")] public static extern uint GetWindowThreadProcessId(IntPtr h, out uint pid); }'
     }
-    $oldPids = @(Get-Process -Name 'case-subscreen-agent' -ErrorAction SilentlyContinue | Select-Object -ExpandProperty Id)
+    $oldPids = @()
     $h = [IntPtr]::Zero
     do {
         $h = [CaseSubscreenWin32V2]::FindWindowExW([IntPtr]::Zero, $h, 'CaseSubscreenTrayWnd', [IntPtr]::Zero)
-        if ($h -ne [IntPtr]::Zero) { [void][CaseSubscreenWin32V2]::PostMessageW($h, 0x0010, [IntPtr]::Zero, [IntPtr]::Zero) }
+        if ($h -ne [IntPtr]::Zero) {
+            [uint32]$ownerId = 0
+            [void][CaseSubscreenWin32V2]::GetWindowThreadProcessId($h, [ref]$ownerId)
+            $owner = Get-Process -Id $ownerId -ErrorAction SilentlyContinue
+            if ($owner -and $owner.ProcessName -in @('Monolith','case-subscreen-agent')) {
+                $oldPids += $ownerId
+                [void][CaseSubscreenWin32V2]::PostMessageW($h, 0x0010, [IntPtr]::Zero, [IntPtr]::Zero)
+            }
+        }
     } while ($h -ne [IntPtr]::Zero)
     $deadline = (Get-Date).AddSeconds(6)
     while ($oldPids.Count -gt 0 -and (Get-Date) -lt $deadline) {
@@ -112,20 +123,15 @@ if ($Restart) {
         if ($alive.Count -eq 0) { break }
         Start-Sleep -Milliseconds 100
     }
-    if ($oldPids.Count -gt 0) {
-        $stillAlive = @($oldPids | Where-Object { Get-Process -Id $_ -ErrorAction SilentlyContinue })
-        if ($stillAlive.Count -gt 0) {
-            Stop-Process -Id $stillAlive -Force -ErrorAction SilentlyContinue
-            $killDeadline = (Get-Date).AddSeconds(2)
-            while ((Get-Date) -lt $killDeadline) {
-                $rem = @($stillAlive | Where-Object { Get-Process -Id $_ -ErrorAction SilentlyContinue })
-                if ($rem.Count -eq 0) { break }
-                Start-Sleep -Milliseconds 100
-            }
-        }
+    if ($oldPids | Where-Object { Get-Process -Id $_ -ErrorAction SilentlyContinue }) {
+        throw 'The previous display agent did not stop. The desktop was left running.'
     }
     Get-ChildItem -LiteralPath $dir -Filter '*.tmp.previous' -ErrorAction SilentlyContinue | ForEach-Object {
         try { Remove-Item -LiteralPath $_.FullName -Force -ErrorAction Stop } catch {}
+    }
+    if ($StartTask) {
+        Start-ScheduledTask -TaskName $name -TaskPath '\'
+        return
     }
     $launchArgs = @('--relaunch')
     if ($OpenStudio) { $launchArgs += '--studio' }

@@ -315,10 +315,13 @@ impl App {
         a.windows();
         a.build()?;
         a.take_over();
-        if !a.run.trial && !a.run.hands_off && !a.run.desktop_only {
-            if let Err(e) = crate::start_agent() {
-                a.say("Monolith", &e.to_string());
-            }
+        if !a.run.trial && !a.run.hands_off && !a.run.desktop_only && !monolith_bridge::agent_running() {
+            let link = a.link.clone();
+            util::thread("display startup", move || {
+                if !case_subscreen_agent::scheduled_agent() {
+                    link.send(Msg::StartCompanion);
+                }
+            });
         }
         // Everything else arrives while the bar is already there.
         wins::watch(a.link.post(Msg::Windows));
@@ -885,6 +888,11 @@ impl App {
     pub fn message(&mut self, m: Msg) {
         let st = &mut self.st;
         match m {
+            Msg::StartCompanion => {
+                if let Err(e) = crate::start_agent() {
+                    self.say("Monolith", &e.to_string());
+                }
+            }
             Msg::Key(k) => self.key(k),
             Msg::Players(players) => {
                 st.players = players;
