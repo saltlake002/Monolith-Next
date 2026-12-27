@@ -26,7 +26,6 @@ use windows::Win32::UI::HiDpi::*;
 
 const HELP: &str = "Monolith [option]
   --display     open the glass display controls
-  --island      start directly in Liquid Glass island mode
   --agent       run the independent display agent
   --check-ai    read local AI activity without starting the desktop or the agent
   --desktop     run the desktop alone
@@ -72,13 +71,13 @@ fn main() {
     let _ = unsafe { SetProcessDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2) };
     smooth_core::i18n::set_locale(util::system_look().locale);
     match first {
-        "" | "--try" | "--desktop" | "--display" | "--island" | "--quit" => {
+        "" | "--try" | "--desktop" | "--display" | "--quit" => {
             if has("--quit") {
                 if let Some(pid) = win::call(win::Call::Quit) {
                     guard::ended(pid, Duration::from_secs(10));
                 }
             } else {
-                run(trial, has("--desktop"), has("--display"), has("--island"));
+                run(trial, has("--desktop"), has("--display"));
             }
         }
         "--guard" => guard::detach(arg(1).parse().unwrap_or(0)),
@@ -104,7 +103,7 @@ pub fn start_agent() -> std::io::Result<()> {
     std::process::Command::new(std::env::current_exe()?).args(["--agent", "--companion", &std::process::id().to_string()]).spawn().map(|_| ())
 }
 
-fn run(trial: bool, desktop_only: bool, display: bool, island: bool) {
+fn run(trial: bool, desktop_only: bool, display: bool) {
     if case_subscreen_agent::elevated() {
         install::failed(&windows::core::Error::new(windows::Win32::Foundation::E_ACCESSDENIED, smooth_core::i18n::tr("Start Monolith without administrator privileges.")));
         std::process::exit(1);
@@ -124,7 +123,7 @@ fn run(trial: bool, desktop_only: bool, display: bool, island: bool) {
     }
     let var = |k: &str| std::env::var(k).ok();
     let screens = var("SMOOTH_SCREEN").map_or(0, |s| s.split(',').filter_map(|n| n.trim().parse::<u32>().ok()).filter(|n| *n < 32).fold(0, |bits, n| bits | 1 << n));
-    let how = app::Run { trial, desktop_only, display, island, hands_off: var("SMOOTH_TEST").is_some(), screens };
+    let how = app::Run { trial, desktop_only, display, hands_off: var("SMOOTH_TEST").is_some(), screens };
     if !trial {
         // A copy that did not end properly may have left the taskbar hidden.
         taskbar::give_back(PATIENCE);

@@ -2,12 +2,11 @@
 pub mod bar;
 pub mod clips;
 pub mod home;
-mod island;
+pub mod island;
 pub mod menu;
 pub mod quick;
 pub mod settings;
 pub mod start;
-pub mod switcher;
 pub mod widgets;
 
 use crate::state::*;
@@ -25,7 +24,6 @@ pub mod topic {
     pub const APPS: u32 = 1 << 6;
     pub const ICONS: u32 = 1 << 7;
     pub const NOTES: u32 = 1 << 8;
-    pub const TRAY: u32 = 1 << 9;
     pub const WEATHER: u32 = 1 << 10;
     pub const AGENDA: u32 = 1 << 11;
     pub const LISTS: u32 = 1 << 12;
@@ -49,7 +47,7 @@ pub fn topics(w: &What) -> u32 {
     match w {
         What::Island(I::Pill) => STATS | LIMITS | PILL | MEDIA | TIMER | NOTES | ICONS | AGENDA | CLOCK | SOUND | LISTS,
         What::Island(I::Status) => CLOCK | NET | SOUND | POWER | WEATHER | PRIVACY,
-        What::Island(I::Tray) => TRAY | ICONS,
+        What::Island(I::Tray) => ICONS,
         What::Island(I::Apps) | What::Widget(I::Apps) => APPS | ICONS,
         What::Island(I::Memory | I::Cpu | I::Disk | I::Network) => STATS,
         What::Widget(I::Memory | I::Cpu | I::Disk | I::Network) => STATS | ICONS,
@@ -64,8 +62,7 @@ pub fn topics(w: &What) -> u32 {
         What::Code => PILL | VIEW,
         What::Clips => LISTS | ICONS | EDIT | VIEW | CLOCK,
         What::Shot => PILL | LISTS | ICONS | VIEW,
-        What::Switcher => VIEW | ICONS | EDIT,
-        What::Quick(_) => SOUND | NET | POWER | TRAY | ICONS | VIEW | EDIT | TIMER,
+        What::Quick(_) => SOUND | NET | POWER | ICONS | VIEW | EDIT | TIMER,
         What::Weather => WEATHER,
         What::Windows(_) => APPS | ICONS | PLAYERS | MEDIA,
         What::Carried(_) => APPS | ICONS,
@@ -107,16 +104,7 @@ pub fn change(old: &Key, new: &Key) -> Change {
 pub fn key(st: &State, w: &What) -> Key {
     use smooth_core::config::Island as I;
     let (shell, content) = match w {
-        What::Island(I::Pill) if st.cfg.bar.island => ("capsule".into(), String::new()),
-        What::Island(I::Pill) => (
-            match st.pill() {
-                Pill::Media => format!("m{}", st.track.as_ref().map_or("", |t| t.title.as_str())),
-                Pill::Shot => format!("s{}", st.shot.map_or(0, |s| s.id)),
-                Pill::Toast => st.toast.as_ref().map_or(String::new(), |t| format!("t{}{}", t.note.id, t.note.title)),
-                p => format!("{p:?}"),
-            },
-            String::new(),
-        ),
+        What::Island(I::Pill) => ("capsule".into(), String::new()),
         What::Island(i) => (format!("{i:?}"), String::new()),
         What::Home => ("home".into(), format!("{:?}", st.tab)),
         What::Clips => ("clips".into(), format!("{:?}", st.sort)),
@@ -131,14 +119,13 @@ pub fn key(st: &State, w: &What) -> Key {
 /// Size in units of the interface, before scaling.
 pub fn size(st: &State, sh: &Shared, ctx: Ctx, w: &What) -> (f32, f32) {
     match w {
-        What::Island(i) => bar::size(st, sh, ctx, *i),
+        What::Island(_) => island::size(st, sh),
         What::Control => (420., 428.),
         What::Home => home::size(st, ctx),
         What::Start => start::size(st, ctx),
         What::Code => bar::CODE_SIZE,
         What::Clips => clips::size(ctx),
         What::Shot => clips::shot_size(st),
-        What::Switcher => switcher::size(st, ctx),
         What::Quick(q) => quick::size(st, ctx, *q),
         What::Widget(_) | What::Weather | What::Windows(_) => widgets::size(st, ctx, w),
         What::Carried(_) => widgets::PREVIEW,
@@ -180,14 +167,13 @@ pub fn sub_lenses(w: &What, area: smooth_core::Rect) -> Vec<smooth_compose::Shap
 
 pub fn draw(ui: &mut Ui, w: &What) {
     match w {
-        What::Island(i) => bar::draw(ui, *i),
+        What::Island(_) => island::pill(ui),
         What::Control => island::draw(ui),
         What::Home => home::draw(ui),
         What::Start => start::draw(ui),
         What::Code => bar::code(ui),
         What::Clips => clips::draw(ui),
         What::Shot => clips::shot(ui),
-        What::Switcher => switcher::draw(ui),
         What::Quick(q) => quick::draw(ui, *q),
         What::Widget(_) | What::Weather | What::Windows(_) | What::Carried(_) => widgets::draw(ui, w),
         What::Menu(m) => menu::draw(ui, m),

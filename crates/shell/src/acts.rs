@@ -1,9 +1,8 @@
 //! Doing what was asked for.
 use crate::app::{App, Tick};
 use crate::jobs;
-use crate::overlay::{grows_from, panel_owner, Slot};
+use crate::overlay::{grows_from, Slot};
 use crate::state::*;
-use crate::surface::{Poke, STEP};
 use crate::views::topic;
 use smooth_core::edit::TextBox;
 use smooth_core::i18n::tr;
@@ -11,7 +10,7 @@ use smooth_core::removal::Remove;
 use smooth_core::stash::StashKind;
 use smooth_core::store::{OwnEvent, Todo};
 use smooth_core::{quickadd, Rect};
-use smooth_platform::{apps, audio, clipboard, media, net, notify, power, taskbar, tray, util, wallpaper, wins};
+use smooth_platform::{apps, audio, clipboard, media, net, notify, power, taskbar, util, wallpaper, wins};
 use std::time::{Duration, Instant};
 
 /// Where an action was started.
@@ -55,8 +54,7 @@ impl App {
                 if self.is_open(&w, at.monitor) && !self.soft {
                     self.close(true)
                 } else {
-                    let from = (self.st.cfg.bar.floating_panels && panel_owner(&w).is_some() || matches!(w, What::Widget(smooth_core::config::Island::Apps))).then_some(at.from);
-                    self.open(w, Some(at.monitor), from)
+                    self.open(w, Some(at.monitor), None)
                 }
             }
             Act::Close => self.close(true),
@@ -96,7 +94,6 @@ impl App {
                     jobs::uninstall(&self.link, a);
                 }
             }
-            Act::HideApp(id) => self.set(|c| c.bar.hidden_apps.push(id)),
             Act::ChooseIcon(id) => {
                 self.close(false);
                 jobs::choose_icon(&self.link, id);
@@ -116,11 +113,6 @@ impl App {
                 let failed = pids.into_iter().filter(|p| !wins::end_task(*p)).count();
                 if failed > 0 {
                     self.say(tr("Windows did not allow it"), &self.st.app_name(&id));
-                }
-            }
-            Act::EndProcess(pid) => {
-                if !wins::end_task(pid) {
-                    self.say(tr("Windows did not allow it"), "");
                 }
             }
             Act::Window(h) => {
@@ -323,16 +315,6 @@ impl App {
                 self.dirty |= topic::POWER;
             }
 
-            Act::Tray(i) => {
-                let again = self.tray_click.take().is_some_and(|(k, t)| k == i && t.elapsed() < tray::double_click_time());
-                if !again {
-                    self.tray_click = Some((i, Instant::now()));
-                    self.later(Tick::TrayClick, tray::double_click_time().as_millis() as u64);
-                }
-                self.tray_icon(i, at, if again { tray::Click::Double } else { tray::Click::Left });
-            }
-            Act::TrayMenu(i) => self.tray_icon(i, at, tray::Click::Right),
-
             Act::Wallpaper(p) => util::thread("set wallpaper", move || {
                 wallpaper::set(&p);
             }),
@@ -432,18 +414,15 @@ impl App {
         match front.filter(|_| !away) {
             Some(i) if w.len() == 1 => {
                 self.close(false);
-                self.poke(id, Poke::Dip);
                 wins::minimize(w[i]);
             }
             Some(_) => {
                 self.close(false);
-                self.poke(id, Poke::Hop(STEP));
                 // The one at the very back comes next, so clicking again goes through all of them.
                 wins::activate(*w.last().unwrap());
             }
             None => {
                 self.close(false);
-                self.poke(id, Poke::Hop(STEP));
                 wins::activate(first);
             }
         }
@@ -456,13 +435,11 @@ impl App {
             return self.launch(id.to_string(), false);
         };
         self.close(false);
-        self.poke(id, Poke::Hop(STEP));
         wins::activate(w);
     }
     fn launch(&mut self, id: String, admin: bool) {
         self.expect();
         self.close(false);
-        self.starts(&id);
         util::thread("launch", move || {
             apps::launch(&id, admin);
         });
@@ -484,18 +461,6 @@ impl App {
             self.st.toast = None;
         }
         self.dirty |= topic::NOTES;
-    }
-    fn tray_icon(&mut self, i: usize, at: At, c: tray::Click) {
-        // Keyboard users can have their pointer on an entirely different monitor.
-        if let (Some(t), Some(screen)) = (self.st.tray.get(i).cloned(), self.screen(at.monitor)) {
-            let x = screen.m.x + (at.x * screen.scale).round() as i32;
-            let y = screen.m.y + (at.y * screen.scale).round() as i32;
-            // Some programs open their menu with the left button too.
-            if c == tray::Click::Right || self.shown.panel.is_none() {
-                self.begin_tray_menu(screen.input, t.hwnd, tray::owner_pid(&t));
-            }
-            tray::click(&t, c, x, y);
-        }
     }
     pub fn copy(&self, t: &str) -> bool {
         // Automatic checks leave the user's clipboard alone.
@@ -523,7 +488,7 @@ impl App {
             a.dirty |= topic::EDIT;
         };
         match f {
-            Field::Search | Field::Filter | Field::Clips => {}
+            Field::Search | Field::Clips => {}
             Field::Todo | Field::Agenda => {
                 let today = self.st.today();
                 let Some(e) = quickadd::parse(&text, today) else { return };

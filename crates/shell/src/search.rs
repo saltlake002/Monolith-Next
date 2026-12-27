@@ -1,6 +1,7 @@
 //! What typing in Start finds.
 use crate::state::*;
 use crate::ui::g;
+use smooth_core::config::Island;
 use smooth_core::i18n::tr;
 use smooth_core::removal::Remove;
 use smooth_core::{calc, quickadd, search};
@@ -121,7 +122,7 @@ pub fn results(st: &State, query: &str) -> Vec<Hit> {
             v.push(app_hit(st, &a.id, s + known));
         }
     }
-    let commands: [(&'static str, char, Act); 14] = [
+    let commands: [(&'static str, char, Act); 20] = [
         ("Settings", g::SETTINGS, Act::Open(What::Settings(Page::General))),
         ("Case display", g::SCREEN, Act::Open(What::Settings(Page::Display))),
         ("Lock", g::LOCK, Act::Session(Session::Lock)),
@@ -136,6 +137,12 @@ pub fn results(st: &State, query: &str) -> Vec<Hit> {
         ("Colour picker", g::PICKER, Act::ColorPicker),
         ("Task Manager", g::SPEED, Act::Url("taskmgr.exe".into())),
         ("Weather", g::SUN, Act::Open(What::Weather)),
+        ("Memory", g::CPU, Act::Open(What::Widget(Island::Memory))),
+        ("Storage", g::DISK, Act::Open(What::Widget(Island::Disk))),
+        ("Network", g::NETWORK, Act::Open(What::Widget(Island::Network))),
+        ("Screen time", g::CLOCK, Act::Open(What::Widget(Island::ScreenTime))),
+        ("Wallpaper", g::PICTURE, Act::Open(What::Widget(Island::Wallpaper))),
+        ("Contributions", g::CODE, Act::Open(What::Widget(Island::Github))),
     ];
     for (name, glyph, act) in commands {
         if name == "Weather" && st.weather.is_none() {

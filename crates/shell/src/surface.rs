@@ -1,17 +1,16 @@
 //! A piece of glass together with what is in it. Painting happens only here; everything that
 //! moves is handed to the compositor.
 use crate::state::{Field, State, What};
-use crate::ui::{draw_sprite, Ctx, Drawn, Out, Spot, Sprite, Ui};
+use crate::ui::{Ctx, Out, Spot, Ui};
 use crate::views;
-use smooth_compose::glass::{fade, go, scale, zoom};
-use smooth_compose::parts::{glide, soft_edges, Caret, Frame, Lens, Marquee, Wave};
+use smooth_compose::glass::{fade, zoom};
+use smooth_compose::parts::{glide, soft_edges, Caret, Frame, Marquee, Wave};
 use smooth_compose::play;
 use smooth_compose::{Gfx, Glass, GlassStyle, Layer, Shape};
 use smooth_core::color::Color;
-use smooth_core::config::Edge;
 use smooth_core::{rect, Rect};
 use smooth_motion::{Motion, Spring};
-use std::collections::{BTreeMap, HashMap};
+use std::collections::BTreeMap;
 use std::rc::Rc;
 use std::time::{Duration, Instant};
 use windows::core::*;
@@ -25,12 +24,9 @@ pub struct Cx<'a> {
     pub motion: Motion,
     pub ctx: Ctx,
     pub scale: f32,
-    pub lens: &'a Lens,
 }
 
 const TILE: f32 = 480.0;
-/// How much an icon grows right under the pointer.
-const GROWTH: f32 = 1.4;
 
 pub fn px(r: Rect, k: f32) -> Rect {
     let (x, y) = ((r.x * k).round(), (r.y * k).round());
@@ -203,27 +199,6 @@ impl Body {
     }
 }
 
-/// A sprite on screen. A picture has two parts: the outer one glides to its place and grows under
-/// the pointer, the picture inside gives way and hops.
-struct Live {
-    sprite: Sprite,
-    pic: Option<(ContainerVisual, Layer)>,
-    dot: Option<Frame>,
-}
-
-/// What can happen to a picture.
-#[derive(Clone, Copy, Debug, PartialEq)]
-pub enum Poke {
-    Down,
-    Up,
-    /// So many units high.
-    Hop(f32),
-    Dip,
-}
-/// How far a hop goes when something opens, and when it only comes to the front.
-pub const LEAP: f32 = 15.0;
-pub const STEP: f32 = 6.0;
-
 /// One content of the glass. Another panel is a new page fading in; another list under the
 /// same chrome keeps this page and cross-fades only the list.
 pub struct Page {
@@ -238,12 +213,8 @@ pub struct Page {
     caret: Option<Caret>,
     wave: Option<(Rect, Color, Wave)>,
     marquee: Option<(Rect, String, Marquee)>,
-    sprites: HashMap<String, Live>,
     /// On their way out: from where to take them, and when.
     gone: Vec<(ContainerVisual, Visual, Instant)>,
-    turned: bool,
-    /// Follows the pointer, so it is not told where to be.
-    pub held: Option<String>,
     pub out: Out,
 }
 
@@ -255,24 +226,7 @@ impl Page {
         root.Children()?.InsertAtTop(&chrome.visual)?;
         glass.content.Children()?.InsertAtTop(&root)?;
         glass.above.Children()?.InsertAtTop(&above)?;
-        Ok(Page {
-            root,
-            above,
-            chrome,
-            size: Rect::default(),
-            body: None,
-            hover: None,
-            ring: None,
-            focus: None,
-            caret: None,
-            wave: None,
-            marquee: None,
-            sprites: HashMap::new(),
-            gone: vec![],
-            turned: false,
-            held: None,
-            out: Out::default(),
-        })
+        Ok(Page { root, above, chrome, size: Rect::default(), body: None, hover: None, ring: None, focus: None, caret: None, wave: None, marquee: None, gone: vec![], out: Out::default() })
     }
 
     fn drop_part(&self, v: &impl Interface) {
@@ -311,7 +265,6 @@ impl Page {
         })?;
         self.out = out;
         self.parts(cx)?;
-        self.sprites(cx)?;
         match self.out.body {
             Some((area, total)) => {
                 if swap || self.body.as_ref().is_none_or(|b| b.area != area || b.total != total) {
@@ -430,146 +383,6 @@ impl Page {
             }
         }
         Ok(())
-    }
-
-    /// Match the sprites on screen with the ones the view declared: move, change, add, remove.
-    fn sprites(&mut self, cx: &Cx) -> Result<()> {
-        let k = cx.scale;
-        let kids = self.above.Children()?;
-        let list = std::mem::take(&mut self.out.sprites);
-        let first = self.sprites.is_empty();
-        let mut old = std::mem::take(&mut self.sprites);
-        for s in &list {
-            let r = px(s.r, k);
-            let was = old.remove(&s.key);
-            let fresh = was.is_none();
-            let mut live = was.unwrap_or(Live { sprite: s.clone(), pic: None, dot: None });
-            let q = r.h / 2.0;
-            match &s.draw {
-                Drawn::Dot(col) => {
-                    if live.dot.is_none() {
-                        let f = Frame::new(cx.gfx, (self.size.w * 4.0, self.size.h * 2.0), 0.0, *col)?;
-                        kids.InsertAtBottom(&f.visual)?;
-                        live.dot = Some(f);
-                    }
-                    let d = live.dot.as_ref().unwrap();
-                    if live.sprite.draw != s.draw {
-                        d.color(cx.gfx, *col)?;
-                    }
-                    d.go(r, q, cx.motion.follow(), cx.motion.content_in())?;
-                }
-                _ => {
-                    let changed = live.sprite.draw != s.draw || live.sprite.r.w != s.r.w;
-                    if live.pic.is_none() {
-                        let (holder, l) = (cx.gfx.compositor.CreateContainerVisual()?, cx.gfx.layer()?);
-                        holder.Children()?.InsertAtTop(&l.visual)?;
-                        kids.InsertAtTop(&holder)?;
-                        live.pic = Some((holder, l));
-                    }
-                    let (holder, l) = live.pic.as_ref().unwrap();
-                    if fresh || changed || l.stale() {
-                        // Twice the pixels where the picture may grow.
-                        let more = if s.magnify { 2.0 } else { 1.0 };
-                        l.paint(s.r.w, s.r.h, k * more, |p| {
-                            let a = p.area();
-                            draw_sprite(p, &cx.st.pal, &s.draw, a)
-                        })?;
-                        l.stretch()?;
-                        l.visual.SetSize(Vector2 { X: r.w, Y: r.h })?;
-                        holder.SetSize(Vector2 { X: r.w, Y: r.h })?;
-                    }
-                    if fresh {
-                        // It stands on the edge of the screen; the mark turns around its middle.
-                        let ground = if s.draw == Drawn::Mark { r.h / 2.0 } else { self.ground(cx, r.h) };
-                        l.visual.SetCenterPoint(Vector3 { X: r.w / 2.0, Y: ground, Z: 0.0 })?;
-                    }
-                    if fresh && s.magnify {
-                        holder.SetCenterPoint(Vector3 { X: r.w / 2.0, Y: self.ground(cx, r.h), Z: 0.0 })?;
-                        if cx.st.cfg.bar.magnify && !cx.motion.reduced {
-                            cx.lens.attach(&holder.cast()?, 92.0 * k, GROWTH)?;
-                        }
-                    }
-                    if self.held.as_deref() != Some(&s.key) {
-                        glide(holder, r.x, r.y, cx.motion.follow().filter(|_| !fresh))?;
-                    }
-                    if fresh && !first {
-                        fade(holder, Some(0.0), 1.0, cx.motion.content_in(), Duration::ZERO)?;
-                        scale(&l.visual, Some(0.35), 1.0, cx.motion.bounce(), Duration::ZERO)?;
-                    }
-                }
-            }
-            live.sprite = s.clone();
-            self.sprites.insert(s.key.clone(), live);
-        }
-        let out = cx.motion.popover();
-        for (_, l) in old {
-            let v: Visual = match (&l.pic, &l.dot) {
-                (Some((holder, l)), _) => {
-                    zoom(&l.visual, None, 0.4, out)?;
-                    holder.cast()?
-                }
-                (_, Some(d)) => d.visual.cast()?,
-                _ => continue,
-            };
-            fade(&v, None, 0.0, out, Duration::ZERO)?;
-            self.gone.push((self.above.clone(), v, Instant::now() + out));
-        }
-        self.out.sprites = list;
-        Ok(())
-    }
-    /// Put a held sprite under the pointer.
-    pub fn carry(&self, key: &str, x: f32, k: f32) -> Result<()> {
-        if let Some((l, s)) = self.sprites.get(key).and_then(|l| Some((l.pic.as_ref()?, &l.sprite))) {
-            glide(&l.0, ((x - s.r.w / 2.0) * k).round(), (s.r.y * k).round(), None)?;
-        }
-        Ok(())
-    }
-
-    /// The side of a picture that is towards the edge of the screen.
-    fn ground(&self, cx: &Cx, h: f32) -> f32 {
-        if cx.st.cfg.bar.position() == Edge::Bottom {
-            h
-        } else {
-            0.0
-        }
-    }
-    /// Let a picture feel what happened to it.
-    pub fn poke(&self, cx: &Cx, key: &str, p: Poke) -> Result<()> {
-        let Some((_, l)) = self.sprites.get(key).and_then(|l| l.pic.as_ref()) else { return Ok(()) };
-        let up = if cx.st.cfg.bar.position() == Edge::Bottom { cx.scale } else { -cx.scale };
-        let v: Visual = l.visual.cast()?;
-        match p {
-            _ if cx.motion.reduced => Ok(()),
-            Poke::Down => scale(&v, None, 0.8, cx.motion.feedback(), Duration::ZERO),
-            Poke::Up => scale(&v, None, 1.0, cx.motion.bounce(), Duration::ZERO),
-            Poke::Hop(_) if cx.motion.hop().is_zero() => scale(&v, None, 1.0, cx.motion.bounce(), Duration::ZERO),
-            // A smaller hop takes less time.
-            Poke::Hop(high) => play::hop(&v, high * up, cx.motion.hop().mul_f32((high / LEAP).sqrt().min(1.0))),
-            Poke::Dip => play::dip(&v, 7.0 * up, cx.motion.bounce()),
-        }
-    }
-    /// The pictures come out one after another, starting at the pointer. `x` is where that is on the page.
-    pub fn emerge(&self, cx: &Cx, x: f32, after: Duration) -> Result<()> {
-        let down = if cx.st.cfg.bar.position() == Edge::Bottom { 30.0 } else { -30.0 } * cx.scale;
-        for l in self.sprites.values().filter(|l| l.sprite.magnify) {
-            let Some((_, p)) = &l.pic else { continue };
-            let far = (l.sprite.r.cx() - x).abs();
-            let after = after + cx.motion.wave(far * 2.2);
-            let on = cx.motion.emerge((1.0 - far / 400.0).max(0.0));
-            go(&p.visual, h!("Offset.Y"), on.map(|_| down), 0.0, on, after)?;
-            scale(&p.visual, on.map(|_| 0.3), 1.0, on, after)?;
-        }
-        Ok(())
-    }
-    /// The mark lies on its side while Start is open.
-    pub fn turn(&mut self, cx: &Cx, on: bool) -> Result<()> {
-        if std::mem::replace(&mut self.turned, on) == on {
-            return Ok(());
-        }
-        match self.sprites.values().find(|l| l.sprite.draw == Drawn::Mark).and_then(|l| l.pic.as_ref()) {
-            Some((_, l)) => go(&l.visual, h!("RotationAngleInDegrees"), None, if on { 90.0 } else { 0.0 }, cx.motion.panel(), Duration::ZERO),
-            None => Ok(()),
-        }
     }
 
     /// A place gives way under the finger and lights up from there; `None` when it is let go.
@@ -806,7 +619,7 @@ impl Surface {
         if matches!(what, What::Menu(_)) {
             glass.over()?;
         }
-        glass.style(style, &cx.st.pal, cx.st.cfg.bar.island)?;
+        glass.style(style, &cx.st.pal, true)?;
         glass.set_anchor(anchor.0, anchor.1)?;
         let mut s = Surface { what: what.clone(), key: views::key(cx.st, what), swapped: false, page: Page::new(cx, &glass)?, glass, old: vec![], rect: r };
         s.sync_sub_lenses(cx, what, r);
@@ -873,7 +686,7 @@ impl Surface {
     }
     /// Colours or sizes changed: start over, without a transition.
     pub fn redo(&mut self, cx: &Cx, style: &GlassStyle) -> Result<()> {
-        self.glass.style(style, &cx.st.pal, cx.st.cfg.bar.island)?;
+        self.glass.style(style, &cx.st.pal, true)?;
         self.sync_sub_lenses(cx, &self.what, self.rect);
         for (p, _) in self.old.drain(..) {
             p.remove(&self.glass);

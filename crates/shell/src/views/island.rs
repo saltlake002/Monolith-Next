@@ -3,6 +3,7 @@
 //! and crystal-clear refractive Liquid Glass with floating frosted-crystal controls.
 use super::bar;
 use crate::{state::*, ui::*};
+use smooth_compose::painter::Shared;
 use smooth_compose::Shape;
 use smooth_core::{
     color::{rgb, Color},
@@ -141,7 +142,20 @@ fn licon(ui: &Ui, glyph: char, r: Rect, size: f32, col: Color) {
     ui.p.icon(glyph, r, size, col);
 }
 
-pub fn size(st: &State) -> (f32, f32) {
+/// Short-lived states keep their detailed pill layouts from the wide bar. Active AI, playing
+/// music and the resting clock use the new island capsule below.
+fn legacy_state(st: &State) -> Option<Pill> {
+    match st.pill() {
+        p @ (Pill::Volume | Pill::Toast | Pill::Shot | Pill::Code | Pill::Timer) => Some(p),
+        p @ (Pill::Next(_) | Pill::Agents) if !live(st) => Some(p),
+        _ => None,
+    }
+}
+
+pub fn size(st: &State, sh: &Shared) -> (f32, f32) {
+    if legacy_state(st).is_some() {
+        return bar::legacy_size(st, sh);
+    }
     let width = if live(st) {
         if agent(st) == "Codex + Gemini" || phase(st).chars().count() > 8 {
             288.0
@@ -230,6 +244,21 @@ fn recessed_well(ui: &Ui, r: Rect, radius: f32) {
 
 pub fn pill(ui: &mut Ui) {
     let (st, r) = (ui.st, ui.p.area());
+    let legacy = legacy_state(st);
+
+    if let Some(p) = &legacy {
+        if let Some((label, act)) = bar::legacy_whole(st, p) {
+            let s = ui.spot(r, &label, r.h / 2.0, act);
+            s.alt = Act::Open(What::Menu(Menu::Bar));
+            // The wide bar's detail was empty for Island::Pill and its tip was only for
+            // Island::Ai, so neither is lost here. A screenshot pill is dragged out, though:
+            // the pickup belongs to the whole-pill spot that the pointer actually hits.
+            s.take = st.shot.map(|s| s.id).filter(|_| matches!(p, Pill::Shot));
+        }
+        bar::legacy_pill(ui);
+        return;
+    }
+
     let spot = ui.spot(r, tr("Control center"), r.h / 2.0, Act::Toggle(What::Control));
     spot.alt = Act::Open(What::Settings(Page::General));
     spot.glow = None;
@@ -525,7 +554,11 @@ pub fn draw(ui: &mut Ui) {
 mod tests {
     use super::*;
     use smooth_compose::Gfx;
+    use smooth_core::agents::{Agent, Phase};
     use smooth_core::i18n::{set_locale, Locale};
+    use smooth_core::ics::Event;
+    use smooth_core::stash::{Picture, StashKind};
+    use std::time::{Duration, Instant};
     use windows::Win32::System::WinRT::{CreateDispatcherQueueController, DispatcherQueueOptions, DQTAT_COM_NONE, DQTYPE_THREAD_CURRENT};
 
     fn test_gfx() -> windows::core::Result<std::rc::Rc<Gfx>> {
@@ -579,6 +612,146 @@ mod tests {
         }
     }
 
+    fn base_state() -> State {
+        let look = smooth_platform::util::SystemLook { dark: true, transparency: true, animations: true, h24: true, locale: Locale::En, accent: None };
+        let mut st = State::new(Default::default(), look);
+        st.now = 15 * 3600;
+        st
+    }
+
+    fn note(id: u32) -> smooth_platform::notify::Note {
+        smooth_platform::notify::Note { id, app: "Tests".into(), aumid: String::new(), title: "Build finished".into(), body: "Release notes are ready".into(), at: 0, face: None, link: None }
+    }
+
+    /// Lay a legacy pill out at `island::size`, paint it offscreen, and check that its measured
+    /// width and height match what the display actually gives the painter. The last two pixel
+    /// columns/rows must stay clear: ink there would mean the flow was clipped.
+    fn render_legacy(gfx: &Gfx, ctx: Ctx, st: &State, expected_h: f32) -> windows::core::Result<Vec<Spot>> {
+        let measured = bar::legacy_size(st, &gfx.shared);
+        assert_eq!(size(st, &gfx.shared), measured, "island::size must use the legacy flow's width and height");
+        let (w, h) = measured;
+        assert_eq!(h, expected_h);
+        assert!(w > 0.0 && w.fract() == 0.0, "legacy pill has no usable width");
+        let mut spots = Vec::new();
+        let pixels = gfx.offscreen(w as u32, h as u32, 1.0, |p| {
+            assert_eq!((p.area().w, p.area().h), (w, h));
+            let mut ui = Ui::new(p, st, ctx);
+            pill(&mut ui);
+            for s in &ui.out.spots {
+                assert!(s.r.x >= 0.0 && s.r.y >= 0.0 && s.r.right() <= w && s.r.bottom() <= h, "spot {} lies outside the {w}x{h} layout: {:?}", s.label, s.r);
+            }
+            spots = ui.out.spots;
+        })?;
+        assert!(pixels.chunks(4).any(|px| px[3] != 0), "the legacy pill painted nothing");
+        let alpha = |x: usize, y: usize| pixels[(y * w as usize + x) * 4 + 3];
+        for y in 0..h as usize {
+            for x in [w as usize - 1, w as usize - 2] {
+                assert_eq!(alpha(x, y), 0, "ink at x={x} is clipped by the measured width {w}");
+            }
+        }
+        for x in 0..w as usize {
+            for y in [h as usize - 1, h as usize - 2] {
+                assert_eq!(alpha(x, y), 0, "ink at y={y} is clipped by the measured height {h}");
+            }
+        }
+        Ok(spots)
+    }
+
+    /// The same rule as `Surface::hit`: of overlapping spots, the later one is on top.
+    fn top_at(spots: &[Spot], x: f32, y: f32) -> Option<&Spot> {
+        spots.iter().rev().find(|s| s.r.contains(x, y))
+    }
+
+    #[test]
+    fn legacy_pills_use_their_flow_size_and_paint_without_clipping() -> windows::core::Result<()> {
+        let gfx = test_gfx()?;
+        let ctx = Ctx { apps: 0, monitor: 0, w: 1920.0, h: 1080.0 };
+
+        let mut volume = base_state();
+        volume.sound.volume = 0.42;
+        volume.volume_until = Some(Instant::now() + Duration::from_secs(60));
+        assert_eq!(volume.pill(), Pill::Volume);
+        let spots = render_legacy(&gfx, ctx, &volume, bar::PILL_H)?;
+        assert_eq!(spots.len(), 1);
+        assert!(matches!(&spots[0].act, Act::Toggle(What::Home)));
+        assert!(matches!(&spots[0].alt, Act::Open(What::Menu(Menu::Bar))));
+
+        let mut timer = base_state();
+        timer.timer = Some(Timer { total: 300, ends: Instant::now() + Duration::from_secs(125), paused: None, focus: false });
+        // A running timer must stay visible even while live AI is on.
+        timer.stats.activity = Some(monolith_bridge::Activity { active: 1, seconds: 206, attention: false, tokens: Some(128_400) });
+        timer.stats.tasks = Some(monolith_bridge::Tasks { phase: monolith_bridge::TaskPhase::Thinking, codex: 1, ..Default::default() });
+        assert_eq!(timer.pill(), Pill::Timer);
+        let spots = render_legacy(&gfx, ctx, &timer, bar::PILL_H)?;
+        assert_eq!(spots.len(), 2);
+        let pause = spots.iter().find(|s| matches!(&s.act, Act::TimerPause)).expect("timer pause action missing");
+        assert!(top_at(&spots, pause.r.cx(), pause.r.cy()).is_some_and(|s| matches!(&s.act, Act::TimerPause)), "the pause button must sit above the whole-pill spot");
+        assert!(top_at(&spots, 4.0, 24.0).is_some_and(|s| matches!(&s.act, Act::Toggle(What::Home))), "the rest of the timer opens Home as before");
+
+        let mut toast = base_state();
+        toast.toast = Some(Toast { note: note(7), until: Instant::now() + Duration::from_secs(60), to: To::Sender });
+        assert_eq!(toast.pill(), Pill::Toast);
+        let spots = render_legacy(&gfx, ctx, &toast, 62.0)?;
+        assert_eq!(spots.len(), 2);
+        let dismiss = spots.iter().find(|s| matches!(&s.act, Act::NoteDismiss(7))).expect("toast dismiss action missing");
+        assert!(top_at(&spots, dismiss.r.cx(), dismiss.r.cy()).is_some_and(|s| matches!(&s.act, Act::NoteDismiss(7))), "the dismiss button must sit above the whole-pill spot");
+        assert!(top_at(&spots, 4.0, 31.0).is_some_and(|s| matches!(&s.act, Act::NoteOpen(7))), "clicking the toast itself must still open its notification");
+
+        let mut next = base_state();
+        next.events = vec![Event { title: "Design review".into(), place: "Room 2".into(), start: next.now + 1200, end: next.now + 3600, all_day: false }];
+        assert_eq!(next.pill(), Pill::Next(0));
+        let spots = render_legacy(&gfx, ctx, &next, bar::PILL_H)?;
+        assert_eq!(spots.len(), 1);
+        assert!(matches!(&spots[0].act, Act::Toggle(What::Home)));
+
+        let mut code = base_state();
+        code.code = Some(Code { digits: "482913".into(), from: "Tests".into(), copied: false, until: Instant::now() + Duration::from_secs(60) });
+        assert_eq!(code.pill(), Pill::Code);
+        let spots = render_legacy(&gfx, ctx, &code, bar::PILL_H)?;
+        assert_eq!(spots.len(), 1);
+        assert!(matches!(&spots[0].act, Act::CopyCode), "clicking the code must still copy it");
+        assert!(matches!(&spots[0].alt, Act::Open(What::Menu(Menu::Bar))));
+
+        let mut agents = base_state();
+        agents.agents = Some(vec![Agent { id: "thread-1".into(), title: "Fix island migration".into(), project: "Monolith".into(), run: "run-1".into(), phase: Phase::Question }]);
+        assert_eq!(agents.pill(), Pill::Agents);
+        let spots = render_legacy(&gfx, ctx, &agents, bar::PILL_H)?;
+        assert_eq!(spots.len(), 1);
+        assert!(matches!(&spots[0].act, Act::Agent(id) if id == "thread-1"), "clicking the agent pill must still open its thread");
+
+        let mut shot = base_state();
+        shot.stash.push(StashKind::Image("C:\\shot.png".into()), 0, Some(Picture { w: 160, h: 90, bytes: 1, shot: true }));
+        let id = shot.stash.items[0].id;
+        shot.shot = Some(Shot { id, until: Instant::now() + Duration::from_secs(60), away: false });
+        assert_eq!(shot.pill(), Pill::Shot);
+        let spots = render_legacy(&gfx, ctx, &shot, bar::PILL_H)?;
+        assert_eq!(spots.len(), 1);
+        assert!(matches!(&spots[0].act, Act::Open(What::Shot)), "clicking the screenshot pill must still open the screenshot panel");
+        assert_eq!(spots[0].take, Some(id), "dragging the screenshot pill must still hand its picture to the pointer");
+
+        Ok(())
+    }
+
+    #[test]
+    fn live_ai_only_outranks_the_passive_legacy_pills() {
+        let mut st = base_state();
+        st.events = vec![Event { title: "Design review".into(), place: "Room 2".into(), start: st.now + 600, end: st.now + 3600, all_day: false }];
+        assert_eq!(st.pill(), Pill::Next(0));
+        assert_eq!(legacy_state(&st), Some(Pill::Next(0)));
+
+        st.stats.activity = Some(monolith_bridge::Activity { active: 1, seconds: 206, attention: false, tokens: Some(128_400) });
+        assert_eq!(st.pill(), Pill::Next(0));
+        assert_eq!(legacy_state(&st), None, "live AI replaces the passive next-event and agent pills");
+
+        st.timer = Some(Timer { total: 300, ends: Instant::now() + Duration::from_secs(125), paused: None, focus: false });
+        assert_eq!(st.pill(), Pill::Timer);
+        assert_eq!(legacy_state(&st), Some(Pill::Timer), "an explicit timer is not hidden by live AI");
+
+        st.volume_until = Some(Instant::now() + Duration::from_secs(60));
+        assert_eq!(st.pill(), Pill::Volume);
+        assert_eq!(legacy_state(&st), Some(Pill::Volume));
+    }
+
     #[test]
     fn liquid_glass_capsule_and_control_center_fit_concentric_bounds() -> windows::core::Result<()> {
         let gfx = test_gfx()?;
@@ -590,7 +763,6 @@ mod tests {
                 for scale in [1.0_f32, 1.5, 2.0] {
                     let look = smooth_platform::util::SystemLook { dark, transparency: true, animations: true, h24: true, locale, accent: None };
                     let mut st = State::new(Default::default(), look);
-                    st.cfg.bar.island = true;
                     st.now = 19 * 3600 + 55 * 60;
                     for i in 0..24 {
                         let t = i as f32 / 23.0;
@@ -613,7 +785,7 @@ mod tests {
                     st.track = Some(mock_track());
                     st.display = Some(mock_display());
 
-                    let (pw, ph) = size(&st);
+                    let (pw, ph) = size(&st, &gfx.shared);
                     assert_eq!(ph, 38.0);
                     let _ = gfx.offscreen((pw * scale) as u32, (ph * scale) as u32, scale, |p| {
                         let mut ui = Ui::new(p, &st, ctx);
@@ -645,7 +817,6 @@ mod tests {
                 let dark = mode == 1;
                 let look = smooth_platform::util::SystemLook { dark, transparency: true, animations: true, h24: true, locale: Locale::Zh, accent: None };
                 let mut st = State::new(Default::default(), look);
-                st.cfg.bar.island = true;
                 st.now = 19 * 3600 + 55 * 60;
                 for i in 0..24 {
                     let t = i as f32 / 23.0;
@@ -779,7 +950,7 @@ mod tests {
 
                 // Top Row: 2 Dynamic Capsules (Idle + AI Active)
                 {
-                    let (pw, ph) = size(&st);
+                    let (pw, ph) = size(&st, &gfx.shared);
                     let pill_idle = gfx.offscreen((pw * k) as u32, (ph * k) as u32, k, |p| {
                         let mut ui = Ui::new(p, &st, ctx);
                         pill(&mut ui);
@@ -810,7 +981,7 @@ mod tests {
                 st.track = Some(mock_track());
 
                 {
-                    let (pw, ph) = size(&st);
+                    let (pw, ph) = size(&st, &gfx.shared);
                     let pill_ai = gfx.offscreen((pw * k) as u32, (ph * k) as u32, k, |p| {
                         let mut ui = Ui::new(p, &st, ctx);
                         pill(&mut ui);

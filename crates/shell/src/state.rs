@@ -2,7 +2,7 @@
 use smooth_compose::Bitmap;
 use smooth_core::agents::{Agent, Phase};
 use smooth_core::color::{Color, Palette};
-use smooth_core::config::{Agents, AppsOn, Config, Island};
+use smooth_core::config::{Agents, Config, Island};
 use smooth_core::date::Date;
 use smooth_core::edit::TextBox;
 use smooth_core::feeds::{Town, Weather};
@@ -31,7 +31,6 @@ pub enum What {
     Clips,
     /// The screenshot that was just taken.
     Shot,
-    Switcher,
     Quick(Quick),
     Widget(Island),
     Weather,
@@ -47,7 +46,6 @@ pub enum What {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Quick {
     Main,
-    Tray,
     Wifi,
     Bluetooth,
     Sound,
@@ -64,8 +62,6 @@ pub enum Menu {
     Bar,
     Power,
     Stash(u64),
-    /// A program that may have nothing but its icon in the notification area.
-    Tray(Option<u32>, String),
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -77,14 +73,13 @@ pub enum Page {
     Home,
     Search,
     Alerts,
-    Keys,
     Ai,
     Feeds,
     Privacy,
     About,
 }
 impl Page {
-    pub const ALL: [Page; 12] = [Page::General, Page::Display, Page::Look, Page::Bar, Page::Home, Page::Search, Page::Alerts, Page::Keys, Page::Ai, Page::Feeds, Page::Privacy, Page::About];
+    pub const ALL: [Page; 11] = [Page::General, Page::Display, Page::Look, Page::Bar, Page::Home, Page::Search, Page::Alerts, Page::Ai, Page::Feeds, Page::Privacy, Page::About];
 }
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -109,7 +104,6 @@ pub enum Field {
     Limits,
     Name,
     Font,
-    Filter,
     /// The search in what was copied.
     Clips,
 }
@@ -122,7 +116,6 @@ pub enum Slide {
     App(String),
     Seek,
     Tint,
-    IconSize,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -153,12 +146,10 @@ pub enum Act {
     Unpin(String),
     StartPin(String, bool),
     Uninstall(String),
-    HideApp(String),
     ChooseIcon(String),
     ResetIcon(String),
     CloseApp(String),
     EndTask(String),
-    EndProcess(u32),
     Window(isize),
     CloseWindow(isize),
     Media(os::media::Cmd),
@@ -202,8 +193,6 @@ pub enum Act {
     MuteApp(String, bool),
     Mode(os::power::Mode),
     Plan(u128),
-    Tray(usize),
-    TrayMenu(usize),
     Wallpaper(String),
     ScreenDay(i64),
     Url(String),
@@ -367,7 +356,6 @@ pub struct State {
     pub code: Option<Code>,
     pub shot: Option<Shot>,
     pub volume_until: Option<Instant>,
-    pub tray: Vec<os::tray::Icon>,
 
     pub weather: Option<Weather>,
     pub towns: Vec<Town>,
@@ -394,14 +382,11 @@ pub struct State {
     /// What the list of copied things shows, and which part of them.
     pub clips: Vec<u64>,
     pub sort: Sort,
-    /// Which of them, in search, in that list and in the switcher.
+    /// Which of them, in search and in that list.
     pub selected: usize,
     pub screen_day: i64,
     pub wifi_ask: Option<String>,
-    pub switch: Vec<isize>,
     pub monitor: isize,
-    /// The main one of the screens with a bar.
-    pub main: isize,
     pub start_drag: Option<StartDrag>,
     pub claude_ready: bool,
     pub autostart: bool,
@@ -469,7 +454,6 @@ impl State {
             code: None,
             shot: None,
             volume_until: None,
-            tray: vec![],
             weather: None,
             towns: vec![],
             events: vec![],
@@ -495,9 +479,7 @@ impl State {
             selected: 0,
             screen_day: 0,
             wifi_ask: None,
-            switch: vec![],
             monitor: 0,
-            main: 0,
             start_drag: None,
             claude_ready: false,
             autostart: false,
@@ -556,27 +538,13 @@ impl State {
     pub fn pins(&self) -> &[String] {
         self.cfg.bar.pins.as_deref().unwrap_or(&self.taskbar_pins)
     }
-    /// Whether the bar of a screen leaves out what is on the others.
-    fn own_only(&self, monitor: isize) -> bool {
-        let b = &self.cfg.bar;
-        b.all_screens && (b.apps_on == AppsOn::Own || b.apps_on == AppsOn::MainAndOwn && monitor != self.main)
+    /// All open apps. The compact desktop does not divide them between screens.
+    pub fn tasks_on(&self, _monitor: isize) -> Vec<Task> {
+        self.tasks.clone()
     }
-    /// The app buttons of one screen.
-    pub fn tasks_on(&self, monitor: isize) -> Vec<Task> {
-        if !self.own_only(monitor) {
-            return self.tasks.clone();
-        }
-        smooth_core::tasks::only(&self.tasks, monitor == self.main, |h| self.wins.iter().any(|w| w.hwnd == h && w.monitor == monitor))
-    }
-    /// The windows an app button of that screen stands for, front to back. If they are all elsewhere, those.
-    pub fn windows_on(&self, id: &str, monitor: isize) -> Vec<&os::wins::Win> {
-        let all: Vec<_> = self.wins.iter().filter(|w| self.owner.get(&w.hwnd).is_some_and(|o| o == id)).collect();
-        let own: Vec<_> = all.iter().copied().filter(|w| w.monitor == monitor).collect();
-        if own.is_empty() || !self.own_only(monitor) {
-            all
-        } else {
-            own
-        }
+    /// The windows of an app, front to back.
+    pub fn windows_on(&self, id: &str, _monitor: isize) -> Vec<&os::wins::Win> {
+        self.wins.iter().filter(|w| self.owner.get(&w.hwnd).is_some_and(|o| o == id)).collect()
     }
     pub fn pill(&self) -> Pill {
         let now = Instant::now();
@@ -648,29 +616,6 @@ impl State {
 #[cfg(test)]
 mod tests {
     use super::*;
-    #[test]
-    fn a_second_screen_shows_what_is_on_it() {
-        let mut st = State::new(Config::default(), os::util::SystemLook { dark: true, transparency: true, animations: true, h24: true, locale: smooth_core::i18n::Locale::En, accent: None });
-        st.main = 1;
-        for (hwnd, id, monitor) in [(10, "a", 1), (11, "a", 2), (12, "b", 1)] {
-            st.wins.push(os::wins::Win { hwnd, title: "x".into(), aumid: id.into(), exe: String::new(), pid: 1, minimized: false, monitor });
-            st.owner.insert(hwnd, id.into());
-        }
-        let task = |id: &str, windows: &[isize], pinned| Task { id: id.into(), windows: windows.to_vec(), pinned };
-        st.tasks = vec![task("pin", &[], true), task("a", &[10, 11], false), task("b", &[12], false)];
-        let shown = |st: &State, m| st.tasks_on(m).iter().map(|t| format!("{}{}", t.id, t.windows.len())).collect::<Vec<_>>().join(" ");
-        let windows = |st: &State, id, m| st.windows_on(id, m).iter().map(|w| w.hwnd).collect::<Vec<_>>();
-        assert_eq!((shown(&st, 1), shown(&st, 2)), ("pin0 a2 b1".into(), "pin0 a2 b1".into()));
-        st.cfg.bar.apps_on = AppsOn::MainAndOwn;
-        assert_eq!((shown(&st, 1), shown(&st, 2)), ("pin0 a2 b1".into(), "a1".into()));
-        assert_eq!((windows(&st, "a", 1), windows(&st, "a", 2)), (vec![10, 11], vec![11]));
-        assert_eq!(windows(&st, "b", 2), [12], "better the one elsewhere than a second one");
-        st.cfg.bar.apps_on = AppsOn::Own;
-        assert_eq!((shown(&st, 1), shown(&st, 2)), ("pin0 a1 b1".into(), "a1".into()));
-        // With a single bar nothing may go missing.
-        st.cfg.bar.all_screens = false;
-        assert_eq!(shown(&st, 1), "pin0 a2 b1");
-    }
     #[test]
     fn a_holiday_lasts_all_day() {
         let mut st = State::new(Config::default(), os::util::SystemLook { dark: true, transparency: true, animations: true, h24: true, locale: smooth_core::i18n::Locale::En, accent: None });

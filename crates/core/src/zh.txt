@@ -406,6 +406,7 @@ Any program or script can write one = 任何程序或脚本均可按此格式输
 On the bar = 显示在栏上
 In the panel = 仅在面板中
 Hidden = 隐藏
+For the panel = 控制中心
 Which limit = 显示哪项额度
 The most used = 消耗最多
 Numbers and rings show = 数值与进度环显示

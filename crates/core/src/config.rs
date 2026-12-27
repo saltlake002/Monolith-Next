@@ -15,12 +15,6 @@ macro_rules! choice {
     };
 }
 
-choice!(Edge { Bottom, Top });
-choice!(
-    /// Which open apps the bar of a screen shows, when there is one on every screen. `MainAndOwn`: all of them on the
-    /// main one, elsewhere those with a window there. `Own`: on each those with a window there; pins stay on the main one.
-    AppsOn { Everywhere, MainAndOwn, Own }
-);
 choice!(
     /// When the bar leaves by itself.
     Hide { Never, Covered, Always }
@@ -34,20 +28,12 @@ choice!(
     Count { Left, Used }
 );
 choice!(
-    /// How much of the AI limits the bar shows: only rings, one inside the other, or also words.
-    Detail { Rings, Numbers, Names }
-);
-choice!(
     /// Which news of the agents in T3 Code the pill tells: none, only when one cannot go on alone, or also when one is done.
     Agents { Off, Needed, All }
 );
 choice!(
     /// Where an AI account is shown.
     Seat { Bar, Panel, Hidden }
-);
-choice!(
-    /// What the disk island tells: the space that is left, or how busy the drive is.
-    DiskShows { Free, Activity }
 );
 choice!(Glass { Live, Wallpaper, Solid });
 choice!(Theme { Dark, Light, Auto });
@@ -137,12 +123,6 @@ pub struct General {
     pub language: Lang,
     pub name: String,
     pub size: Size,
-    pub replace_taskbar: bool,
-    pub win_key: bool,
-    pub alt_tab: bool,
-    pub media_keys: bool,
-    /// Win+V opens our list of copied things.
-    pub clips_key: bool,
     pub clock: Clock,
     pub week_starts_monday: bool,
 }
@@ -167,57 +147,12 @@ pub struct Look {
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct Bar {
-    pub island: bool,
-    pub edge: Edge,
-    pub order: Vec<Island>,
     pub all_screens: bool,
-    /// Only with a bar on every screen.
-    pub apps_on: AppsOn,
-    /// Open panels beside the bar without moving its islands.
-    pub floating_panels: bool,
     pub hide: Hide,
-    /// Only while the bar never hides.
-    pub reserve_space: bool,
-    /// App icon size in device-independent pixels.
-    pub icon_size: f32,
-    pub magnify: bool,
-    pub middle_click_closes: bool,
-    pub labels: bool,
-    pub disk: DiskShows,
     /// App ids. `None` until the first change: then the taskbar's own pins are used.
     pub pins: Option<Vec<String>>,
-    pub hidden_apps: Vec<String>,
     pub icons: BTreeMap<String, String>,
     pub start_pins: Option<Vec<String>>,
-    /// Persistent notification icon identities, in the order they were pinned.
-    pub tray_pins: Vec<String>,
-}
-
-impl Bar {
-    pub fn position(&self) -> Edge {
-        if self.island {
-            Edge::Top
-        } else {
-            self.edge
-        }
-    }
-
-    pub fn toggle_tray_pin(&mut self, key: &str) {
-        if self.tray_pins.iter().any(|k| k == key) {
-            self.tray_pins.retain(|k| k != key);
-        } else {
-            self.tray_pins.push(key.to_owned());
-            if !self.order.contains(&Island::Tray) {
-                let at = self.order.iter().position(|i| *i == Island::Status).unwrap_or(0);
-                self.order.insert(at, Island::Tray);
-            }
-        }
-    }
-}
-
-impl Bar {
-    pub const ICON_SIZE_MIN: f32 = 16.0;
-    pub const ICON_SIZE_MAX: f32 = 32.0;
 }
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
@@ -262,12 +197,9 @@ pub struct Alerts {
     pub muted: Vec<String>,
 }
 
-#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct Games {
-    pub step_aside: bool,
-    /// Release Win, Alt+Tab, Win+V and volume shortcuts back to Windows while a full-screen game is in front.
-    pub release_keys: bool,
     pub exes: Vec<String>,
 }
 
@@ -289,7 +221,6 @@ pub struct Ai {
     pub sources: Vec<String>,
     pub number: Number,
     pub count: Count,
-    pub detail: Detail,
     pub warn: bool,
     /// By account. For the others see `usage::seats`.
     pub accounts: BTreeMap<String, Seat>,
@@ -297,18 +228,7 @@ pub struct Ai {
 
 impl Default for General {
     fn default() -> Self {
-        Self {
-            language: Lang::Auto,
-            name: String::new(),
-            size: Size::Normal,
-            replace_taskbar: true,
-            win_key: true,
-            alt_tab: true,
-            media_keys: true,
-            clips_key: true,
-            clock: Clock::Auto,
-            week_starts_monday: true,
-        }
+        Self { language: Lang::Auto, name: String::new(), size: Size::Normal, clock: Clock::Auto, week_starts_monday: true }
     }
 }
 impl Default for Look {
@@ -329,27 +249,7 @@ impl Default for Look {
 }
 impl Default for Bar {
     fn default() -> Self {
-        use Island::*;
-        Self {
-            island: false,
-            edge: Edge::Bottom,
-            order: vec![Disk, Memory, Cpu, Status, Pill, Apps, Ai],
-            all_screens: true,
-            apps_on: AppsOn::Everywhere,
-            floating_panels: false,
-            hide: Hide::Never,
-            reserve_space: true,
-            icon_size: 26.0,
-            magnify: true,
-            middle_click_closes: false,
-            labels: true,
-            disk: DiskShows::Free,
-            pins: None,
-            hidden_apps: vec![],
-            icons: BTreeMap::new(),
-            start_pins: None,
-            tray_pins: vec![],
-        }
+        Self { all_screens: true, hide: Hide::Never, pins: None, icons: BTreeMap::new(), start_pins: None }
     }
 }
 impl Default for Home {
@@ -372,21 +272,6 @@ impl Default for Alerts {
         Self { do_not_disturb: false, in_pill: true, codes: true, seconds: 6, agents: Agents::Off, shots: true, muted: vec![] }
     }
 }
-impl Default for Games {
-    fn default() -> Self {
-        Self { step_aside: true, release_keys: false, exes: vec![] }
-    }
-}
-impl Games {
-    /// Whether the shell should hide and pause background work for a full-screen game right now.
-    pub fn should_step_aside(&self, covered: bool, busy: bool, ours: bool, game_in_front: impl FnOnce() -> bool) -> bool {
-        self.step_aside && covered && !busy && !ours && game_in_front()
-    }
-    /// Whether global shortcuts should be handed back to Windows while stepped aside for a game.
-    pub fn should_release_keys(&self, in_game: bool) -> bool {
-        in_game && self.release_keys
-    }
-}
 impl Default for Feeds {
     fn default() -> Self {
         Self { github: String::new(), calendars: vec![], clipboard: true }
@@ -395,7 +280,7 @@ impl Default for Feeds {
 
 impl Default for Ai {
     fn default() -> Self {
-        Self { t3: true, codex: true, sources: vec![], number: Number::Fullest, count: Count::Left, detail: Detail::Rings, warn: true, accounts: BTreeMap::new() }
+        Self { t3: true, codex: true, sources: vec![], number: Number::Fullest, count: Count::Left, warn: true, accounts: BTreeMap::new() }
     }
 }
 impl Ai {
@@ -443,15 +328,7 @@ impl Config {
         c
     }
     pub fn repair(&mut self) {
-        let mut seen = std::collections::HashSet::new();
-        self.bar.order.retain(|i| seen.insert(*i));
-        for (must, at) in [(Island::Pill, self.bar.order.len() / 2), (Island::Status, 0), (Island::Apps, usize::MAX)] {
-            if !self.bar.order.contains(&must) {
-                self.bar.order.insert(at.min(self.bar.order.len()), must);
-            }
-        }
         self.look.tint = if self.look.tint.is_finite() { self.look.tint.clamp(0.3, 0.95) } else { 0.62 };
-        self.bar.icon_size = if self.bar.icon_size.is_finite() { self.bar.icon_size.clamp(Bar::ICON_SIZE_MIN, Bar::ICON_SIZE_MAX).round() } else { 26.0 };
         if !matches!(self.look.accent.as_str(), "" | "windows") && Color::parse(&self.look.accent).is_none() {
             self.look.accent.clear();
         }
@@ -475,15 +352,6 @@ impl Config {
 #[cfg(test)]
 mod tests {
     use super::*;
-    #[test]
-    fn middle_click_keeps_the_old_default_and_remembers_the_choice() {
-        let mut c = Config::parse("[bar]\nmagnify = false");
-        assert!(!c.bar.middle_click_closes);
-        c.bar.middle_click_closes = true;
-        let saved = Config::parse(&toml::to_string_pretty(&c).unwrap());
-        assert!(saved.bar.middle_click_closes);
-        assert!(!saved.bar.magnify);
-    }
 
     #[test]
     fn round_trip() {
@@ -491,36 +359,21 @@ mod tests {
         c.bar.icons.insert("app".into(), "C:\\x.png".into());
         c.weather.town = Some(Town { name: "Łódź".into(), region: "PL".into(), lat: 51.7, lon: 19.4 });
         c.bar.pins = Some(vec!["a".into()]);
-        assert!(!Config::parse("[bar]\nall_screens = false").bar.floating_panels);
-        c.bar.floating_panels = true;
+        assert!(!Config::parse("[bar]\nall_screens = false").bar.all_screens);
         assert_eq!(Config::parse(&toml::to_string_pretty(&c).unwrap()), c);
     }
 
     #[test]
-    fn tray_pins_keep_their_order_and_their_place_on_the_bar() {
-        let mut c = Config::parse("[bar]\norder = [\"status\", \"pill\", \"apps\"]");
-        assert!(c.bar.tray_pins.is_empty() && !c.bar.order.contains(&Island::Tray));
-        c.bar.toggle_tray_pin("app:chat:1");
-        c.bar.toggle_tray_pin("guid:2222");
-        assert_eq!(c.bar.tray_pins, ["app:chat:1", "guid:2222"]);
-        assert!(c.bar.order.windows(2).any(|pair| pair == [Island::Tray, Island::Status]));
-        assert_eq!(Config::parse(&toml::to_string_pretty(&c).unwrap()), c);
-        c.bar.toggle_tray_pin("app:chat:1");
-        assert_eq!(c.bar.tray_pins, ["guid:2222"]);
-        c.bar.order.rotate_left(1);
-        c.bar.toggle_tray_pin("guid:2222");
-        c.bar.toggle_tray_pin("app:chat:1");
-        assert_eq!(c.bar.order.last(), Some(&Island::Tray));
-        assert_eq!(c.bar.order.iter().filter(|i| **i == Island::Tray).count(), 1);
-    }
-    #[test]
     fn one_bad_value_costs_one_value() {
         let c = Config::parse("[look]\ntint = \"lots\"\nglass = \"solid\"\n[general]\nname = \"Ola\"\nsize = \"gigantic\"\n[bar]\norder = [\"cpu\", \"cpu\"]\n");
         assert_eq!((c.look.glass, c.look.tint, c.general.name.as_str(), c.general.size), (Glass::Solid, 0.62, "Ola", Size::Normal));
-        for must in [Island::Pill, Island::Apps, Island::Status] {
-            assert_eq!(c.bar.order.iter().filter(|i| **i == must).count(), 1);
-        }
         assert_eq!(Config::parse("not toml ["), Config::default());
+    }
+    #[test]
+    fn retired_full_bar_keys_are_ignored() {
+        let c = Config::parse("[bar]\nisland = false\norder = [\"status\"]\nmagnify = false\n[general]\nreplace_taskbar = false\n");
+        assert!(c.bar.all_screens);
+        assert_eq!(c, Config::default());
     }
     #[test]
     fn limits_count_down_unless_told_otherwise() {
@@ -535,22 +388,6 @@ mod tests {
         let copy = p.with_extension("broken.toml");
         assert_eq!(std::fs::read_to_string(&copy).unwrap(), "[look\ntint = 0.5");
         let _ = (std::fs::remove_file(p), std::fs::remove_file(copy));
-    }
-    #[test]
-    fn games_keep_shortcuts_by_default_and_pause_while_panel_is_open() {
-        let mut c = Config::parse("[games]\nstep_aside = true\n");
-        assert!(c.games.step_aside);
-        assert!(!c.games.release_keys);
-        assert!(c.games.should_step_aside(true, false, false, || true));
-        assert!(!c.games.should_step_aside(true, true, false, || true));
-        assert!(!c.games.should_step_aside(true, false, true, || true));
-        assert!(!c.games.should_release_keys(true));
-        c.games.release_keys = true;
-        let saved = Config::parse(&toml::to_string_pretty(&c).unwrap());
-        assert!(saved.games.step_aside);
-        assert!(saved.games.release_keys);
-        assert!(saved.games.should_release_keys(true));
-        assert!(!saved.games.should_release_keys(false));
     }
     #[test]
     fn values_are_clamped() {
