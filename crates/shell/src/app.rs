@@ -544,7 +544,13 @@ impl App {
                     let next = monolith_bridge::DisplayState::latest();
                     let present = next.is_some() || monolith_bridge::agent_running();
                     if next != self.st.display || present != self.st.agent_present {
-                        if next.is_some_and(|s| s.connected) && self.st.display.is_none_or(|s| !s.connected) {
+                        if next.is_none() || (self.st.display.is_some_and(|d| d.connected) && next.is_some_and(|d| !d.connected)) {
+                            self.st.panel_light = None;
+                            if matches!(self.grab, crate::input::Grab::Slide(Slide::PanelLight, ..)) {
+                                self.grab = crate::input::Grab::None;
+                                win::capture(None);
+                            }
+                        } else if next.is_some_and(|s| s.connected) && self.st.display.is_none_or(|s| !s.connected) {
                             monolith_bridge::Choice::ReadGallery.send();
                         }
                         self.st.agent_present = present;
@@ -1711,7 +1717,9 @@ impl App {
         self.focus = None;
         self.soft = false;
         self.switch_cursor = None;
-        if self.st.start_drag.take().is_some() || matches!(self.grab, crate::input::Grab::StartPin { .. }) {
+        if self.st.start_drag.take().is_some()
+            || matches!(self.grab, crate::input::Grab::StartPin { .. } | crate::input::Grab::Slide(..) | crate::input::Grab::Text(..) | crate::input::Grab::Press { slot: Slot::Sheet | Slot::Pop, .. })
+        {
             self.grab = crate::input::Grab::None;
             win::capture(None);
         }

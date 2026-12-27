@@ -1048,8 +1048,14 @@ impl App {
                 }
             }
         } else if let Some((w, slot, p)) = self.focus {
-            let there = self.index(w).is_some_and(|n| self.screens[n].spot(slot, p).is_some());
-            self.show_focus(there.then_some((w, slot, p)));
+            let next = self.index(w).and_then(|n| {
+                let s = self.screens[n].surface(slot)?;
+                if self.panel() != Some(&What::Settings(Page::Display)) {
+                    return s.page.spot(p).map(|_| (w, slot, p));
+                }
+                relocate_focus(p, &self.focus_name, || s.page.order(), |cand| s.page.spot(cand).map(|sp| sp.label.as_str())).map(|p2| (w, slot, p2))
+            });
+            self.show_focus(next);
         }
         if let (Some((w, x, y)), Grab::None) = (self.pointer, &self.grab) {
             if let Some(n) = self.index(w) {
@@ -1279,6 +1285,16 @@ fn first_tray<'a>(mut spots: impl Iterator<Item = (Place, &'a Act)>) -> Option<P
     spots.find_map(|(p, a)| matches!(a, Act::Tray(_)).then_some(p))
 }
 
+fn relocate_focus<'a>(current: Place, name: &str, order: impl FnOnce() -> Vec<Place>, mut label_at: impl FnMut(Place) -> Option<&'a str>) -> Option<Place> {
+    if label_at(current) == Some(name) {
+        return Some(current);
+    }
+    // A generic "+" or "Open" may appear more than once. Never guess a target.
+    let mut matches = order().into_iter().filter(|&cand| label_at(cand) == Some(name));
+    let first = matches.next()?;
+    matches.next().is_none().then_some(first)
+}
+
 fn pointer_moved(origin: &mut Option<(i32, i32)>, at: (i32, i32)) -> bool {
     match *origin {
         Some(start) if (at.0 - start.0).abs().max((at.1 - start.1).abs()) <= 4 => false,
@@ -1311,5 +1327,25 @@ mod tests {
         assert!(pointer_moved(&mut origin, (505, 300)));
         assert_eq!(origin, None);
         assert!(pointer_moved(&mut origin, (500, 300)));
+    }
+
+    #[test]
+    fn focus_tracks_shifted_control_and_clears_removed_control() {
+        let before = ["01", "Follow desktop appearance", "Rotate 180°"];
+        let after = ["Follow desktop appearance", "Rotate 180°"];
+        let order = || (0..after.len()).map(Place::Body).collect();
+        let label = |p| match p {
+            Place::Body(i) => after.get(i).copied(),
+            Place::Chrome(_) => None,
+        };
+        assert_eq!(relocate_focus(Place::Body(1), before[1], order, label), Some(Place::Body(0)));
+        assert_eq!(relocate_focus(Place::Body(0), before[0], order, label), None);
+        assert_eq!(
+            relocate_focus(Place::Body(3), "+", order, |p| match p {
+                Place::Body(0 | 1) => Some("+"),
+                _ => None,
+            }),
+            None
+        );
     }
 }
