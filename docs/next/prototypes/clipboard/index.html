@@ -1,0 +1,955 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>G-04 剪贴板历史与预览 · Monolith Next 原型</title>
+<style>
+:root{
+  --ink:#ffffff;
+  --ink-dim:rgba(255,255,255,0.70);
+  --ink-faint:rgba(255,255,255,0.46);
+  --live:#34d399;
+  --warn:#fbbf24;
+  --danger:#fb7185;
+  --accent:#38bdf8;
+  --zoom:1;
+}
+*{box-sizing:border-box}
+html,body{margin:0;padding:0;height:100%;overflow:hidden;font:13.5px/1.45 "Segoe UI Variable Text","Segoe UI","Microsoft YaHei UI",system-ui,sans-serif;color:var(--ink);-webkit-font-smoothing:antialiased}
+body.reduced-motion,body.reduced-motion *{transition-duration:1ms !important;animation-duration:1ms !important}
+
+body[data-bg="dark"]{background:radial-gradient(1200px 760px at 20% 10%,#1a2644 0%,#0b1020 56%,#05070f 100%)}
+body[data-bg="light"]{background:linear-gradient(145deg,#ecf3ff 0%,#f8fafc 50%,#fff4e4 100%);color:#0f172a}
+body[data-bg="dense"]{
+  background-color:#121925;
+  background-image:
+    repeating-linear-gradient(45deg,rgba(56,189,248,0.16) 0 8px,rgba(244,63,94,0.12) 8px 16px,rgba(250,204,21,0.12) 16px 24px,rgba(52,211,153,0.14) 24px 32px),
+    repeating-linear-gradient(-45deg,rgba(255,255,255,0.07) 0 2px,transparent 2px 12px);
+}
+
+.viewport{position:relative;width:100vw;height:100vh;overflow:hidden;display:flex;align-items:center;justify-content:center}
+
+.stage-scaler{
+  position:relative;width:960px;height:640px;
+  transform:scale(var(--zoom));transform-origin:center center;
+  transition:transform 220ms cubic-bezier(.22,1,.36,1);
+  display:flex;align-items:center;justify-content:center;
+}
+
+/* Obsidian-to-Liquid-Glass Main Sheet (Outer R=36, pad=18 -> Inner platters R=18~20) */
+.clip-sheet{
+  position:relative;width:920px;height:612px;padding:18px;border-radius:36px;
+  background:linear-gradient(180deg,rgba(2,4,8,0.97) 0%,rgba(8,12,22,0.88) 38%,rgba(16,22,36,0.68) 76%,rgba(26,34,52,0.52) 100%);
+  border:1px solid rgba(255,255,255,0.22);
+  box-shadow:
+    0 26px 70px rgba(0,0,0,0.56),
+    inset 0 1px 0 rgba(255,255,255,0.26),
+    inset 0 -1.5px 0 rgba(125,211,252,0.26);
+  backdrop-filter:blur(24px) saturate(175%);
+  display:flex;flex-direction:column;gap:12px;color:#fff;overflow:hidden;
+}
+
+/* Top search & filter bar */
+.top-bar{display:flex;align-items:center;gap:10px;flex-wrap:nowrap}
+.search-wrap{
+  position:relative;flex:1;min-width:180px;height:40px;border-radius:20px;
+  background:rgba(255,255,255,0.08);border:1px solid rgba(255,255,255,0.16);
+  display:flex;align-items:center;padding:0 12px;gap:8px;
+}
+.search-wrap:focus-within{border-color:#38bdf8;background:rgba(255,255,255,0.12);box-shadow:0 0 0 2px rgba(56,189,248,0.25)}
+.search-wrap input{
+  flex:1;background:transparent;border:0;outline:0;color:#fff;
+  font:13.5px/1.3 "Segoe UI","Microsoft YaHei UI",sans-serif;
+}
+.search-wrap input::placeholder{color:var(--ink-faint)}
+.clear-search{
+  border:0;background:transparent;color:var(--ink-dim);cursor:pointer;font-size:14px;padding:2px 5px;border-radius:8px;display:none;
+}
+.clear-search.visible{display:inline-flex}
+.clear-search:hover{color:#fff;background:rgba(255,255,255,0.12)}
+
+.seg-group{
+  display:flex;align-items:center;padding:3px;border-radius:20px;
+  background:rgba(0,0,0,0.36);border:1px solid rgba(255,255,255,0.14);gap:2px;
+}
+.seg-btn{
+  height:32px;padding:0 12px;border-radius:16px;border:0;background:transparent;
+  color:var(--ink-dim);font:600 12.5px/1 "Segoe UI","Microsoft YaHei UI",sans-serif;cursor:pointer;
+  transition:all 140ms ease;
+}
+.seg-btn:hover{color:#fff}
+.seg-btn[aria-pressed="true"]{background:rgba(255,255,255,0.18);color:#fff;box-shadow:inset 0 1px 0 rgba(255,255,255,0.22)}
+.seg-btn:focus-visible{outline:2px solid #38bdf8;outline-offset:1px}
+
+.icon-btn{
+  height:36px;padding:0 11px;border-radius:18px;border:1px solid rgba(255,255,255,0.16);
+  background:rgba(255,255,255,0.08);color:#fff;font:600 12px/1 "Segoe UI","Microsoft YaHei UI",sans-serif;
+  display:inline-flex;align-items:center;gap:5px;cursor:pointer;white-space:nowrap;
+}
+.icon-btn:hover:not(:disabled){background:rgba(255,255,255,0.17)}
+.icon-btn:focus-visible{outline:2px solid #38bdf8;outline-offset:2px}
+.icon-btn[aria-pressed="true"]{background:rgba(56,189,248,0.26);border-color:rgba(125,211,252,0.58)}
+.icon-btn.danger{background:rgba(251,113,133,0.16);border-color:rgba(251,113,133,0.42);color:#ffe4e6}
+.icon-btn:disabled{opacity:0.4;cursor:not-allowed}
+
+/* Action banner row */
+.sub-strip{
+  display:flex;align-items:center;justify-content:space-between;gap:8px;flex-wrap:wrap;
+  padding:7px 12px;border-radius:16px;background:rgba(255,255,255,0.06);border:1px solid rgba(255,255,255,0.10);
+  font-size:12px;
+}
+.sub-strip .left,.sub-strip .right{display:flex;align-items:center;gap:8px;flex-wrap:wrap}
+.pill-tag{
+  padding:2px 9px;border-radius:999px;font-size:11.5px;font-weight:600;
+  background:rgba(52,211,153,0.18);color:#a7f3d0;border:1px solid rgba(52,211,153,0.36);
+}
+.pill-tag.warn{background:rgba(251,191,36,0.20);color:#fde68a;border-color:rgba(251,191,36,0.45)}
+.mini-link{
+  color:#bae6fd;text-decoration:none;font-weight:600;padding:3px 9px;border-radius:999px;
+  background:rgba(56,189,248,0.16);border:1px solid rgba(56,189,248,0.35);
+}
+.mini-link:hover{background:rgba(56,189,248,0.28)}
+.mini-link:focus-visible{outline:2px solid #38bdf8;outline-offset:2px}
+
+/* Main Content Area: Split (List + Preview) or Grid + Preview */
+.body-split{flex:1;min-height:0;display:grid;grid-template-columns:1.12fr 0.88fr;gap:14px}
+.list-pane{
+  overflow-y:auto;padding-right:4px;display:flex;flex-direction:column;gap:4px;
+}
+.list-pane::-webkit-scrollbar,.preview-scroll::-webkit-scrollbar{width:6px}
+.list-pane::-webkit-scrollbar-thumb,.preview-scroll::-webkit-scrollbar-thumb{background:rgba(255,255,255,0.22);border-radius:6px}
+
+.section-label{
+  font-size:11.5px;font-weight:600;color:var(--ink-faint);padding:6px 8px 2px;
+  display:flex;align-items:center;gap:6px;
+}
+
+/* List Row */
+.clip-row{
+  display:flex;align-items:center;gap:11px;padding:9px 11px;border-radius:16px;
+  border:1px solid transparent;background:rgba(255,255,255,0.04);cursor:pointer;
+  transition:background 120ms ease,border-color 120ms ease;
+}
+.clip-row:hover{background:rgba(255,255,255,0.09)}
+.clip-row.selected{
+  background:linear-gradient(180deg,rgba(56,189,248,0.24),rgba(56,189,248,0.10));
+  border-color:rgba(125,211,252,0.58);
+}
+.row-thumb{
+  width:46px;height:46px;border-radius:11px;flex:none;overflow:hidden;
+  display:flex;align-items:center;justify-content:center;
+  background:rgba(0,0,0,0.34);border:1px solid rgba(255,255,255,0.14);
+}
+.row-thumb.checker{
+  background-color:#1e293b;
+  background-image:linear-gradient(45deg,#334155 25%,transparent 25%),linear-gradient(-45deg,#334155 25%,transparent 25%),linear-gradient(45deg,transparent 75%,#334155 75%),linear-gradient(-45deg,transparent 75%,#334155 75%);
+  background-size:12px 12px;background-position:0 0,0 6px,6px -6px,-6px 0;
+}
+.row-text{flex:1;min-width:0}
+.row-title{
+  font-size:13px;font-weight:600;color:#fff;white-space:nowrap;overflow:hidden;text-overflow:ellipsis;
+  text-shadow:0 1px 2px rgba(0,0,0,0.4);
+}
+.row-sub{font-size:11.5px;color:var(--ink-dim);white-space:nowrap;overflow:hidden;text-overflow:ellipsis;margin-top:2px}
+.row-badges{display:flex;align-items:center;gap:5px;flex:none}
+.keep-badge{
+  padding:2px 6px;border-radius:6px;font-size:10.5px;font-weight:600;
+  background:rgba(251,191,36,0.22);color:#fde68a;border:1px solid rgba(251,191,36,0.4);
+}
+
+/* Grid Mode inside list-pane */
+.grid-wrap{display:grid;grid-template-columns:repeat(3,1fr);gap:10px;padding:4px 2px}
+.grid-card{
+  border-radius:16px;overflow:hidden;border:1px solid rgba(255,255,255,0.14);
+  background:rgba(255,255,255,0.06);cursor:pointer;display:flex;flex-direction:column;
+  transition:border-color 120ms ease,transform 120ms ease;
+}
+.grid-card:hover{border-color:rgba(255,255,255,0.34)}
+.grid-card.selected{border-color:#38bdf8;box-shadow:0 0 0 2px rgba(56,189,248,0.34)}
+.grid-pic{height:94px;display:flex;align-items:center;justify-content:center;overflow:hidden;background:#0f172a;position:relative}
+.grid-pic.checker{
+  background-color:#1e293b;
+  background-image:linear-gradient(45deg,#334155 25%,transparent 25%),linear-gradient(-45deg,#334155 25%,transparent 25%),linear-gradient(45deg,transparent 75%,#334155 75%),linear-gradient(-45deg,transparent 75%,#334155 75%);
+  background-size:14px 14px;background-position:0 0,0 7px,7px -7px,-7px 0;
+}
+.grid-cap{padding:7px 9px;font-size:11.5px;font-weight:600;white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
+
+/* Preview Platter (Right Pane, R=20 concentric) */
+.preview-pane{
+  border-radius:20px;padding:14px;display:flex;flex-direction:column;gap:10px;min-height:0;
+  background:linear-gradient(180deg,rgba(255,255,255,0.09),rgba(255,255,255,0.04));
+  border:1px solid rgba(255,255,255,0.16);
+}
+.preview-head{display:flex;align-items:flex-start;justify-content:space-between;gap:8px}
+.preview-title{font-size:14px;font-weight:700;word-break:break-word}
+.preview-meta{font-size:11.5px;color:var(--ink-dim);margin-top:2px}
+.preview-stage{
+  flex:1;min-height:0;border-radius:14px;overflow:hidden;position:relative;
+  background:rgba(4,7,14,0.52);border:1px solid rgba(255,255,255,0.12);
+  display:flex;align-items:center;justify-content:center;
+}
+.preview-stage.checker{
+  background-color:#1e293b;
+  background-image:linear-gradient(45deg,#334155 25%,transparent 25%),linear-gradient(-45deg,#334155 25%,transparent 25%),linear-gradient(45deg,transparent 75%,#334155 75%),linear-gradient(-45deg,transparent 75%,#334155 75%);
+  background-size:18px 18px;background-position:0 0,0 9px,9px -9px,-9px 0;
+}
+.preview-scroll{
+  width:100%;height:100%;overflow-y:auto;padding:12px 14px;
+  font:12.5px/1.65 ui-monospace,SFMono-Regular,Consolas,"Microsoft YaHei UI",monospace;
+  color:#e2e8f0;white-space:pre-wrap;word-break:break-word;
+}
+.load-pill{
+  position:absolute;right:8px;bottom:8px;padding:3px 8px;border-radius:999px;font-size:10.5px;font-weight:600;
+  background:rgba(4,7,14,0.86);color:#bae6fd;border:1px solid rgba(125,211,252,0.38);
+}
+.broken-box{
+  padding:20px;text-align:center;color:var(--ink-dim);display:flex;flex-direction:column;align-items:center;gap:8px;
+}
+.preview-actions{display:flex;align-items:center;gap:6px;flex-wrap:wrap}
+.act-btn,.act-link{
+  height:32px;padding:0 11px;border-radius:16px;font:600 12px/1 "Segoe UI","Microsoft YaHei UI",sans-serif;
+  border:1px solid rgba(255,255,255,0.18);background:rgba(255,255,255,0.10);color:#fff;
+  display:inline-flex;align-items:center;gap:5px;cursor:pointer;text-decoration:none;
+}
+.act-btn:hover,.act-link:hover{background:rgba(255,255,255,0.20)}
+.act-btn.primary{background:linear-gradient(180deg,#34d399,#10b981);color:#042016;border-color:#a7f3d0}
+.act-btn.keep-on{background:rgba(251,191,36,0.26);border-color:rgba(251,191,36,0.65);color:#fef3c7}
+.act-btn.pin-desktop{background:rgba(56,189,248,0.24);border-color:rgba(125,211,252,0.58);color:#e0f2fe}
+.act-btn:focus-visible,.act-link:focus-visible{outline:2px solid #38bdf8;outline-offset:2px}
+
+/* Empty / History-Off States */
+.empty-state{
+  flex:1;display:flex;flex-direction:column;align-items:center;justify-content:center;gap:10px;
+  text-align:center;padding:24px;color:var(--ink-dim);
+}
+.empty-state strong{font-size:15px;color:#fff}
+
+/* Footer Shortcut Hints (matches crates/shell/src/views/clips.rs!) */
+.foot-hints{
+  display:flex;align-items:center;justify-content:space-between;gap:8px;flex-wrap:wrap;
+  padding-top:4px;font-size:11.5px;color:var(--ink-faint);
+}
+.hint-row{display:flex;align-items:center;gap:10px;flex-wrap:wrap}
+.kbd{
+  display:inline-block;padding:1px 6px;border-radius:6px;font:600 11px/1.35 ui-monospace,Consolas,monospace;
+  background:rgba(255,255,255,0.12);border:1px solid rgba(255,255,255,0.16);color:#e2e8f0;margin-right:4px;
+}
+
+/* Edge-Collapsed Dock & Drawer */
+.edge-dock{
+  position:fixed;bottom:10px;right:14px;z-index:80;
+  display:flex;align-items:center;gap:6px;padding:6px 10px;border-radius:22px;
+  background:linear-gradient(180deg,rgba(4,6,11,0.92),rgba(14,19,30,0.80));
+  border:1px solid rgba(255,255,255,0.20);box-shadow:0 14px 36px rgba(0,0,0,0.45);backdrop-filter:blur(18px);color:#fff;
+}
+.dock-btn,.dock-link{
+  height:30px;padding:0 10px;border-radius:15px;border:1px solid rgba(255,255,255,0.14);
+  background:rgba(255,255,255,0.07);color:#fff;font:500 12px/1 "Segoe UI","Microsoft YaHei UI",sans-serif;
+  display:inline-flex;align-items:center;gap:5px;cursor:pointer;text-decoration:none;white-space:nowrap;
+}
+.dock-btn:hover,.dock-link:hover{background:rgba(255,255,255,0.16)}
+.dock-btn[aria-pressed="true"]{background:rgba(56,189,248,0.28);border-color:rgba(125,211,252,0.58);color:#e0f2fe}
+.dock-btn:focus-visible,.dock-link:focus-visible{outline:2px solid #38bdf8;outline-offset:2px}
+.dock-drawer{
+  position:fixed;bottom:54px;right:14px;z-index:79;
+  width:min(780px,calc(100vw - 28px));padding:14px 16px;border-radius:22px;
+  background:linear-gradient(180deg,rgba(4,6,11,0.96),rgba(15,21,34,0.90));
+  border:1px solid rgba(255,255,255,0.22);box-shadow:0 22px 54px rgba(0,0,0,0.58);
+  backdrop-filter:blur(22px);color:#fff;display:none;
+}
+.dock-drawer.open{display:grid;grid-template-columns:repeat(auto-fit,minmax(220px,1fr));gap:12px}
+.drawer-group h4{margin:0 0 7px;font-size:11.5px;color:var(--ink-dim);font-weight:600}
+.drawer-row{display:flex;flex-wrap:wrap;gap:6px}
+.drawer-note{font-size:11px;color:var(--ink-dim);margin-top:6px;line-height:1.45}
+
+.live-toast{
+  position:fixed;top:14px;right:18px;z-index:95;
+  padding:7px 14px;border-radius:999px;font-size:12px;font-weight:600;
+  color:#fff;background:rgba(4,7,14,0.92);border:1px solid rgba(255,255,255,0.22);
+  box-shadow:0 10px 26px rgba(0,0,0,0.42);opacity:0;pointer-events:none;transition:opacity 160ms ease;
+}
+.live-toast.show{opacity:1}
+</style>
+</head>
+<body data-bg="dark">
+<div class="live-toast" id="toast" role="status" aria-live="polite"></div>
+
+<main class="viewport" aria-label="G-04 剪贴板历史与预览演示">
+  <div class="stage-scaler" id="stage">
+    <section class="clip-sheet" aria-label="剪贴板历史液态玻璃面板">
+      <!-- Top Search & 4 Filters -->
+      <div class="top-bar">
+        <div class="search-wrap">
+          <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" aria-hidden="true"><circle cx="11" cy="11" r="7"/><path d="M20 20l-3.5-3.5"/></svg>
+          <input id="searchInput" type="text" placeholder="搜索中文或英文（如：玻璃、SC-01、PNG、超长）" aria-label="搜索剪贴板历史">
+          <button type="button" class="clear-search" id="clearSearchBtn" aria-label="清空搜索词">✕</button>
+        </div>
+
+        <div class="seg-group" role="tablist" aria-label="类型筛选">
+          <button type="button" class="seg-btn" data-filter="all" aria-pressed="true">全部</button>
+          <button type="button" class="seg-btn" data-filter="image" aria-pressed="false">图片</button>
+          <button type="button" class="seg-btn" data-filter="text" aria-pressed="false">文本</button>
+          <button type="button" class="seg-btn" data-filter="file" aria-pressed="false">文件</button>
+        </div>
+
+        <button type="button" class="icon-btn" id="viewModeBtn" aria-pressed="false" aria-label="切换列表或图片网格视图" title="列表 / 网格">网格视图</button>
+        <button type="button" class="icon-btn danger" id="clearUnpinnedBtn" aria-label="清空未固定历史记录">清空未固定</button>
+      </div>
+
+      <!-- Status & Live Simulation Strip -->
+      <div class="sub-strip">
+        <div class="left">
+          <span class="pill-tag" id="historyBadge">应用历史：开启</span>
+          <span class="pill-tag" id="desktopPinBadge">桌面贴图存活：2 张（独立引用）</span>
+        </div>
+        <div class="right">
+          <button type="button" class="icon-btn" style="height:28px" id="dupShotBtn">模拟重复截图</button>
+          <button type="button" class="icon-btn" style="height:28px" id="newShotBtn">模拟新截图</button>
+          <a class="mini-link" href="../preferences/index.html#from=clipboard">偏好与隐私 (G-05) →</a>
+        </div>
+      </div>
+
+      <!-- Main Body -->
+      <div class="body-split" id="mainBody">
+        <div class="list-pane" id="listPane" role="listbox" aria-label="剪贴板历史记录列表"></div>
+        <aside class="preview-pane" id="previewPane" aria-label="选中项预览"></aside>
+      </div>
+
+      <!-- Bottom Keyboard Hints -->
+      <footer class="foot-hints">
+        <div class="hint-row">
+          <span><span class="kbd">↑↓</span>切换</span>
+          <span><span class="kbd">Enter</span>模拟粘贴</span>
+          <span><span class="kbd">Ctrl+Enter</span>仅复制</span>
+          <span><span class="kbd">Ctrl+P</span>固定历史</span>
+          <span><span class="kbd">Del</span>删除</span>
+          <span><span class="kbd">Esc</span>返回</span>
+        </div>
+        <span id="itemCountText">共 0 项 · 演示数据</span>
+      </footer>
+    </section>
+  </div>
+</main>
+
+<!-- Edge-Collapsed Scenario & Environment Drawer -->
+<div class="dock-drawer" id="dockDrawer" role="region" aria-label="边界样本与环境设置">
+  <div class="drawer-group">
+    <h4>边界状态快速切换</h4>
+    <div class="drawer-row">
+      <button type="button" class="dock-btn" id="toggleHistoryBtn" aria-pressed="true">历史开关：开</button>
+      <button type="button" class="dock-btn" id="emptyStateBtn">演示空列表</button>
+      <button type="button" class="dock-btn" id="noMatchBtn">演示无匹配</button>
+      <button type="button" class="dock-btn" id="restoreDataBtn">恢复全部样本</button>
+    </div>
+    <div class="drawer-note">包含 6 类标准样本：合并遮盖截图 SC-01、透明 PNG、图片不可用兜底、超长技术文案、PDF/CSV 文件；历史关闭时新截图不写入列表。</div>
+  </div>
+  <div class="drawer-group">
+    <h4>三背景 &amp; 动效</h4>
+    <div class="drawer-row">
+      <button type="button" class="dock-btn" data-bg-btn="dark" aria-pressed="true">深色</button>
+      <button type="button" class="dock-btn" data-bg-btn="light" aria-pressed="false">白底文档</button>
+      <button type="button" class="dock-btn" data-bg-btn="dense" aria-pressed="false">密集纹理</button>
+      <button type="button" class="dock-btn" id="motionBtn" aria-pressed="false">降低动效：关</button>
+    </div>
+  </div>
+  <div class="drawer-group">
+    <h4>预览缩放（界面 DPI）</h4>
+    <div class="drawer-row">
+      <button type="button" class="dock-btn" data-zoom="1" aria-pressed="true">100%</button>
+      <button type="button" class="dock-btn" data-zoom="1.5" aria-pressed="false">150%</button>
+      <button type="button" class="dock-btn" data-zoom="2" aria-pressed="false">200%</button>
+    </div>
+    <div class="drawer-note">预览缩放仅改变剪贴板面板的 DPI 视觉倍率；图片原始像素尺寸在预览元信息中保持不变。</div>
+  </div>
+</div>
+
+<nav class="edge-dock" aria-label="原型快捷栏">
+  <a class="dock-link" href="../index.html">← 总览</a>
+  <a class="dock-link" href="../pins/index.html">G-03 贴图</a>
+  <button type="button" class="dock-btn" id="drawerToggle" aria-expanded="false">样本 / 缩放</button>
+  <button type="button" class="dock-btn" id="resetBtn">重置</button>
+</nav>
+
+<script>
+(() => {
+  const listPane = document.getElementById('listPane');
+  const previewPane = document.getElementById('previewPane');
+  const searchInput = document.getElementById('searchInput');
+  const clearSearchBtn = document.getElementById('clearSearchBtn');
+  const viewModeBtn = document.getElementById('viewModeBtn');
+  const clearUnpinnedBtn = document.getElementById('clearUnpinnedBtn');
+  const historyBadge = document.getElementById('historyBadge');
+  const desktopPinBadge = document.getElementById('desktopPinBadge');
+  const itemCountText = document.getElementById('itemCountText');
+  const toastEl = document.getElementById('toast');
+  const drawerToggle = document.getElementById('drawerToggle');
+  const dockDrawer = document.getElementById('dockDrawer');
+  const toggleHistoryBtn = document.getElementById('toggleHistoryBtn');
+  const motionBtn = document.getElementById('motionBtn');
+
+  function sc01Svg(hiRes) {
+    return `<svg viewBox="0 0 420 240" width="100%" height="100%" xmlns="http://www.w3.org/2000/svg" style="display:block;${hiRes ? '' : 'filter:blur(1.4px)'}">
+      <rect width="420" height="240" fill="#0f172a"/>
+      <rect x="12" y="12" width="396" height="216" rx="12" fill="#162136" stroke="rgba(255,255,255,0.14)"/>
+      <text x="24" y="36" fill="#f8fafc" font-size="13.5" font-weight="700">Q4 视觉与性能评审 · SC-01 合并成品</text>
+      <rect x="24" y="50" width="118" height="54" rx="8" fill="rgba(255,255,255,0.06)"/>
+      <text x="34" y="68" fill="#94a3b8" font-size="9.5">动态 p50</text>
+      <text x="34" y="92" fill="#34d399" font-size="18" font-weight="700">13.9 ms</text>
+      <rect x="152" y="50" width="118" height="54" rx="8" fill="rgba(255,255,255,0.06)"/>
+      <text x="162" y="68" fill="#94a3b8" font-size="9.5">合成帧率</text>
+      <text x="162" y="92" fill="#ffffff" font-size="18" font-weight="700">60 FPS</text>
+      <rect x="21" y="47" width="124" height="60" rx="9" fill="none" stroke="#38bdf8" stroke-width="2.4"/>
+      <line x1="238" y1="138" x2="148" y2="92" stroke="#fb7185" stroke-width="2.5"/>
+      <rect x="216" y="126" width="176" height="26" rx="6" fill="#0b0d12" stroke="rgba(56,189,248,0.6)"/>
+      <text x="226" y="143" fill="#ffffff" font-size="11" font-weight="600">已复核：玻璃渲染达标</text>
+      <rect x="24" y="166" width="372" height="46" rx="8" fill="rgba(251,113,133,0.10)" stroke="rgba(251,113,133,0.35)" stroke-dasharray="4 3"/>
+      <rect x="34" y="177" width="256" height="24" rx="4" fill="#0b0d12" fill-opacity="1"/>
+      <text x="300" y="193" fill="#94a3b8" font-size="10" font-weight="600">实色遮盖已合并</text>
+    </svg>`;
+  }
+
+  function alphaLogoSvg(hiRes) {
+    return `<svg viewBox="0 0 320 200" width="100%" height="100%" xmlns="http://www.w3.org/2000/svg" style="display:block;${hiRes ? '' : 'filter:blur(1.2px)'}">
+      <defs>
+        <linearGradient id="alphaG" x1="0" y1="0" x2="1" y2="1">
+          <stop offset="0%" stop-color="#38bdf8"/><stop offset="55%" stop-color="#818cf8"/><stop offset="100%" stop-color="#34d399"/>
+        </linearGradient>
+      </defs>
+      <rect x="92" y="34" width="136" height="132" rx="34" fill="url(#alphaG)" fill-opacity="0.88" stroke="#ffffff" stroke-opacity="0.65" stroke-width="2"/>
+      <circle cx="160" cy="100" r="34" fill="rgba(4,7,14,0.75)" stroke="#fff" stroke-opacity="0.5" stroke-width="1.5"/>
+      <path d="M144 100l11 11 22-24" fill="none" stroke="#34d399" stroke-width="5" stroke-linecap="round" stroke-linejoin="round"/>
+      <text x="160" y="186" text-anchor="middle" fill="#ffffff" font-size="12" font-weight="700">透明通道 PNG 样本 (Alpha)</text>
+    </svg>`;
+  }
+
+  const LONG_TEXT = `Monolith Next Release 2.4 · 桌面液态玻璃与截图管线验收记录（超长文本样本）\n\n1. 渲染契约：顶部深黑平滑过渡至透光折射玻璃，控制中心外圆角 36 DIP、内边距 16 DIP、内卡片圆角 20 DIP、间隔 10 DIP。白底文档、深色背景与密集纹理下文字必须通过微投影与局部对比底维持清晰，禁止给整张画面盖白雾。\n2. 权限边界：自动玻璃取景（BackdropRegion）与用户显式截图（FrozenFrame）严格隔离，绝不允许后台显示的屏幕背景自动流入剪贴板历史。\n3. 异步竞争：所有复制、保存、贴图指令分配独立 CommitId。剪贴板写入成功后立即呈现可粘贴反馈，不等历史落盘；若写入返回前外部应用已更新系统剪贴板序列号，则拦截覆盖并保留成品供用户手动重试。\n4. 内存与贴图：历史记录可独立删除或清空，但不影响已贴在桌面上的贴图窗口；多张 4K 贴图共享不可变 ImageId 原图并按需解码，静止状态下维持 0 Hz 零空转刷新。\n5. 多屏策略：副屏全屏播放视频时保留主屏灵动岛入口；主屏进入前台游戏或系统锁屏时立即抢占退场，解锁后绝不回放旧截图通知。`;
+
+  function initialItems() {
+    return [
+      {
+        id: 'shot-sc01', commitKey: 'commit-402-sc01', kind: 'image', pinned: true,
+        title: 'SC-01 性能评审合并截图（含实色遮盖）',
+        sub: 'PNG · 640×380 源像素 · 刚刚 · Monolith 截图',
+        meta: '640 × 380 px · PNG · 184 KB · 实色遮盖已合并',
+        tags: 'SC-01 截图 性能 玻璃 遮盖 screenshot review png',
+        thumb: () => sc01Svg(false), full: () => sc01Svg(true), alpha: false, broken: false
+      },
+      {
+        id: 'img-alpha', commitKey: 'ext-alpha-01', kind: 'image', pinned: false,
+        title: 'monolith-badge-alpha.png（透明图样本）',
+        sub: 'PNG · 512×512 RGBA 透明通道 · 2 分钟前',
+        meta: '512 × 512 px · RGBA 透明通道 · 棋盘格衬底预览',
+        tags: '透明 alpha png logo icon 徽标',
+        thumb: () => alphaLogoSvg(false), full: () => alphaLogoSvg(true), alpha: true, broken: false
+      },
+      {
+        id: 'txt-long', commitKey: 'txt-long-01', kind: 'text', pinned: true,
+        title: 'Release 2.4 液态玻璃与截图管线完整验收条款（超长文本样本）',
+        sub: '纯文本 · 428 字 · 中文 / English · 5 分钟前',
+        meta: 'UTF-8 文本 · 5 个段落 · 完整内容支持滚动查阅，列表自动截断不撑破',
+        tags: '超长 文本 release 2.4 液态玻璃 验收 long text changelog',
+        text: LONG_TEXT
+      },
+      {
+        id: 'img-broken', commitKey: 'img-broken-04', kind: 'image', pinned: false,
+        title: 'old-capture-missing.png（图片不可用样本）',
+        sub: 'PNG · 源文件不可用或解码超限 · 12 分钟前',
+        meta: '原始缩略图/缓存缺失 · 触发兜底占位提示，不崩溃不显裂图',
+        tags: '图片不可用 损坏 missing broken fallback error',
+        broken: true, alpha: false
+      },
+      {
+        id: 'txt-cmd', commitKey: 'txt-cmd-02', kind: 'text', pinned: false,
+        title: 'powershell.exe -File scripts/next-handoff.ps1 -Owner gemini -Mode Check',
+        sub: '代码片段 · PowerShell 命令 · 18 分钟前',
+        meta: '单行命令文本 · 支持一键仅复制 (Ctrl+Enter) 或粘贴 (Enter)',
+        tags: 'powershell script command handoff check gemini',
+        text: 'Set-Location -LiteralPath "D:\\Project\\Monolith-Next"\npowershell.exe -NoProfile -ExecutionPolicy Bypass -File .\\scripts\\next-handoff.ps1 -Owner gemini -Mode Check'
+      },
+      {
+        id: 'file-spec', commitKey: 'file-spec-01', kind: 'file', pinned: false,
+        title: 'Monolith-Release-2.4-Spec.pdf',
+        sub: '文件引用 · 2.4 MB · 模拟路径 /docs/release-2.4.pdf · 25 分钟前',
+        meta: '演示文件条目（不读取真实磁盘）· 支持按文件路径粘贴或查看元信息',
+        tags: 'pdf spec file 文档 文件 release',
+        fileInfo: { name: 'Monolith-Release-2.4-Spec.pdf', size: '2.4 MB', path: '演示路径：工作区/设计归档/Monolith-Release-2.4-Spec.pdf' }
+      },
+      {
+        id: 'file-csv', commitKey: 'file-csv-02', kind: 'file', pinned: false,
+        title: 'optics-benchmark-rx7800xt.csv',
+        sub: '文件引用 · 48 KB · 基准测量表 · 34 分钟前',
+        meta: '演示 CSV 数据文件（软件参考路径 420×428 p50=13.93ms）',
+        tags: 'csv benchmark optics 基准 文件 file',
+        fileInfo: { name: 'optics-benchmark-rx7800xt.csv', size: '48 KB', path: '演示路径：工作区/性能测量/optics-benchmark-rx7800xt.csv' }
+      }
+    ];
+  }
+
+  let items = initialItems();
+  let filter = 'all'; // all | image | text | file
+  let gridMode = false;
+  let historyEnabled = true;
+  let desktopPinCount = 2;
+  let selectedId = 'shot-sc01';
+  let zoom = 1;
+  let reducedMotion = window.matchMedia && window.matchMedia('(prefers-reduced-motion: reduce)').matches;
+  let toastTimer = null;
+  let loadTimer = null;
+  let newShotCounter = 2;
+
+  function showToast(msg) {
+    toastEl.textContent = msg;
+    toastEl.classList.add('show');
+    clearTimeout(toastTimer);
+    toastTimer = setTimeout(() => toastEl.classList.remove('show'), 2500);
+  }
+
+  function getVisibleItems() {
+    if (!historyEnabled && items.length === 0) return [];
+    const q = searchInput.value.trim().toLowerCase();
+    const filtered = items.filter(it => {
+      if (filter !== 'all' && it.kind !== filter) return false;
+      if (!q) return true;
+      const hay = (it.title + ' ' + it.sub + ' ' + (it.tags || '') + ' ' + (it.text || '')).toLowerCase();
+      return hay.includes(q);
+    });
+    // Pinned items ALWAYS first!
+    return [...filtered.filter(i => i.pinned), ...filtered.filter(i => !i.pinned)];
+  }
+
+  function syncSelection(visible) {
+    if (!visible.length) {
+      selectedId = null;
+      return;
+    }
+    if (!visible.some(i => i.id === selectedId)) {
+      selectedId = visible[0].id;
+    }
+  }
+
+  function renderPreview(item) {
+    clearTimeout(loadTimer);
+    if (!item) {
+      previewPane.innerHTML = `<div class="empty-state"><strong>暂无选中预览</strong><span>在左侧选择任意记录，或恢复样本查看图文与文件详情。</span></div>`;
+      return;
+    }
+
+    const keepLabel = item.pinned ? '取消固定历史' : '固定历史';
+    const pinDesktopHtml = item.kind === 'image' && !item.broken
+      ? `<button type="button" class="act-btn pin-desktop" id="actPinDesktop" aria-label="将此图片贴到桌面窗口">
+          <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="M12 17v5M9 4h6l1 6 3 2v2H5v-2l3-2 1-6z"/></svg>
+          贴到桌面
+        </button>`
+      : '';
+
+    let stageClass = 'preview-stage' + (item.alpha ? ' checker' : '');
+    let stageInner = '';
+    if (item.kind === 'image') {
+      if (item.broken) {
+        stageInner = `<div class="broken-box">
+          <svg width="42" height="42" viewBox="0 0 24 24" fill="none" stroke="#fbbf24" stroke-width="1.8"><rect x="3" y="4" width="18" height="16" rx="3"/><path d="M3 16l5-5 4 4 3-3 6 5"/><line x1="2" y1="2" x2="22" y2="22" stroke="#fb7185"/></svg>
+          <strong style="color:#fff">图片资产不可用（兜底态）</strong>
+          <span style="font-size:12px">源文件可能已被移除或超出解码上限，已展示安全占位且不影响其他记录。</span>
+        </div>`;
+      } else {
+        // Thumbnail-first before full high-res decode!
+        stageInner = `<div id="imgRenderSlot" style="width:100%;height:100%">${item.thumb()}</div>
+          <span class="load-pill" id="imgLoadState">缩略图先显 · 加载高清图中…</span>`;
+      }
+    } else if (item.kind === 'text') {
+      const safe = item.text.replace(/&/g,'&amp;').replace(/</g,'&lt;').replace(/>/g,'&gt;');
+      stageInner = `<div class="preview-scroll" tabindex="0" aria-label="文本完整内容">${safe}</div>`;
+    } else {
+      stageInner = `<div class="broken-box">
+        <svg width="44" height="44" viewBox="0 0 24 24" fill="none" stroke="#38bdf8" stroke-width="1.8"><path d="M14 2H6a2 2 0 0 0-2 2v16a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2V8z"/><path d="M14 2v6h6"/></svg>
+        <strong style="color:#fff">${item.fileInfo.name}</strong>
+        <span style="font-size:12px">${item.fileInfo.size} · ${item.fileInfo.path}</span>
+      </div>`;
+    }
+
+    previewPane.innerHTML = `
+      <div class="preview-head">
+        <div>
+          <div class="preview-title">${item.title}</div>
+          <div class="preview-meta">${item.meta}</div>
+        </div>
+      </div>
+      <div class="${stageClass}">${stageInner}</div>
+      <div class="preview-actions">
+        <button type="button" class="act-btn primary" id="actPaste">模拟粘贴 (Enter)</button>
+        <button type="button" class="act-btn" id="actCopyOnly">仅复制</button>
+        <button type="button" class="act-btn ${item.pinned ? 'keep-on' : ''}" id="actKeepHistory" aria-pressed="${item.pinned}">
+          <svg width="14" height="14" viewBox="0 0 24 24" fill="${item.pinned ? 'currentColor' : 'none'}" stroke="currentColor" stroke-width="2"><path d="M6 3h12a1 1 0 0 1 1 1v17l-7-4-7 4V4a1 1 0 0 1 1-1z"/></svg>
+          ${keepLabel}
+        </button>
+        ${pinDesktopHtml}
+        <button type="button" class="act-btn" id="actDelete" style="margin-left:auto" aria-label="删除当前历史条目">删除</button>
+      </div>
+    `;
+
+    // Simulated thumbnail-first -> full sharp image transition
+    if (item.kind === 'image' && !item.broken) {
+      const slot = document.getElementById('imgRenderSlot');
+      const pill = document.getElementById('imgLoadState');
+      loadTimer = setTimeout(() => {
+        if (slot) slot.innerHTML = item.full();
+        if (pill) pill.textContent = '高清图已就绪（先显缩略图）';
+      }, reducedMotion ? 10 : 180);
+    }
+
+    document.getElementById('actPaste').addEventListener('click', () => triggerAction('paste', item));
+    document.getElementById('actCopyOnly').addEventListener('click', () => triggerAction('copy', item));
+    document.getElementById('actKeepHistory').addEventListener('click', () => triggerAction('keep', item));
+    document.getElementById('actDelete').addEventListener('click', () => triggerAction('delete', item));
+    const pinDeskBtn = document.getElementById('actPinDesktop');
+    if (pinDeskBtn) pinDeskBtn.addEventListener('click', () => triggerAction('pinDesktop', item));
+  }
+
+  function triggerAction(act, item) {
+    if (!item) return;
+    if (act === 'paste') {
+      showToast(`已模拟粘贴：“${item.title}” → 原应用（演示，未触碰真实剪贴板）`);
+    } else if (act === 'copy') {
+      showToast(`已模拟仅复制：“${item.title}”（Ctrl+Enter，不自动粘贴）`);
+    } else if (act === 'keep') {
+      item.pinned = !item.pinned;
+      render();
+      showToast(item.pinned
+        ? `已固定到历史顶部：“${item.title}”（清空时将保留）`
+        : `已取消固定历史：“${item.title}”`);
+    } else if (act === 'pinDesktop') {
+      desktopPinCount++;
+      desktopPinBadge.textContent = `桌面贴图存活：${desktopPinCount} 张（独立引用）`;
+      showToast(`已将“${item.title}”贴到桌面浮动窗口（当前 ${desktopPinCount} 张，与历史固定独立）`);
+    } else if (act === 'delete') {
+      items = items.filter(x => x.id !== item.id);
+      render();
+      showToast(`已从历史删除该条记录（已有 ${desktopPinCount} 张桌面贴图不受影响）`);
+    }
+  }
+
+  function renderRowThumb(it) {
+    if (it.kind === 'image') {
+      if (it.broken) return `<svg width="20" height="20" viewBox="0 0 24 24" fill="none" stroke="#fbbf24" stroke-width="2"><rect x="3" y="4" width="18" height="16" rx="3"/><line x1="3" y1="3" x2="21" y2="21" stroke="#fb7185"/></svg>`;
+      return it.thumb();
+    }
+    if (it.kind === 'text') return `<svg width="20" height="20" viewBox="0 0 24 24" fill="none" stroke="#94a3b8" stroke-width="2"><path d="M4 7h16M4 12h16M4 17h10"/></svg>`;
+    return `<svg width="20" height="20" viewBox="0 0 24 24" fill="none" stroke="#38bdf8" stroke-width="2"><path d="M14 2H6a2 2 0 0 0-2 2v16a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2V8z"/><path d="M14 2v6h6"/></svg>`;
+  }
+
+  function render() {
+    const q = searchInput.value.trim();
+    clearSearchBtn.classList.toggle('visible', q.length > 0);
+    historyBadge.textContent = historyEnabled ? '应用历史：开启' : '应用历史：已关闭（新截图不写入）';
+    historyBadge.classList.toggle('warn', !historyEnabled);
+    desktopPinBadge.textContent = `桌面贴图存活：${desktopPinCount} 张（独立引用）`;
+    toggleHistoryBtn.setAttribute('aria-pressed', String(historyEnabled));
+    toggleHistoryBtn.textContent = `历史开关：${historyEnabled ? '开' : '关'}`;
+    viewModeBtn.setAttribute('aria-pressed', String(gridMode));
+    viewModeBtn.textContent = gridMode ? '列表视图' : '网格视图';
+
+    const visible = getVisibleItems();
+    syncSelection(visible);
+    itemCountText.textContent = `共 ${visible.length} 项 · 演示数据`;
+
+    // Empty / History Off / No Match states
+    if (!historyEnabled && items.length === 0) {
+      listPane.innerHTML = `<div class="empty-state">
+        <strong>剪贴板历史已关闭</strong>
+        <span>新截图和复制内容不会写入本列表，但仍可直接复制与贴图。可在 G-05 隐私设置中随时重新开启。</span>
+        <a class="mini-link" href="../preferences/index.html#from=clipboard">前往 G-05 隐私设置</a>
+      </div>`;
+      renderPreview(null);
+      return;
+    }
+    if (items.length === 0) {
+      listPane.innerHTML = `<div class="empty-state">
+        <strong>历史记录为空</strong>
+        <span>你复制的文本、图片或文件会等待在这里。桌面已贴出的 ${desktopPinCount} 张贴图不受影响。</span>
+        <button type="button" class="icon-btn" id="inlineRestoreBtn">恢复演示样本</button>
+      </div>`;
+      document.getElementById('inlineRestoreBtn').addEventListener('click', () => { items = initialItems(); render(); showToast('已恢复演示样本'); });
+      renderPreview(null);
+      return;
+    }
+    if (visible.length === 0) {
+      listPane.innerHTML = `<div class="empty-state">
+        <strong>未找到匹配 “${q.replace(/</g,'&lt;')}” 的记录</strong>
+        <span>尝试切换筛选标签（全部 / 图片 / 文本 / 文件），或按 Esc 清空搜索词。</span>
+        <button type="button" class="icon-btn" id="inlineClearSearch">清除搜索条件</button>
+      </div>`;
+      document.getElementById('inlineClearSearch').addEventListener('click', () => { searchInput.value = ''; render(); });
+      renderPreview(null);
+      return;
+    }
+
+    if (gridMode) {
+      let html = '<div class="grid-wrap">';
+      for (const it of visible) {
+        const sel = it.id === selectedId ? ' selected' : '';
+        html += `<div class="grid-card${sel}" role="option" aria-selected="${it.id === selectedId}" data-id="${it.id}">
+          <div class="grid-pic${it.alpha ? ' checker' : ''}">${renderRowThumb(it)}${it.pinned ? '<span class="keep-badge" style="position:absolute;top:6px;right:6px">固定</span>' : ''}</div>
+          <div class="grid-cap">${it.title}</div>
+        </div>`;
+      }
+      html += '</div>';
+      listPane.innerHTML = html;
+    } else {
+      const pinned = visible.filter(i => i.pinned);
+      const recent = visible.filter(i => !i.pinned);
+      let html = '';
+      const appendGroup = (label, arr) => {
+        if (!arr.length) return;
+        html += `<div class="section-label">${label} (${arr.length})</div>`;
+        for (const it of arr) {
+          const sel = it.id === selectedId ? ' selected' : '';
+          html += `<div class="clip-row${sel}" role="option" aria-selected="${it.id === selectedId}" data-id="${it.id}">
+            <div class="row-thumb${it.alpha ? ' checker' : ''}">${renderRowThumb(it)}</div>
+            <div class="row-text">
+              <div class="row-title">${it.title}</div>
+              <div class="row-sub">${it.sub}</div>
+            </div>
+            <div class="row-badges">
+              ${it.pinned ? '<span class="keep-badge">已固定</span>' : ''}
+            </div>
+          </div>`;
+        }
+      };
+      appendGroup('已固定历史（清空时保留）', pinned);
+      appendGroup('最近记录', recent);
+      listPane.innerHTML = html;
+    }
+
+    listPane.querySelectorAll('[data-id]').forEach(el => {
+      el.addEventListener('click', () => {
+        selectedId = el.dataset.id;
+        render();
+      });
+      el.addEventListener('dblclick', () => {
+        const it = items.find(x => x.id === el.dataset.id);
+        triggerAction('paste', it);
+      });
+    });
+
+    const cur = visible.find(i => i.id === selectedId) || visible[0];
+    renderPreview(cur);
+  }
+
+  // Filter buttons
+  document.querySelectorAll('[data-filter]').forEach(btn => {
+    btn.addEventListener('click', () => {
+      filter = btn.dataset.filter;
+      document.querySelectorAll('[data-filter]').forEach(b => b.setAttribute('aria-pressed', String(b === btn)));
+      if (filter === 'image') gridMode = true;
+      else if (filter === 'text' || filter === 'file') gridMode = false;
+      render();
+      showToast(`已切换筛选：${btn.textContent}${gridMode ? '（图片网格）' : ''}`);
+    });
+  });
+
+  viewModeBtn.addEventListener('click', () => {
+    gridMode = !gridMode;
+    render();
+    showToast(gridMode ? '已切换为图片网格视图' : '已切换为详情列表视图');
+  });
+
+  searchInput.addEventListener('input', () => render());
+  clearSearchBtn.addEventListener('click', () => { searchInput.value = ''; searchInput.focus(); render(); });
+
+  // Clear ONLY unpinned records!
+  clearUnpinnedBtn.addEventListener('click', () => {
+    const before = items.length;
+    const pinnedCount = items.filter(i => i.pinned).length;
+    items = items.filter(i => i.pinned);
+    const removed = before - items.length;
+    render();
+    showToast(`已清空 ${removed} 条未固定记录；保留 ${pinnedCount} 条固定历史，${desktopPinCount} 张桌面贴图仍在`);
+  });
+
+  // Duplicate screenshot simulation (keep feedback, do NOT duplicate same source event)
+  document.getElementById('dupShotBtn').addEventListener('click', () => {
+    const existing = items.find(i => i.commitKey === 'commit-402-sc01');
+    if (existing) {
+      selectedId = existing.id;
+      filter = 'all';
+      document.querySelectorAll('[data-filter]').forEach(b => b.setAttribute('aria-pressed', String(b.dataset.filter === 'all')));
+      render();
+      showToast('重复截图通知 (Commit #402)：已保留操作反馈，同一来源事件不重复入列');
+    } else if (!historyEnabled) {
+      showToast('历史已关闭：重复截图仍给出操作反馈，不写入列表');
+    } else {
+      showToast('已模拟重复截图反馈（无重复条目产生）');
+    }
+  });
+
+  // New screenshot simulation (proves history-off does NOT write to list!)
+  document.getElementById('newShotBtn').addEventListener('click', () => {
+    if (!historyEnabled) {
+      showToast('历史已关闭：新截图可复制和贴图，但不会写入历史列表');
+      return;
+    }
+    const n = newShotCounter++;
+    const item = {
+      id: 'shot-new-' + n, commitKey: 'commit-new-' + n, kind: 'image', pinned: false,
+      title: `SC-0${n} 新截取样本（已合并实色遮盖）`,
+      sub: 'PNG · 640×380 源像素 · 刚刚 · Monolith 截图',
+      meta: `640 × 380 px · PNG · Commit #40${n} · 实时演示写入`,
+      tags: '新截图 sc screenshot png',
+      thumb: () => sc01Svg(false), full: () => sc01Svg(true), alpha: false, broken: false
+    };
+    items.unshift(item);
+    selectedId = item.id;
+    render();
+    showToast(`新截图 SC-0${n} 已写入应用历史`);
+  });
+
+  // Full keyboard navigation (respects search input editing keys!)
+  window.addEventListener('keydown', (e) => {
+    const inInput = document.activeElement === searchInput;
+
+    if (e.key === 'Escape') {
+      e.preventDefault();
+      if (inInput && searchInput.value) {
+        searchInput.value = '';
+        render();
+        showToast('Esc：已清空搜索词');
+      } else if (inInput) {
+        searchInput.blur();
+        showToast('Esc：已退出搜索输入框');
+      } else {
+        showToast('Esc：模拟关闭剪贴板历史并返回上一窗口');
+      }
+      return;
+    }
+
+    // While typing in search input, respect Left/Right/Delete/Backspace/Home/End/Ctrl+A
+    if (inInput && ['ArrowLeft', 'ArrowRight', 'Delete', 'Backspace', 'Home', 'End'].includes(e.key)) {
+      return;
+    }
+
+    const visible = getVisibleItems();
+    const idx = visible.findIndex(i => i.id === selectedId);
+    const cur = idx >= 0 ? visible[idx] : null;
+
+    if (e.key === 'ArrowDown' || (gridMode && !inInput && e.key === 'ArrowRight')) {
+      if (!visible.length) return;
+      e.preventDefault();
+      const next = visible[(idx + 1) % visible.length];
+      selectedId = next.id;
+      render();
+      return;
+    }
+    if (e.key === 'ArrowUp' || (gridMode && !inInput && e.key === 'ArrowLeft')) {
+      if (!visible.length) return;
+      e.preventDefault();
+      const prev = visible[(idx - 1 + visible.length) % visible.length];
+      selectedId = prev.id;
+      render();
+      return;
+    }
+    if (e.key === 'Enter' && cur) {
+      e.preventDefault();
+      if (e.ctrlKey || e.metaKey) triggerAction('copy', cur);
+      else triggerAction('paste', cur);
+      return;
+    }
+    if ((e.ctrlKey || e.metaKey) && e.key.toLowerCase() === 'p' && cur) {
+      e.preventDefault();
+      triggerAction('keep', cur);
+      return;
+    }
+    if (e.key === 'Delete' && !inInput && cur) {
+      e.preventDefault();
+      triggerAction('delete', cur);
+    }
+  });
+
+  // Drawer controls
+  drawerToggle.addEventListener('click', () => {
+    const open = dockDrawer.classList.toggle('open');
+    drawerToggle.setAttribute('aria-expanded', String(open));
+  });
+  toggleHistoryBtn.addEventListener('click', () => {
+    historyEnabled = !historyEnabled;
+    if (!historyEnabled) {
+      showToast('历史记录已关闭：新截图将不再写入列表（可点“模拟新截图”验证）');
+    } else {
+      showToast('历史记录已重新开启');
+    }
+    render();
+  });
+  document.getElementById('emptyStateBtn').addEventListener('click', () => {
+    items = [];
+    render();
+    showToast('已切换为空列表边界态');
+  });
+  document.getElementById('noMatchBtn').addEventListener('click', () => {
+    if (!items.length) items = initialItems();
+    searchInput.value = '不存在的关键词-XYZ';
+    render();
+    showToast('已切换为无匹配搜索态');
+  });
+  document.getElementById('restoreDataBtn').addEventListener('click', () => {
+    historyEnabled = true;
+    searchInput.value = '';
+    items = initialItems();
+    selectedId = 'shot-sc01';
+    render();
+    showToast('已恢复全部 7 条合成样本');
+  });
+
+  document.querySelectorAll('[data-bg-btn]').forEach(btn => {
+    btn.addEventListener('click', () => {
+      document.body.dataset.bg = btn.dataset.bgBtn;
+      document.querySelectorAll('[data-bg-btn]').forEach(b => b.setAttribute('aria-pressed', String(b === btn)));
+      showToast(`背景已切换：${btn.textContent}`);
+    });
+  });
+  document.querySelectorAll('[data-zoom]').forEach(btn => {
+    btn.addEventListener('click', () => {
+      zoom = parseFloat(btn.dataset.zoom);
+      document.documentElement.style.setProperty('--zoom', String(zoom));
+      document.querySelectorAll('[data-zoom]').forEach(b => b.setAttribute('aria-pressed', String(b === btn)));
+      showToast(`界面预览缩放：${Math.round(zoom * 100)}%`);
+    });
+  });
+  function syncMotionUI() {
+    document.body.classList.toggle('reduced-motion', reducedMotion);
+    motionBtn.setAttribute('aria-pressed', String(reducedMotion));
+    motionBtn.textContent = `降低动效：${reducedMotion ? '开' : '关'}`;
+  }
+  motionBtn.addEventListener('click', () => {
+    reducedMotion = !reducedMotion;
+    syncMotionUI();
+    showToast(reducedMotion ? '已开启降低动态效果' : '已恢复过渡动画');
+  });
+  document.getElementById('resetBtn').addEventListener('click', () => {
+    zoom = 1;
+    document.documentElement.style.setProperty('--zoom', '1');
+    document.body.dataset.bg = 'dark';
+    historyEnabled = true;
+    filter = 'all';
+    gridMode = false;
+    searchInput.value = '';
+    desktopPinCount = 2;
+    items = initialItems();
+    selectedId = 'shot-sc01';
+    document.querySelectorAll('[data-filter]').forEach(b => b.setAttribute('aria-pressed', String(b.dataset.filter === 'all')));
+    document.querySelectorAll('[data-bg-btn]').forEach(b => b.setAttribute('aria-pressed', String(b.dataset.bgBtn === 'dark')));
+    document.querySelectorAll('[data-zoom]').forEach(b => b.setAttribute('aria-pressed', String(b.dataset.zoom === '1')));
+    render();
+    showToast('已重置剪贴板历史演示');
+  });
+
+  // URL Hash support
+  if (location.hash.includes('history-off') || location.hash.includes('private')) {
+    historyEnabled = false;
+  }
+
+  syncMotionUI();
+  render();
+})();
+</script>
+</body>
+</html>

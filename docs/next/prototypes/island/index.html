@@ -1,0 +1,1011 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>G-06 日常灵动岛、控制中心与多屏策略 · Monolith Next 原型</title>
+<style>
+:root{
+  --ink:#ffffff;
+  --ink-dim:rgba(255,255,255,0.68);
+  --ink-faint:rgba(255,255,255,0.46);
+  --live:#34d399;
+  --warn:#fbbf24;
+  --danger:#fb7185;
+  --accent:#38bdf8;
+  --zoom:1;
+}
+*{box-sizing:border-box}
+html,body{margin:0;padding:0;height:100%;overflow:hidden;font:13.5px/1.45 "Segoe UI Variable Text","Segoe UI","Microsoft YaHei UI",system-ui,sans-serif;color:var(--ink);-webkit-font-smoothing:antialiased}
+body.reduced-motion,body.reduced-motion *{transition-duration:1ms !important;animation-duration:1ms !important}
+
+body[data-bg="dark"]{background:radial-gradient(1200px 760px at 20% 10%,#1a2644 0%,#0b1020 56%,#05070f 100%)}
+body[data-bg="light"]{background:linear-gradient(145deg,#ecf3ff 0%,#f8fafc 50%,#fff4e4 100%);color:#0f172a}
+body[data-bg="dense"]{
+  background-color:#121925;
+  background-image:
+    repeating-linear-gradient(45deg,rgba(56,189,248,0.16) 0 8px,rgba(244,63,94,0.12) 8px 16px,rgba(250,204,21,0.12) 16px 24px,rgba(52,211,153,0.14) 24px 32px),
+    repeating-linear-gradient(-45deg,rgba(255,255,255,0.07) 0 2px,transparent 2px 12px);
+}
+
+.viewport{position:relative;width:100vw;height:100vh;overflow:hidden;display:flex;align-items:center;justify-content:center}
+
+.stage-scaler{
+  position:relative;width:1200px;height:680px;
+  transform:scale(var(--zoom));transform-origin:center center;
+  transition:transform 220ms cubic-bezier(.22,1,.36,1);
+  border-radius:22px;overflow:hidden;
+  box-shadow:0 24px 72px rgba(0,0,0,0.48),0 0 0 1px rgba(255,255,255,0.14);
+}
+body[data-bg="light"] .stage-scaler{box-shadow:0 24px 66px rgba(15,23,42,0.16),0 0 0 1px rgba(15,23,42,0.12)}
+
+/* Dual-Screen Desktop */
+.monitors{position:absolute;inset:0;display:grid;grid-template-columns:1.25fr 0.75fr}
+.monitor{position:relative;overflow:hidden}
+body[data-bg="dark"] .monitor.primary{background:linear-gradient(155deg,#10192e 0%,#0a1020 100%)}
+body[data-bg="dark"] .monitor.secondary{background:linear-gradient(155deg,#131b32 0%,#0d1424 100%);border-left:2px dashed rgba(56,189,248,0.42)}
+body[data-bg="light"] .monitor.primary{background:linear-gradient(150deg,#f8fafc 0%,#eef3fa 100%)}
+body[data-bg="light"] .monitor.secondary{background:linear-gradient(150deg,#f1f5f9 0%,#fef9ee 100%);border-left:2px dashed rgba(3,105,161,0.34)}
+body[data-bg="dense"] .monitor.primary,body[data-bg="dense"] .monitor.secondary{
+  background-color:#151d2a;
+  background-image:
+    radial-gradient(circle at 22% 38%,rgba(244,63,94,0.22),transparent 36%),
+    radial-gradient(circle at 72% 62%,rgba(52,211,153,0.22),transparent 38%),
+    repeating-linear-gradient(90deg,rgba(255,255,255,0.06) 0 1px,transparent 1px 18px),
+    repeating-linear-gradient(0deg,rgba(255,255,255,0.06) 0 1px,transparent 1px 18px);
+}
+body[data-bg="dense"] .monitor.secondary{border-left:2px dashed rgba(56,189,248,0.55)}
+
+/* Colorful decorative strips behind island to showcase liquid glass refraction */
+.color-bars{position:absolute;left:22px;top:76px;display:flex;flex-direction:column;gap:14px;pointer-events:none;opacity:0.88}
+.cbar{width:170px;height:66px;border-radius:18px;border:1px solid rgba(255,255,255,0.22)}
+.cbar.c1{background:linear-gradient(135deg,#f43f5e,#fb7185)}
+.cbar.c2{background:linear-gradient(135deg,#8b5cf6,#6366f1)}
+.cbar.c3{background:linear-gradient(135deg,#06b6d4,#0ea5e9)}
+.cbar.c4{background:linear-gradient(135deg,#10b981,#34d399)}
+.cbar.c5{background:linear-gradient(135deg,#f59e0b,#fbbf24)}
+
+/* 6 DIP Top Edge Hotzone on BOTH screens */
+.edge-hotzone{
+  position:absolute;top:0;left:0;right:0;height:14px;z-index:35;cursor:pointer;
+  display:flex;align-items:flex-start;justify-content:center;
+}
+.edge-hotzone::before{
+  content:"";width:220px;height:6px;border-radius:0 0 6px 6px;
+  background:linear-gradient(90deg,transparent,rgba(56,189,248,0.65),transparent);
+  opacity:0.55;transition:opacity 140ms ease;
+}
+.edge-hotzone:hover::before{opacity:1}
+
+/* Simulated Focus-Preserving Editor on Primary Screen */
+.editor-win{
+  position:absolute;left:30px;right:30px;bottom:68px;height:144px;border-radius:16px;z-index:12;
+  background:rgba(15,23,38,0.92);border:1px solid rgba(255,255,255,0.16);color:#f8fafc;
+  display:flex;flex-direction:column;overflow:hidden;box-shadow:0 14px 34px rgba(0,0,0,0.34);
+}
+body[data-bg="light"] .editor-win{background:#ffffff;color:#0f172a;border-color:rgba(15,23,42,0.12)}
+.editor-head{
+  height:32px;padding:0 12px;display:flex;align-items:center;justify-content:space-between;
+  border-bottom:1px solid rgba(255,255,255,0.08);font-size:11.5px;font-weight:600;
+}
+body[data-bg="light"] .editor-head{background:#f8fafc;border-bottom-color:rgba(15,23,42,0.08)}
+.focus-pill{
+  padding:2px 8px;border-radius:999px;font-size:11px;font-weight:700;
+  background:rgba(52,211,153,0.20);color:#34d399;
+}
+body[data-bg="light"] .focus-pill{background:#d1fae5;color:#047857}
+.focus-pill.lost{background:rgba(251,191,36,0.22);color:#fbbf24}
+.editor-input{
+  flex:1;width:100%;padding:10px 14px;border:0;outline:0;resize:none;
+  background:transparent;color:inherit;font:13px/1.55 "Segoe UI","Microsoft YaHei UI",sans-serif;
+}
+
+/* Primary Screen Fullscreen Game Overlay */
+.game-overlay,.lock-overlay{
+  position:absolute;inset:0;z-index:55;display:none;flex-direction:column;align-items:center;justify-content:center;gap:12px;
+  text-align:center;padding:28px;color:#fff;
+}
+.game-overlay{background:radial-gradient(circle at 50% 42%,#2e1065 0%,#0f172a 72%)}
+.lock-overlay{background:linear-gradient(160deg,#020617 0%,#0f172a 55%,#1e1b4b 100%);z-index:70}
+.game-overlay.active,.lock-overlay.active{display:flex}
+
+/* Secondary Monitor Content & Fullscreen Video Overlay */
+.sec-label{
+  position:absolute;top:16px;left:16px;z-index:10;padding:4px 10px;border-radius:999px;font-size:11.5px;font-weight:600;
+  background:rgba(4,7,14,0.82);color:#e2e8f0;border:1px solid rgba(255,255,255,0.18);
+}
+.sec-video-overlay{
+  position:absolute;inset:0;z-index:20;display:none;flex-direction:column;align-items:center;justify-content:center;gap:10px;
+  background:linear-gradient(160deg,#090d16,#172554,#0c1222);color:#fff;text-align:center;padding:20px;
+}
+.sec-video-overlay.active{display:flex}
+.sec-capsule{
+  position:absolute;top:14px;left:50%;transform:translateX(-50%);z-index:25;
+  height:34px;padding:0 14px;border-radius:17px;display:flex;align-items:center;gap:8px;
+  background:linear-gradient(180deg,rgba(2,4,8,0.96),rgba(18,24,38,0.62));
+  border:1px solid rgba(255,255,255,0.22);color:#fff;font-size:12px;font-weight:600;
+  backdrop-filter:blur(16px);transition:opacity 180ms ease,transform 180ms ease;
+}
+.sec-capsule.hidden{opacity:0;transform:translateX(-50%) translateY(-16px);pointer-events:none}
+
+/* =====================================================================
+   OBSIDIAN-TO-LIQUID-GLASS DYNAMIC ISLAND & 420x428 CONTROL CENTER
+   Exact concentric geometry: R_outer = 36px, pad = 16px, R_inner = 20px, gap = 10px
+   ===================================================================== */
+.island-wrap{
+  position:absolute;top:14px;left:50%;transform:translateX(-50%);z-index:45;
+  display:flex;flex-direction:column;align-items:center;
+}
+.island-box{
+  position:relative;
+  width:248px;height:38px;border-radius:19px;
+  background:linear-gradient(180deg,rgba(2,3,6,0.98) 0%,rgba(6,9,16,0.92) 34%,rgba(16,22,36,0.58) 72%,rgba(28,36,52,0.34) 100%);
+  border:1px solid rgba(255,255,255,0.22);
+  box-shadow:
+    0 18px 46px rgba(0,0,0,0.50),
+    inset 0 1px 0 rgba(255,255,255,0.26),
+    inset 0 -1.5px 0 rgba(125,211,252,0.26);
+  backdrop-filter:blur(24px) saturate(180%);
+  overflow:hidden;color:#fff;
+  transition:
+    width 300ms cubic-bezier(.22,1.16,.36,1),
+    height 300ms cubic-bezier(.22,1.16,.36,1),
+    border-radius 300ms cubic-bezier(.22,1.16,.36,1),
+    opacity 180ms ease,
+    transform 240ms cubic-bezier(.22,1,.36,1);
+}
+.island-box::after{
+  content:"";position:absolute;left:10%;right:10%;bottom:0;height:2px;pointer-events:none;
+  background:linear-gradient(90deg,transparent,rgba(56,189,248,0.5) 28%,rgba(255,255,255,0.78) 50%,rgba(244,114,182,0.44) 72%,transparent);
+}
+.island-box.state-peek,.island-box.state-open{
+  width:420px;height:444px;border-radius:36px;
+}
+.island-box.state-open{
+  border-color:rgba(125,211,252,0.52);
+  box-shadow:0 26px 68px rgba(0,0,0,0.58),0 0 0 1px rgba(56,189,248,0.24),inset 0 1px 0 rgba(255,255,255,0.28);
+}
+.island-box.state-retreating{
+  width:220px;height:38px;border-radius:19px;opacity:0.75;transform:translateY(-4px);
+}
+.island-box.state-hidden{
+  width:180px;height:24px;border-radius:12px;opacity:0;transform:translateY(-22px);pointer-events:none;
+}
+.island-box.shot-pill{width:356px;height:66px;border-radius:26px}
+.island-box.demo-fallback{
+  background:rgba(28,32,40,0.94);backdrop-filter:none;border-color:rgba(255,255,255,0.18);
+}
+
+/* Resting Pill View */
+.pill-face{
+  position:absolute;inset:0;padding:0 15px;display:flex;align-items:center;gap:9px;
+  cursor:pointer;transition:opacity 140ms ease;
+}
+.island-box.state-peek .pill-face,
+.island-box.state-open .pill-face{opacity:0;pointer-events:none}
+
+.orb{width:9px;height:9px;border-radius:50%;flex:none}
+.orb.live{background:#34d399;box-shadow:0 0 0 3.5px rgba(52,211,153,0.24)}
+.orb.warn{background:#fbbf24;box-shadow:0 0 0 3.5px rgba(251,191,36,0.26)}
+.orb.music{background:linear-gradient(135deg,#c084fc,#38bdf8)}
+.pill-t{font-size:13px;font-weight:600;white-space:nowrap;text-shadow:0 1px 2px rgba(0,0,0,0.45)}
+.pill-s{font-size:12px;color:var(--ink-dim);white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
+.pill-r{margin-left:auto;font:600 12.5px/1 ui-monospace,Consolas,monospace;color:#34d399}
+
+/* Full Control Center View (420x444, pad=16, gap=10, inner R=20) */
+.cc-face{
+  position:absolute;inset:0;padding:16px;display:flex;flex-direction:column;gap:10px;
+  opacity:0;pointer-events:none;transform:scale(0.97);
+  transition:opacity 160ms ease 50ms,transform 200ms cubic-bezier(.22,1,.36,1) 40ms;
+}
+.island-box.state-peek .cc-face,
+.island-box.state-open .cc-face{opacity:1;pointer-events:auto;transform:none}
+
+.cc-head{height:32px;display:flex;align-items:center;gap:8px}
+.cc-brand{font-size:18px;font-weight:700;text-shadow:0 1px 2px rgba(0,0,0,0.45)}
+.cc-clock{font-size:13px;font-weight:600;color:var(--ink-dim)}
+.cc-state-tag{
+  font-size:10.5px;font-weight:700;padding:2px 8px;border-radius:999px;
+  background:rgba(56,189,248,0.22);color:#bae6fd;border:1px solid rgba(125,211,252,0.4);
+}
+.cc-btns{margin-left:auto;display:flex;align-items:center;gap:6px}
+.circle-btn{
+  width:32px;height:32px;border-radius:16px;border:1px solid rgba(255,255,255,0.16);
+  background:rgba(255,255,255,0.10);color:#fff;display:inline-flex;align-items:center;justify-content:center;
+  cursor:pointer;text-decoration:none;
+}
+.circle-btn:hover{background:rgba(255,255,255,0.22)}
+.circle-btn:focus-visible{outline:2px solid #38bdf8;outline-offset:2px}
+
+/* Inner Frosted Glass Platters (R=20) */
+.platter{
+  border-radius:20px;padding:11px 14px;
+  background:linear-gradient(180deg,rgba(255,255,255,0.10),rgba(255,255,255,0.05));
+  border:1px solid rgba(255,255,255,0.16);
+  box-shadow:inset 0 1px 0 rgba(255,255,255,0.14);
+}
+.sensor-grid{display:grid;grid-template-columns:1fr 1fr;gap:10px}
+.sensor-card{height:88px;display:flex;flex-direction:column;justify-content:space-between}
+.s-top{display:flex;align-items:center;justify-content:space-between;font-size:12px;font-weight:600;color:var(--ink-dim)}
+.s-bot{display:flex;align-items:flex-end;justify-content:space-between;gap:8px}
+.s-val{font-size:25px;font-weight:700;line-height:1;font-variant-numeric:tabular-nums;text-shadow:0 1px 2px rgba(0,0,0,0.45)}
+.s-spark{width:86px;height:34px;flex:none}
+
+.ai-card{height:64px;display:flex;align-items:center;gap:11px}
+.badge-sq{
+  width:36px;height:36px;border-radius:11px;display:flex;align-items:center;justify-content:center;flex:none;
+  background:rgba(52,211,153,0.18);border:1px solid rgba(52,211,153,0.38);color:#34d399;font-weight:700;
+}
+.badge-sq.warn{background:rgba(251,191,36,0.22);border-color:rgba(251,191,36,0.5);color:#fbbf24}
+.ai-info{flex:1;min-width:0}
+.ai-title{font-size:13.5px;font-weight:700;white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
+.ai-sub{font-size:11.5px;color:var(--ink-dim)}
+
+.media-card{display:flex;flex-direction:column;gap:9px;padding:10px 14px}
+.media-top{display:flex;align-items:center;gap:11px}
+.art-box{
+  width:40px;height:40px;border-radius:11px;flex:none;
+  background:linear-gradient(135deg,#c084fc,#38bdf8,#34d399);
+  border:1px solid rgba(255,255,255,0.30);
+}
+.media-meta{flex:1;min-width:0}
+.media-title{font-size:13.5px;font-weight:700;white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
+.media-artist{font-size:11.5px;color:var(--ink-dim);white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
+.media-ctrls{display:flex;align-items:center;gap:6px}
+.vol-row{display:flex;align-items:center;gap:9px;padding-top:6px;border-top:1px solid rgba(255,255,255,0.12)}
+.vol-slider{
+  flex:1;appearance:none;-webkit-appearance:none;height:14px;border-radius:7px;
+  background:rgba(0,0,0,0.38);border:1px solid rgba(255,255,255,0.14);outline:none;cursor:pointer;
+}
+.vol-slider::-webkit-slider-thumb{
+  -webkit-appearance:none;width:16px;height:16px;border-radius:50%;background:#ffffff;
+  box-shadow:0 2px 6px rgba(0,0,0,0.45);cursor:pointer;
+}
+.vol-val{width:38px;text-align:right;font-size:12px;font-weight:600;color:var(--ink-dim);font-variant-numeric:tabular-nums}
+
+/* Bottom Row: Quick Nav Links to G-01, G-03, G-04, G-05 */
+.cc-links-card{
+  display:flex;align-items:center;justify-content:space-between;gap:6px;padding:9px 12px;
+}
+.cc-nav-link{
+  flex:1;height:34px;border-radius:13px;border:1px solid rgba(255,255,255,0.16);
+  background:rgba(255,255,255,0.09);color:#fff;text-decoration:none;
+  font:600 12px/1 "Segoe UI","Microsoft YaHei UI",sans-serif;
+  display:inline-flex;align-items:center;justify-content:center;gap:4px;white-space:nowrap;
+}
+.cc-nav-link:hover{background:rgba(255,255,255,0.20)}
+.cc-nav-link:focus-visible{outline:2px solid #38bdf8;outline-offset:2px}
+
+/* Bottom State Strip inside Primary Screen */
+.island-hud{
+  position:absolute;left:22px;right:22px;bottom:14px;z-index:30;
+  display:flex;align-items:center;gap:8px;flex-wrap:wrap;
+}
+.hud-chip{
+  padding:5px 11px;border-radius:999px;font-size:11.5px;font-weight:600;
+  background:rgba(4,7,14,0.86);color:#e2e8f0;border:1px solid rgba(255,255,255,0.18);
+  backdrop-filter:blur(12px);
+}
+.hud-chip strong{color:#34d399}
+.hud-chip.warn strong{color:#fbbf24}
+
+/* Edge Dock & Drawer */
+.edge-dock{
+  position:fixed;bottom:10px;right:14px;z-index:85;
+  display:flex;align-items:center;gap:6px;padding:6px 10px;border-radius:22px;
+  background:linear-gradient(180deg,rgba(4,6,11,0.92),rgba(14,19,30,0.80));
+  border:1px solid rgba(255,255,255,0.20);box-shadow:0 14px 36px rgba(0,0,0,0.45);backdrop-filter:blur(18px);color:#fff;
+}
+.dock-btn,.dock-link{
+  height:30px;padding:0 10px;border-radius:15px;border:1px solid rgba(255,255,255,0.14);
+  background:rgba(255,255,255,0.07);color:#fff;font:500 12px/1 "Segoe UI","Microsoft YaHei UI",sans-serif;
+  display:inline-flex;align-items:center;gap:5px;cursor:pointer;text-decoration:none;white-space:nowrap;
+}
+.dock-btn:hover,.dock-link:hover{background:rgba(255,255,255,0.16)}
+.dock-btn[aria-pressed="true"]{background:rgba(56,189,248,0.28);border-color:rgba(125,211,252,0.58);color:#e0f2fe}
+.dock-btn:focus-visible,.dock-link:focus-visible{outline:2px solid #38bdf8;outline-offset:2px}
+.dock-drawer{
+  position:fixed;bottom:54px;right:14px;z-index:84;
+  width:min(860px,calc(100vw - 28px));padding:15px 17px;border-radius:22px;
+  background:linear-gradient(180deg,rgba(4,6,11,0.96),rgba(15,21,34,0.90));
+  border:1px solid rgba(255,255,255,0.22);box-shadow:0 22px 54px rgba(0,0,0,0.58);
+  backdrop-filter:blur(22px);color:#fff;display:none;
+}
+.dock-drawer.open{display:grid;grid-template-columns:repeat(auto-fit,minmax(240px,1fr));gap:13px}
+.drawer-group h4{margin:0 0 7px;font-size:11.5px;color:var(--ink-dim);font-weight:600}
+.drawer-row{display:flex;flex-wrap:wrap;gap:6px}
+.drawer-note{font-size:11px;color:var(--ink-dim);margin-top:6px;line-height:1.45}
+
+.live-toast{
+  position:fixed;top:14px;right:18px;z-index:95;
+  padding:7px 14px;border-radius:999px;font-size:12px;font-weight:600;
+  color:#fff;background:rgba(4,7,14,0.92);border:1px solid rgba(255,255,255,0.22);
+  box-shadow:0 10px 26px rgba(0,0,0,0.42);opacity:0;pointer-events:none;transition:opacity 160ms ease;
+}
+.live-toast.show{opacity:1}
+</style>
+</head>
+<body data-bg="dark">
+<div class="live-toast" id="toast" role="status" aria-live="polite"></div>
+
+<main class="viewport" aria-label="G-06 日常灵动岛与多屏演示">
+  <div class="stage-scaler" id="stage">
+    <div class="monitors">
+      <!-- Primary Screen -->
+      <section class="monitor primary" id="monPrimary" aria-label="主显示器">
+        <!-- Colorful background blocks so glass translucency is clearly visible -->
+        <div class="color-bars" aria-hidden="true">
+          <div class="cbar c1"></div><div class="cbar c2"></div><div class="cbar c3"></div><div class="cbar c4"></div><div class="cbar c5"></div>
+        </div>
+
+        <!-- 6 DIP Top Edge Hotzone (190ms hover peek, 240ms leave retreat) -->
+        <div class="edge-hotzone" id="primaryEdge" title="主屏上沿 6 DIP 热区：悬停约 190ms 触发软预览（不抢占下方编辑器焦点）"></div>
+
+        <!-- Primary Dynamic Island & Control Center -->
+        <div class="island-wrap">
+          <section class="island-box state-pill" id="islandBox" aria-label="主屏灵动岛与控制中心">
+            <!-- Resting Pill Face -->
+            <div class="pill-face" id="pillFace" role="button" tabindex="0" aria-label="主屏灵动岛胶囊：悬停软预览，点击固定控制中心">
+              <span class="orb live" id="pillOrb"></span>
+              <span class="pill-t" id="pillTitle">Codex</span>
+              <span class="pill-s" id="pillSub">思考中</span>
+              <span class="pill-r" id="pillRight">03:26</span>
+            </div>
+
+            <!-- Control Center Face (420x444, R_outer=36, pad=16, R_inner=20) -->
+            <div class="cc-face" id="ccFace">
+              <div class="cc-head">
+                <span class="cc-brand">Monolith</span>
+                <span class="cc-clock">19:55</span>
+                <span class="cc-state-tag" id="ccStateTag">软预览</span>
+                <div class="cc-btns">
+                  <a class="circle-btn" href="../clipboard/index.html#from=island" aria-label="打开剪贴板历史 G-04" title="剪贴板历史 (G-04)">
+                    <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><circle cx="11" cy="11" r="7"/><path d="M20 20l-3.5-3.5"/></svg>
+                  </a>
+                  <a class="circle-btn" href="../preferences/index.html#from=island" aria-label="打开设置 G-05" title="偏好与隐私 (G-05)">
+                    <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><circle cx="12" cy="12" r="3"/><path d="M19.4 15a1.65 1.65 0 0 0 .33 1.82l.06.06a2 2 0 1 1-2.83 2.83l-.06-.06a1.65 1.65 0 0 0-1.82-.33 1.65 1.65 0 0 0-1 1.51V21a2 2 0 1 1-4 0v-.09a1.65 1.65 0 0 0-1-1.51 1.65 1.65 0 0 0-1.82.33l-.06.06a2 2 0 1 1-2.83-2.83l.06-.06a1.65 1.65 0 0 0 .33-1.82 1.65 1.65 0 0 0-1.51-1H3a2 2 0 1 1 0-4h.09a1.65 1.65 0 0 0 1.51-1 1.65 1.65 0 0 0-.33-1.82l-.06-.06a2 2 0 1 1 2.83-2.83l.06.06a1.65 1.65 0 0 0 1.82.33h.01a1.65 1.65 0 0 0 1-1.51V3a2 2 0 1 1 4 0v.09a1.65 1.65 0 0 0 1 1.51h.01a1.65 1.65 0 0 0 1.82-.33l.06-.06a2 2 0 1 1 2.83 2.83l-.06.06a1.65 1.65 0 0 0-.33 1.82v.01a1.65 1.65 0 0 0 1.51 1H21a2 2 0 1 1 0 4h-.09a1.65 1.65 0 0 0-1.51 1z"/></svg>
+                  </a>
+                  <button type="button" class="circle-btn" id="ccCloseBtn" aria-label="收起控制中心" title="收起 (Esc)">
+                    <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="M18 6L6 18M6 6l12 12"/></svg>
+                  </button>
+                </div>
+              </div>
+
+              <!-- Hardware Telemetry Cards (CPU & GPU with exact missing-data rules) -->
+              <div class="sensor-grid">
+                <div class="platter sensor-card" id="cpuCard">
+                  <div class="s-top"><span>CPU</span><span id="cpuRight">48° · 56W</span></div>
+                  <div class="s-bot">
+                    <span class="s-val" id="cpuLoad">28%</span>
+                    <svg class="s-spark" id="cpuSpark" viewBox="0 0 86 34"></svg>
+                  </div>
+                </div>
+                <div class="platter sensor-card" id="gpuCard">
+                  <div class="s-top"><span>GPU</span><span id="gpuRight">52° · 108W</span></div>
+                  <div class="s-bot">
+                    <span class="s-val" id="gpuLoad">34%</span>
+                    <svg class="s-spark" id="gpuSpark" viewBox="0 0 86 34"></svg>
+                  </div>
+                </div>
+              </div>
+
+              <!-- AI Activity Card -->
+              <div class="platter ai-card" id="aiCard">
+                <div class="badge-sq" id="aiBadge">{}</div>
+                <div class="ai-info">
+                  <div class="ai-title" id="aiTitle">Codex · 思考中</div>
+                  <div class="ai-sub" id="aiSub">今天 · 128.4K tokens</div>
+                </div>
+                <button type="button" class="dock-btn" id="aiConfirmBtn" style="display:none;background:rgba(251,191,36,0.28);border-color:#fbbf24;color:#fef3c7">立即确认</button>
+                <span id="aiTimer" style="font:600 12.5px/1 ui-monospace,Consolas,monospace;color:#34d399">03:26</span>
+              </div>
+
+              <!-- Media & Sound Card (dragging volume slider pins Control Center open!) -->
+              <div class="platter media-card">
+                <div class="media-top">
+                  <div class="art-box" aria-hidden="true"></div>
+                  <div class="media-meta">
+                    <div class="media-title" id="trackTitle">Midnight City</div>
+                    <div class="media-artist" id="trackArtist">M83 · Hurry Up, We're Dreaming</div>
+                  </div>
+                  <div class="media-ctrls">
+                    <button type="button" class="circle-btn" id="playPauseBtn" aria-label="播放或暂停音乐">❚❚</button>
+                  </div>
+                </div>
+                <div class="vol-row">
+                  <span style="font-size:12px;color:var(--ink-dim)">音量</span>
+                  <input class="vol-slider" id="volSlider" type="range" min="0" max="100" value="72" aria-label="系统音量滑杆（拖动后固定控制中心）">
+                  <span class="vol-val" id="volVal">72%</span>
+                </div>
+              </div>
+
+              <!-- Direct Navigation to G-01, G-03, G-04, G-05 -->
+              <div class="platter cc-links-card" role="navigation" aria-label="控制中心功能入口">
+                <a class="cc-nav-link" href="../capture/index.html#from=island">截图 G-01</a>
+                <a class="cc-nav-link" href="../pins/index.html#from=island">贴图 G-03</a>
+                <a class="cc-nav-link" href="../clipboard/index.html#from=island">历史 G-04</a>
+                <a class="cc-nav-link" href="../preferences/index.html#from=island">设置 G-05</a>
+              </div>
+            </div>
+          </section>
+        </div>
+
+        <!-- Simulated Focus-Preserving Editor -->
+        <div class="editor-win">
+          <div class="editor-head">
+            <span>模拟前台工作编辑器 · 验证“软预览不抢焦点”</span>
+            <span class="focus-pill" id="focusPill">编辑器焦点：保持中</span>
+          </div>
+          <textarea class="editor-input" id="editorInput" aria-label="模拟编辑器输入区">光标保持在这里继续打字，同时把鼠标移到主屏顶边 6 DIP 停留 190ms 触发软预览——编辑器焦点不会丢失！</textarea>
+        </div>
+
+        <!-- Bottom Primary Status Strip -->
+        <div class="island-hud">
+          <div class="hud-chip" id="stateChip">岛状态：<strong>胶囊 (Pill)</strong></div>
+          <div class="hud-chip" id="timingChip">时序：<strong>6 DIP · 190ms 预览 · 240ms 收起</strong></div>
+          <div class="hud-chip" id="policyChip">策略：<strong>双屏正常</strong></div>
+        </div>
+
+        <!-- Fullscreen Game Overlay (Primary) -->
+        <div class="game-overlay" id="gameOverlay" aria-label="前台全屏游戏演示">
+          <strong style="font-size:20px">主屏前台全屏游戏运行中（演示）</strong>
+          <span style="font-size:13px;opacity:.85;max-width:440px">已立即抢占退场：关闭顶边自动唤起与全局冲突快捷键；鼠标误触上沿不会弹窗。</span>
+          <button type="button" class="dock-btn" id="exitGameBtn" style="height:36px;padding:0 16px;background:#34d399;color:#042016;font-weight:700">退出游戏回到桌面</button>
+        </div>
+      </section>
+
+      <!-- Secondary Screen -->
+      <section class="monitor secondary" id="monSecondary" aria-label="副显示器">
+        <div class="edge-hotzone" id="secondaryEdge" title="副屏上沿 6 DIP 热区（副屏全屏播放视频时自动抑制）"></div>
+        <span class="sec-label" id="secLabel">副屏 2 · 独立热区可用</span>
+        <div class="sec-capsule" id="secCapsule">
+          <span class="orb live"></span>
+          <span id="secCapsuleText">副屏独立胶囊 · 19:55</span>
+        </div>
+
+        <div class="sec-video-overlay" id="secVideoOverlay">
+          <strong style="font-size:17px">副屏全屏视频播放中（演示）</strong>
+          <span style="font-size:12.5px;opacity:.82">副屏已被覆盖：指针停留在副屏上沿不会自动弹出灵动岛；但左侧主屏仍可正常唤出！</span>
+          <button type="button" class="dock-btn" id="stopVideoBtn">退出副屏全屏视频</button>
+        </div>
+      </section>
+    </div>
+
+    <!-- System Lock Screen Overlay (covers both screens, cancels previews, never restores old shot on unlock!) -->
+    <div class="lock-overlay" id="lockOverlay" aria-label="系统锁屏演示">
+      <div style="font-size:44px;font-weight:700;letter-spacing:.04em">19:55</div>
+      <div style="font-size:14px;opacity:.82">系统已锁屏 · 已立即撤销灵动岛预览与旧截图通知</div>
+      <button type="button" class="dock-btn" id="unlockBtn" style="height:38px;padding:0 20px;background:#38bdf8;color:#041c2c;font-weight:700">解锁回到桌面（不恢复旧截图）</button>
+    </div>
+  </div>
+</main>
+
+<!-- Edge-Collapsed Scenario & Environment Drawer -->
+<div class="dock-drawer" id="dockDrawer" role="region" aria-label="状态、硬件与多屏模拟控制">
+  <div class="drawer-group">
+    <h4>灵动岛四态 &amp; 日常内容</h4>
+    <div class="drawer-row">
+      <button type="button" class="dock-btn" data-island-state="pill">胶囊</button>
+      <button type="button" class="dock-btn" data-island-state="peek">软预览</button>
+      <button type="button" class="dock-btn" data-island-state="open">固定控制中心</button>
+      <button type="button" class="dock-btn" data-island-state="retreating">弹簧退场</button>
+    </div>
+    <div class="drawer-row" style="margin-top:7px">
+      <button type="button" class="dock-btn" data-content="music">音乐播放</button>
+      <button type="button" class="dock-btn" data-content="ai">AI 执行</button>
+      <button type="button" class="dock-btn" data-content="confirm">需要确认</button>
+      <button type="button" class="dock-btn" data-content="shot">截图到达</button>
+      <button type="button" class="dock-btn" data-content="volume">音量调整</button>
+    </div>
+  </div>
+
+  <div class="drawer-group">
+    <h4>硬件数据缺失（4 种边界）</h4>
+    <div class="drawer-row">
+      <button type="button" class="dock-btn" data-hw="full" aria-pressed="true">完整读数</button>
+      <button type="button" class="dock-btn" data-hw="cpu-temp-only" aria-pressed="false">CPU 仅温度</button>
+      <button type="button" class="dock-btn" data-hw="gpu-watts-only" aria-pressed="false">GPU 仅功耗</button>
+      <button type="button" class="dock-btn" data-hw="zero-load" aria-pressed="false">负载为 0%</button>
+      <button type="button" class="dock-btn" data-hw="no-data" aria-pressed="false">整张卡暂无数据</button>
+    </div>
+    <div class="drawer-note">严格复刻 telemetry.rs 格式化规则：绝不出现悬空分隔符（如 `48° · `）、`NaN` 或编造读数。</div>
+  </div>
+
+  <div class="drawer-group">
+    <h4>多屏全屏与抢占策略</h4>
+    <div class="drawer-row">
+      <button type="button" class="dock-btn" id="toggleSecVideoBtn" aria-pressed="false">副屏全屏视频</button>
+      <button type="button" class="dock-btn" id="toggleGameBtn" aria-pressed="false">主屏前台游戏</button>
+      <button type="button" class="dock-btn" id="lockBtn">系统锁屏</button>
+    </div>
+    <h4 style="margin-top:9px">三背景 &amp; 三缩放</h4>
+    <div class="drawer-row">
+      <button type="button" class="dock-btn" data-bg-btn="dark" aria-pressed="true">深色</button>
+      <button type="button" class="dock-btn" data-bg-btn="light" aria-pressed="false">白底文档</button>
+      <button type="button" class="dock-btn" data-bg-btn="dense" aria-pressed="false">密集纹理</button>
+      <button type="button" class="dock-btn" data-zoom="1" aria-pressed="true">100%</button>
+      <button type="button" class="dock-btn" data-zoom="1.5" aria-pressed="false">150%</button>
+      <button type="button" class="dock-btn" data-zoom="2" aria-pressed="false">200%</button>
+      <button type="button" class="dock-btn" id="motionBtn" aria-pressed="false">降低动效：关</button>
+    </div>
+  </div>
+</div>
+
+<nav class="edge-dock" aria-label="原型快捷栏">
+  <a class="dock-link" href="../index.html">← 总览</a>
+  <a class="dock-link" href="../preferences/index.html">G-05 设置</a>
+  <button type="button" class="dock-btn" id="drawerToggle" aria-expanded="false">状态 / 硬件 / 多屏 / 缩放</button>
+  <button type="button" class="dock-btn" id="resetBtn">重置</button>
+</nav>
+
+<script>
+(() => {
+  const islandBox = document.getElementById('islandBox');
+  const pillFace = document.getElementById('pillFace');
+  const pillOrb = document.getElementById('pillOrb');
+  const pillTitle = document.getElementById('pillTitle');
+  const pillSub = document.getElementById('pillSub');
+  const pillRight = document.getElementById('pillRight');
+  const ccStateTag = document.getElementById('ccStateTag');
+  const ccCloseBtn = document.getElementById('ccCloseBtn');
+  const primaryEdge = document.getElementById('primaryEdge');
+  const secondaryEdge = document.getElementById('secondaryEdge');
+  const editorInput = document.getElementById('editorInput');
+  const focusPill = document.getElementById('focusPill');
+  const cpuRight = document.getElementById('cpuRight');
+  const cpuLoad = document.getElementById('cpuLoad');
+  const cpuSpark = document.getElementById('cpuSpark');
+  const gpuRight = document.getElementById('gpuRight');
+  const gpuLoad = document.getElementById('gpuLoad');
+  const gpuSpark = document.getElementById('gpuSpark');
+  const aiBadge = document.getElementById('aiBadge');
+  const aiTitle = document.getElementById('aiTitle');
+  const aiSub = document.getElementById('aiSub');
+  const aiTimer = document.getElementById('aiTimer');
+  const aiConfirmBtn = document.getElementById('aiConfirmBtn');
+  const volSlider = document.getElementById('volSlider');
+  const volVal = document.getElementById('volVal');
+  const playPauseBtn = document.getElementById('playPauseBtn');
+  const stateChip = document.getElementById('stateChip');
+  const policyChip = document.getElementById('policyChip');
+  const secCapsule = document.getElementById('secCapsule');
+  const secLabel = document.getElementById('secLabel');
+  const secVideoOverlay = document.getElementById('secVideoOverlay');
+  const gameOverlay = document.getElementById('gameOverlay');
+  const lockOverlay = document.getElementById('lockOverlay');
+  const toggleSecVideoBtn = document.getElementById('toggleSecVideoBtn');
+  const toggleGameBtn = document.getElementById('toggleGameBtn');
+  const toastEl = document.getElementById('toast');
+  const drawerToggle = document.getElementById('drawerToggle');
+  const dockDrawer = document.getElementById('dockDrawer');
+  const motionBtn = document.getElementById('motionBtn');
+
+  let islandState = 'pill'; // pill | peek | open | retreating | hidden
+  let contentMode = 'ai';   // ai | music | confirm | shot | volume
+  let hwMode = 'full';      // full | cpu-temp-only | gpu-watts-only | zero-load | no-data
+  let secVideo = false;
+  let primaryGame = false;
+  let locked = false;
+  let playing = true;
+  let volume = 72;
+  let zoom = 1;
+  let reducedMotion = window.matchMedia && window.matchMedia('(prefers-reduced-motion: reduce)').matches;
+  let peekTimer = null;
+  let leaveTimer = null;
+  let retreatTimer = null;
+  let toastTimer = null;
+
+  function showToast(msg) {
+    toastEl.textContent = msg;
+    toastEl.classList.add('show');
+    clearTimeout(toastTimer);
+    toastTimer = setTimeout(() => toastEl.classList.remove('show'), 2500);
+  }
+
+  // Exact Rust telemetry::label port (never produces dangling separators or NaN!)
+  function formatTelemetryLabel(deg, watts) {
+    const d = (typeof deg === 'number' && Number.isFinite(deg)) ? `${Math.round(deg === 0 ? 0 : deg)}°` : null;
+    const w = (typeof watts === 'number' && Number.isFinite(watts) && watts >= 0) ? `${Math.round(watts === 0 ? 0 : watts)}W` : null;
+    if (d && w) return `${d} · ${w}`;
+    if (d) return d;
+    if (w) return w;
+    return '—';
+  }
+
+  function renderSpark(svgEl, pts) {
+    if (!pts || pts.length < 2) {
+      svgEl.innerHTML = '';
+      return;
+    }
+    const max = Math.max(0.12, ...pts) * 1.15;
+    const coords = pts.map((v, i) => {
+      const x = (i / (pts.length - 1)) * 82 + 2;
+      const y = 30 - (v / max) * 24;
+      return `${x.toFixed(1)},${y.toFixed(1)}`;
+    });
+    const last = coords[coords.length - 1].split(',');
+    svgEl.innerHTML = `<polyline fill="none" stroke="rgba(255,255,255,0.9)" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" points="${coords.join(' ')}"/>
+      <circle cx="${last[0]}" cy="${last[1]}" r="2.5" fill="#ffffff"/>`;
+  }
+
+  function renderHardware() {
+    let cpu = { load: 28, deg: 48, watts: 56, hist: [0.22, 0.25, 0.31, 0.27, 0.24, 0.28] };
+    let gpu = { load: 34, deg: 52, watts: 108, hist: [0.30, 0.26, 0.33, 0.38, 0.36, 0.34] };
+
+    if (hwMode === 'cpu-temp-only') {
+      cpu = { load: 28, deg: 48, watts: null, hist: [0.22, 0.25, 0.31, 0.27, 0.24, 0.28] };
+    } else if (hwMode === 'gpu-watts-only') {
+      gpu = { load: 34, deg: null, watts: 108, hist: [0.30, 0.26, 0.33, 0.38, 0.36, 0.34] };
+    } else if (hwMode === 'zero-load') {
+      cpu = { load: 0, deg: 36, watts: 12, hist: [0, 0, 0, 0, 0, 0] };
+      gpu = { load: 0, deg: 34, watts: 8, hist: [0, 0, 0, 0, 0, 0] };
+    } else if (hwMode === 'no-data') {
+      cpu = { load: null, deg: null, watts: null, hist: [] };
+      gpu = { load: null, deg: null, watts: null, hist: [] };
+    }
+
+    cpuLoad.textContent = (typeof cpu.load === 'number' && Number.isFinite(cpu.load)) ? `${Math.round(cpu.load)}%` : '—';
+    gpuLoad.textContent = (typeof gpu.load === 'number' && Number.isFinite(gpu.load)) ? `${Math.round(gpu.load)}%` : '—';
+    cpuRight.textContent = formatTelemetryLabel(cpu.deg, cpu.watts);
+    gpuRight.textContent = formatTelemetryLabel(gpu.deg, gpu.watts);
+    renderSpark(cpuSpark, cpu.hist);
+    renderSpark(gpuSpark, gpu.hist);
+  }
+
+  function renderContent() {
+    islandBox.classList.remove('shot-pill');
+    aiConfirmBtn.style.display = 'none';
+    aiBadge.classList.remove('warn');
+
+    if (contentMode === 'music') {
+      pillOrb.className = 'orb music';
+      pillTitle.textContent = 'Midnight City';
+      pillSub.textContent = playing ? 'M83 · 播放中' : '已暂停';
+      pillRight.textContent = '19:55';
+      pillRight.style.color = 'rgba(255,255,255,0.70)';
+      aiTitle.textContent = 'Codex · 空闲待命';
+      aiSub.textContent = '今天 · 128.4K tokens';
+      aiTimer.textContent = '';
+    } else if (contentMode === 'confirm') {
+      pillOrb.className = 'orb warn';
+      pillTitle.textContent = 'Codex';
+      pillSub.textContent = '需要确认权限';
+      pillRight.textContent = '待确认';
+      pillRight.style.color = '#fbbf24';
+      aiBadge.classList.add('warn');
+      aiTitle.textContent = 'Codex · 需要确认';
+      aiSub.textContent = '等待你在原会话中确认命令';
+      aiTimer.textContent = '';
+      aiConfirmBtn.style.display = 'inline-flex';
+    } else if (contentMode === 'shot') {
+      pillOrb.className = 'orb live';
+      pillTitle.textContent = 'SC-01 已可粘贴';
+      pillSub.textContent = '实色遮盖已合并 · 悬停延长';
+      pillRight.textContent = '截图';
+      pillRight.style.color = '#34d399';
+      if (islandState === 'pill') islandBox.classList.add('shot-pill');
+    } else if (contentMode === 'volume') {
+      pillOrb.className = 'orb music';
+      pillTitle.textContent = '系统音量';
+      pillSub.textContent = `当前输出 ${volume}%`;
+      pillRight.textContent = `${volume}%`;
+      pillRight.style.color = '#38bdf8';
+    } else {
+      // Default AI running
+      pillOrb.className = 'orb live';
+      pillTitle.textContent = 'Codex';
+      pillSub.textContent = '思考中';
+      pillRight.textContent = '03:26';
+      pillRight.style.color = '#34d399';
+      aiTitle.textContent = 'Codex · 思考中';
+      aiSub.textContent = '今天 · 128.4K tokens';
+      aiTimer.textContent = '03:26';
+    }
+    volSlider.value = String(volume);
+    volVal.textContent = `${volume}%`;
+    playPauseBtn.textContent = playing ? '❚❚' : '▶';
+  }
+
+  function setIslandState(next, immediate = false) {
+    clearTimeout(peekTimer);
+    clearTimeout(leaveTimer);
+    clearTimeout(retreatTimer);
+
+    if ((primaryGame || locked) && (next === 'peek' || next === 'open')) {
+      showToast(locked ? '锁屏状态下禁止展开灵动岛' : '前台全屏游戏已关闭自动唤起');
+      return;
+    }
+
+    islandState = next;
+    islandBox.classList.remove('state-pill', 'state-peek', 'state-open', 'state-retreating', 'state-hidden');
+    islandBox.classList.add('state-' + next);
+
+    const names = {
+      pill: '胶囊 (Pill)',
+      peek: '软预览 (Peek · 不抢焦点)',
+      open: '固定控制中心 (Open)',
+      retreating: '退场收拢中 (Retreating)',
+      hidden: '已让位隐藏 (Preempted)'
+    };
+    stateChip.innerHTML = `岛状态：<strong>${names[next] || next}</strong>`;
+    ccStateTag.textContent = next === 'open' ? '已固定展开' : '软预览（移开 240ms 收起）';
+    renderContent();
+
+    if (next === 'retreating') {
+      const wait = (immediate || reducedMotion) ? 10 : 260;
+      retreatTimer = setTimeout(() => {
+        if (islandState === 'retreating') setIslandState('pill');
+      }, wait);
+    }
+  }
+
+  function updatePolicyUI() {
+    secVideoOverlay.classList.toggle('active', secVideo);
+    secCapsule.classList.toggle('hidden', secVideo);
+    secLabel.textContent = secVideo ? '副屏 2 · 全屏视频覆盖（抑制自动弹出）' : '副屏 2 · 独立热区可用';
+    toggleSecVideoBtn.setAttribute('aria-pressed', String(secVideo));
+
+    gameOverlay.classList.toggle('active', primaryGame);
+    toggleGameBtn.setAttribute('aria-pressed', String(primaryGame));
+
+    lockOverlay.classList.toggle('active', locked);
+
+    if (locked) {
+      policyChip.innerHTML = '策略：<strong>锁屏抢占（撤销预览与旧截图）</strong>';
+      policyChip.classList.add('warn');
+    } else if (primaryGame) {
+      policyChip.innerHTML = '策略：<strong>前台游戏抢占（主屏关闭自动唤起）</strong>';
+      policyChip.classList.add('warn');
+    } else if (secVideo) {
+      policyChip.innerHTML = '策略：<strong>副屏全屏抑制 · 主屏正常可唤出</strong>';
+      policyChip.classList.remove('warn');
+    } else {
+      policyChip.innerHTML = '策略：<strong>双屏正常</strong>';
+      policyChip.classList.remove('warn');
+    }
+  }
+
+  // Editor focus indicator (proves soft preview does NOT steal keyboard focus!)
+  function syncFocusBadge() {
+    const has = document.activeElement === editorInput;
+    focusPill.textContent = has ? '编辑器焦点：保持中（可直接继续打字）' : '编辑器焦点：未聚焦（点击下方输入区聚焦）';
+    focusPill.classList.toggle('lost', !has);
+  }
+  editorInput.addEventListener('focus', syncFocusBadge);
+  editorInput.addEventListener('blur', syncFocusBadge);
+
+  // Prevent pointerdown on pill/slider/peek from stealing focus from editor unless explicitly desired!
+  primaryEdge.addEventListener('pointerenter', () => {
+    if (primaryGame || locked || islandState === 'open') return;
+    clearTimeout(leaveTimer);
+    clearTimeout(peekTimer);
+    peekTimer = setTimeout(() => {
+      if (!primaryGame && !locked && islandState !== 'open') {
+        setIslandState('peek');
+        syncFocusBadge();
+        showToast('主屏上沿 6 DIP 停留 190ms：进入软预览（编辑器焦点未丢失）');
+      }
+    }, reducedMotion ? 10 : 190);
+  });
+
+  islandBox.addEventListener('pointerenter', () => {
+    clearTimeout(leaveTimer);
+    if (!primaryGame && !locked && islandState === 'pill') {
+      clearTimeout(peekTimer);
+      peekTimer = setTimeout(() => {
+        if (islandState === 'pill') {
+          setIslandState('peek');
+          syncFocusBadge();
+        }
+      }, reducedMotion ? 10 : 190);
+    }
+  });
+
+  islandBox.addEventListener('pointerleave', () => {
+    clearTimeout(peekTimer);
+    if (islandState === 'peek') {
+      leaveTimer = setTimeout(() => {
+        if (islandState === 'peek') {
+          setIslandState('retreating');
+          showToast('离开 240ms：弹簧收完后回到胶囊');
+        }
+      }, reducedMotion ? 10 : 240);
+    }
+  });
+
+  // Secondary edge hotzone: suppressed when secondary screen plays fullscreen video!
+  secondaryEdge.addEventListener('pointerenter', () => {
+    if (locked) return;
+    if (secVideo) {
+      showToast('副屏处于全屏视频播放中：指针停在被覆盖屏上不自动弹出');
+    } else {
+      showToast('副屏上沿 6 DIP 唤回：副屏独立胶囊响应（不干扰主屏）');
+    }
+  });
+
+  // Clicking capsule or dragging slider pins Control Center open (and does NOT steal editor focus via mousedown preventDefault)
+  pillFace.addEventListener('mousedown', (e) => e.preventDefault());
+  pillFace.addEventListener('click', () => {
+    if (primaryGame || locked) return;
+    setIslandState(islandState === 'open' ? 'retreating' : 'open');
+    showToast(islandState === 'open' ? '点击胶囊：已转为固定控制中心' : '正在弹簧收起');
+  });
+
+  volSlider.addEventListener('pointerdown', () => {
+    if (islandState === 'peek') {
+      setIslandState('open');
+      showToast('拖动音量滑杆：控制中心已转为固定展开（移开鼠标不会提前收起）');
+    }
+  });
+  volSlider.addEventListener('input', () => {
+    volume = Number(volSlider.value);
+    volVal.textContent = `${volume}%`;
+    if (contentMode === 'volume') renderContent();
+  });
+
+  playPauseBtn.addEventListener('click', () => {
+    playing = !playing;
+    if (islandState === 'peek') setIslandState('open');
+    renderContent();
+    showToast(playing ? '继续播放 Midnight City（控制中心已固定）' : '已暂停播放');
+  });
+
+  aiConfirmBtn.addEventListener('click', () => {
+    contentMode = 'ai';
+    renderContent();
+    showToast('已在演示会话中确认权限，AI 恢复运行状态');
+  });
+
+  ccCloseBtn.addEventListener('click', () => {
+    setIslandState('retreating');
+    showToast('点击关闭：弹簧收拢回胶囊');
+  });
+
+  // Multi-screen & Preemption Actions
+  toggleSecVideoBtn.addEventListener('click', () => {
+    secVideo = !secVideo;
+    updatePolicyUI();
+    showToast(secVideo ? '副屏已进入全屏播放：副屏抑制弹出，主屏仍可正常唤出' : '副屏已退出全屏视频');
+  });
+  document.getElementById('stopVideoBtn').addEventListener('click', () => {
+    secVideo = false;
+    updatePolicyUI();
+    showToast('副屏已退出全屏视频，恢复独立热区');
+  });
+
+  function enterGame(on) {
+    primaryGame = on;
+    if (on) {
+      // Immediate preemption (no spring wait!)
+      setIslandState('hidden', true);
+      showToast('前台游戏已立即抢占：关闭自动唤起与热区');
+    } else {
+      setIslandState('pill', true);
+      showToast('已退出游戏回到桌面：恢复主屏胶囊与按需取景');
+    }
+    updatePolicyUI();
+  }
+  toggleGameBtn.addEventListener('click', () => enterGame(!primaryGame));
+  document.getElementById('exitGameBtn').addEventListener('click', () => enterGame(false));
+
+  document.getElementById('lockBtn').addEventListener('click', () => {
+    locked = true;
+    // Immediately cancel preview & clear any active screenshot arrival
+    if (contentMode === 'shot') contentMode = 'ai';
+    setIslandState('hidden', true);
+    updatePolicyUI();
+    showToast('系统锁屏：已立即撤销预览与旧截图');
+  });
+
+  document.getElementById('unlockBtn').addEventListener('click', () => {
+    locked = false;
+    // NEVER restore old screenshot on unlock!
+    if (contentMode === 'shot') contentMode = 'ai';
+    setIslandState(primaryGame ? 'hidden' : 'pill', true);
+    updatePolicyUI();
+    showToast('已解锁回到桌面：未自动恢复旧截图，保持常态胶囊');
+  });
+
+  // Keyboard support
+  window.addEventListener('keydown', (e) => {
+    if (e.key === 'Escape') {
+      if (islandState === 'open' || islandState === 'peek') {
+        setIslandState('retreating');
+        showToast('Esc：灵动岛弹簧收起回胶囊');
+      }
+    }
+  });
+
+  // Drawer & Environment Controls
+  drawerToggle.addEventListener('click', () => {
+    const open = dockDrawer.classList.toggle('open');
+    drawerToggle.setAttribute('aria-expanded', String(open));
+  });
+  document.querySelectorAll('[data-island-state]').forEach(btn => {
+    btn.addEventListener('click', () => setIslandState(btn.dataset.islandState));
+  });
+  document.querySelectorAll('[data-content]').forEach(btn => {
+    btn.addEventListener('click', () => {
+      contentMode = btn.dataset.content;
+      renderContent();
+      if (contentMode === 'volume' && islandState === 'pill') {
+        setIslandState('open');
+      }
+      showToast(`内容模式已切换：${btn.textContent}`);
+    });
+  });
+  document.querySelectorAll('[data-hw]').forEach(btn => {
+    btn.addEventListener('click', () => {
+      hwMode = btn.dataset.hw;
+      document.querySelectorAll('[data-hw]').forEach(b => b.setAttribute('aria-pressed', String(b === btn)));
+      if (islandState === 'pill') setIslandState('open');
+      renderHardware();
+      showToast(`硬件传感器状态：${btn.textContent}（无空分隔符/NaN）`);
+    });
+  });
+  document.querySelectorAll('[data-bg-btn]').forEach(btn => {
+    btn.addEventListener('click', () => {
+      document.body.dataset.bg = btn.dataset.bgBtn;
+      document.querySelectorAll('[data-bg-btn]').forEach(b => b.setAttribute('aria-pressed', String(b === btn)));
+      showToast(`背景已切换：${btn.textContent}`);
+    });
+  });
+  document.querySelectorAll('[data-zoom]').forEach(btn => {
+    btn.addEventListener('click', () => {
+      zoom = parseFloat(btn.dataset.zoom);
+      document.documentElement.style.setProperty('--zoom', String(zoom));
+      document.querySelectorAll('[data-zoom]').forEach(b => b.setAttribute('aria-pressed', String(b === btn)));
+      showToast(`界面预览缩放：${Math.round(zoom * 100)}%`);
+    });
+  });
+  function syncMotionUI() {
+    document.body.classList.toggle('reduced-motion', reducedMotion);
+    motionBtn.setAttribute('aria-pressed', String(reducedMotion));
+    motionBtn.textContent = `降低动效：${reducedMotion ? '开' : '关'}`;
+  }
+  motionBtn.addEventListener('click', () => {
+    reducedMotion = !reducedMotion;
+    syncMotionUI();
+    showToast(reducedMotion ? '已开启降低动态效果' : '已恢复弹簧与过渡动画');
+  });
+  document.getElementById('resetBtn').addEventListener('click', () => {
+    zoom = 1;
+    document.documentElement.style.setProperty('--zoom', '1');
+    document.body.dataset.bg = 'dark';
+    secVideo = false;
+    primaryGame = false;
+    locked = false;
+    contentMode = 'ai';
+    hwMode = 'full';
+    volume = 72;
+    playing = true;
+    islandBox.classList.remove('demo-fallback');
+    document.querySelectorAll('[data-bg-btn]').forEach(b => b.setAttribute('aria-pressed', String(b.dataset.bgBtn === 'dark')));
+    document.querySelectorAll('[data-zoom]').forEach(b => b.setAttribute('aria-pressed', String(b.dataset.zoom === '1')));
+    document.querySelectorAll('[data-hw]').forEach(b => b.setAttribute('aria-pressed', String(b.dataset.hw === 'full')));
+    setIslandState('pill', true);
+    renderHardware();
+    renderContent();
+    updatePolicyUI();
+    editorInput.focus();
+    showToast('已重置灵动岛与多屏演示');
+  });
+
+  // Hash enum support from G-05
+  const h = location.hash.replace(/^#/, '');
+  if (h.includes('reduced')) reducedMotion = true;
+  if (h.includes('demo')) {
+    islandBox.classList.add('demo-fallback');
+    showToast('已应用演示退回模式：关闭实时取景并退回系统材质');
+  }
+
+  syncMotionUI();
+  renderHardware();
+  renderContent();
+  updatePolicyUI();
+  editorInput.focus();
+  syncFocusBadge();
+})();
+</script>
+</body>
+</html>

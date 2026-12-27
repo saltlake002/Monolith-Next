@@ -1,0 +1,674 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>G-05 截图偏好、快捷键冲突与隐私 · Monolith Next 原型</title>
+<style>
+:root{
+  --ink:#ffffff;
+  --ink-dim:rgba(255,255,255,0.70);
+  --ink-faint:rgba(255,255,255,0.48);
+  --live:#34d399;
+  --warn:#fbbf24;
+  --danger:#fb7185;
+  --accent:#38bdf8;
+  --zoom:1;
+}
+*{box-sizing:border-box}
+html,body{margin:0;padding:0;height:100%;overflow:hidden;font:13.5px/1.45 "Segoe UI Variable Text","Segoe UI","Microsoft YaHei UI",system-ui,sans-serif;color:var(--ink);-webkit-font-smoothing:antialiased}
+body.reduced-motion,body.reduced-motion *{transition-duration:1ms !important;animation-duration:1ms !important}
+
+body[data-bg="dark"]{background:radial-gradient(1200px 760px at 20% 10%,#1a2644 0%,#0b1020 56%,#05070f 100%)}
+body[data-bg="light"]{background:linear-gradient(145deg,#ecf3ff 0%,#f8fafc 50%,#fff4e4 100%);color:#0f172a}
+body[data-bg="dense"]{
+  background-color:#121925;
+  background-image:
+    repeating-linear-gradient(45deg,rgba(56,189,248,0.16) 0 8px,rgba(244,63,94,0.12) 8px 16px,rgba(250,204,21,0.12) 16px 24px,rgba(52,211,153,0.14) 24px 32px),
+    repeating-linear-gradient(-45deg,rgba(255,255,255,0.07) 0 2px,transparent 2px 12px);
+}
+
+.viewport{position:relative;width:100vw;height:100vh;overflow:hidden;display:flex;align-items:center;justify-content:center}
+
+.stage-scaler{
+  position:relative;width:940px;height:650px;
+  transform:scale(var(--zoom));transform-origin:center center;
+  transition:transform 220ms cubic-bezier(.22,1,.36,1);
+  display:flex;align-items:center;justify-content:center;
+}
+
+/* Settings Window matching crates/shell/src/views/settings.rs (880x620 + Liquid Glass shell) */
+.settings-win{
+  width:900px;height:626px;border-radius:34px;overflow:hidden;
+  background:linear-gradient(180deg,rgba(2,4,8,0.97) 0%,rgba(9,13,24,0.88) 38%,rgba(17,24,38,0.70) 78%,rgba(26,34,52,0.56) 100%);
+  border:1px solid rgba(255,255,255,0.22);
+  box-shadow:0 26px 70px rgba(0,0,0,0.56),inset 0 1px 0 rgba(255,255,255,0.25),inset 0 -1.5px 0 rgba(125,211,252,0.24);
+  backdrop-filter:blur(24px) saturate(170%);
+  display:grid;grid-template-columns:216px 1fr;color:#fff;
+}
+
+/* Left Sidebar Nav */
+.side-nav{
+  padding:18px 12px;border-right:1px solid rgba(255,255,255,0.10);
+  display:flex;flex-direction:column;gap:4px;
+}
+.brand-row{display:flex;align-items:center;gap:9px;padding:6px 10px 14px;font-size:15px;font-weight:700}
+.brand-mark{
+  width:22px;height:22px;border-radius:7px;
+  background:linear-gradient(135deg,#38bdf8,#34d399);
+  box-shadow:0 0 14px rgba(56,189,248,0.45);
+}
+.nav-item{
+  height:38px;padding:0 12px;border-radius:12px;border:1px solid transparent;
+  background:transparent;color:var(--ink-dim);font:500 13px/1 "Segoe UI","Microsoft YaHei UI",sans-serif;
+  display:flex;align-items:center;gap:10px;cursor:pointer;text-align:left;text-decoration:none;
+}
+.nav-item:hover{background:rgba(255,255,255,0.08);color:#fff}
+.nav-item[aria-current="page"]{
+  background:rgba(56,189,248,0.20);border-color:rgba(125,211,252,0.42);color:#fff;font-weight:600;
+}
+.nav-item:focus-visible{outline:2px solid #38bdf8;outline-offset:1px}
+.side-foot{margin-top:auto;padding:10px;border-radius:14px;background:rgba(255,255,255,0.05);font-size:11.5px;color:var(--ink-dim);line-height:1.45}
+
+/* Right Content Area */
+.main-pane{padding:20px 24px 16px;overflow-y:auto;display:flex;flex-direction:column;gap:12px}
+.main-pane::-webkit-scrollbar{width:6px}
+.main-pane::-webkit-scrollbar-thumb{background:rgba(255,255,255,0.22);border-radius:6px}
+
+.pane-head{display:flex;align-items:center;justify-content:space-between;gap:10px}
+.pane-head h1{margin:0;font-size:20px;font-weight:700;text-shadow:0 1px 2px rgba(0,0,0,0.45)}
+.verify-link{
+  height:34px;padding:0 14px;border-radius:17px;font-size:12.5px;font-weight:600;text-decoration:none;
+  background:linear-gradient(180deg,#34d399,#10b981);color:#042016;border:1px solid #a7f3d0;
+  display:inline-flex;align-items:center;gap:6px;white-space:nowrap;
+}
+.verify-link:hover{filter:brightness(1.07)}
+.verify-link:focus-visible{outline:2px solid #38bdf8;outline-offset:2px}
+
+.sec-title{font-size:12px;font-weight:600;color:var(--ink-dim);margin:4px 0 0 4px;letter-spacing:.02em;display:flex;align-items:center;justify-content:space-between}
+
+/* Settings Row Card (ROW_RADIUS = 14px matching settings.rs) */
+.set-card{
+  padding:12px 16px;border-radius:14px;
+  background:rgba(255,255,255,0.06);border:1px solid rgba(255,255,255,0.10);
+  display:flex;align-items:center;justify-content:space-between;gap:14px;
+}
+.set-info{flex:1;min-width:0}
+.set-name{font-size:13.5px;font-weight:600;color:#fff}
+.set-desc{font-size:12px;color:var(--ink-dim);margin-top:2px;line-height:1.45}
+
+/* Shortcut Editor Control */
+.hotkey-group{display:flex;align-items:center;gap:8px;flex-wrap:wrap;justify-content:flex-end}
+.hotkey-pill{
+  min-width:136px;height:34px;padding:0 12px;border-radius:11px;
+  border:1px solid rgba(255,255,255,0.22);background:rgba(0,0,0,0.34);color:#fff;
+  font:600 12.5px/1 ui-monospace,SFMono-Regular,Consolas,"Microsoft YaHei UI",monospace;
+  cursor:pointer;display:inline-flex;align-items:center;justify-content:center;gap:6px;
+}
+.hotkey-pill:hover{border-color:#7dd3fc;background:rgba(56,189,248,0.14)}
+.hotkey-pill.recording{
+  border-color:#38bdf8;background:rgba(56,189,248,0.24);
+  box-shadow:0 0 0 2.5px rgba(56,189,248,0.35);color:#e0f2fe;
+}
+.hotkey-pill:focus-visible{outline:2px solid #38bdf8;outline-offset:2px}
+
+/* Conflict Resolution Banner */
+.conflict-box{
+  padding:12px 14px;border-radius:14px;display:none;
+  background:rgba(251,191,36,0.14);border:1px solid rgba(251,191,36,0.52);
+  color:#fef3c7;font-size:12.5px;line-height:1.5;
+}
+.conflict-box.open{display:flex;flex-direction:column;gap:8px}
+.conflict-actions{display:flex;align-items:center;gap:8px;flex-wrap:wrap}
+
+/* Undo Reset Bar */
+.undo-bar{
+  padding:10px 14px;border-radius:14px;display:none;align-items:center;justify-content:space-between;gap:10px;
+  background:rgba(56,189,248,0.16);border:1px solid rgba(125,211,252,0.45);font-size:12.5px;
+}
+.undo-bar.open{display:flex}
+
+/* Toggle Switch */
+.switch-btn{
+  position:relative;width:44px;height:26px;border-radius:13px;border:1px solid rgba(255,255,255,0.20);
+  background:rgba(0,0,0,0.42);cursor:pointer;flex:none;transition:background 150ms ease,border-color 150ms ease;
+}
+.switch-btn::after{
+  content:"";position:absolute;top:2px;left:2px;width:20px;height:20px;border-radius:50%;
+  background:#e2e8f0;transition:transform 160ms cubic-bezier(.22,1,.36,1),background 150ms ease;
+}
+.switch-btn[aria-checked="true"]{background:#10b981;border-color:#6ee7b7}
+.switch-btn[aria-checked="true"]::after{transform:translateX(18px);background:#ffffff}
+.switch-btn:focus-visible{outline:2px solid #38bdf8;outline-offset:2px}
+
+.sm-btn{
+  height:30px;padding:0 11px;border-radius:10px;border:1px solid rgba(255,255,255,0.18);
+  background:rgba(255,255,255,0.10);color:#fff;font:600 12px/1 "Segoe UI","Microsoft YaHei UI",sans-serif;
+  cursor:pointer;display:inline-flex;align-items:center;gap:5px;white-space:nowrap;
+}
+.sm-btn:hover{background:rgba(255,255,255,0.20)}
+.sm-btn.warn{background:rgba(251,191,36,0.26);border-color:rgba(251,191,36,0.62);color:#fef3c7}
+.sm-btn.accent{background:rgba(56,189,248,0.24);border-color:rgba(125,211,252,0.58);color:#e0f2fe}
+.sm-btn:focus-visible{outline:2px solid #38bdf8;outline-offset:2px}
+
+/* Combined Status Live Matrix */
+.combo-box{
+  padding:13px 15px;border-radius:16px;
+  background:rgba(4,8,16,0.56);border:1px solid rgba(255,255,255,0.14);
+  display:flex;flex-direction:column;gap:9px;
+}
+.combo-presets{display:flex;flex-wrap:wrap;gap:6px}
+.matrix-grid{display:grid;grid-template-columns:repeat(2,1fr);gap:8px}
+.matrix-cell{
+  padding:9px 11px;border-radius:12px;background:rgba(255,255,255,0.05);border:1px solid rgba(255,255,255,0.09);
+  font-size:12px;display:flex;align-items:center;justify-content:space-between;gap:8px;
+}
+.state-ok{color:#34d399;font-weight:700}
+.state-off{color:#fbbf24;font-weight:700}
+.state-block{color:#fb7185;font-weight:700}
+
+/* Hardware & Fallback Honest Explanation Card */
+.info-panel{
+  padding:13px 15px;border-radius:16px;
+  background:rgba(56,189,248,0.08);border:1px solid rgba(56,189,248,0.26);
+  font-size:12px;line-height:1.58;color:#dbeafe;
+}
+.info-panel strong{color:#ffffff}
+
+/* Edge Dock & Drawer */
+.edge-dock{
+  position:fixed;bottom:10px;right:14px;z-index:80;
+  display:flex;align-items:center;gap:6px;padding:6px 10px;border-radius:22px;
+  background:linear-gradient(180deg,rgba(4,6,11,0.92),rgba(14,19,30,0.80));
+  border:1px solid rgba(255,255,255,0.20);box-shadow:0 14px 36px rgba(0,0,0,0.45);backdrop-filter:blur(18px);color:#fff;
+}
+.dock-btn,.dock-link{
+  height:30px;padding:0 10px;border-radius:15px;border:1px solid rgba(255,255,255,0.14);
+  background:rgba(255,255,255,0.07);color:#fff;font:500 12px/1 "Segoe UI","Microsoft YaHei UI",sans-serif;
+  display:inline-flex;align-items:center;gap:5px;cursor:pointer;text-decoration:none;white-space:nowrap;
+}
+.dock-btn:hover,.dock-link:hover{background:rgba(255,255,255,0.16)}
+.dock-btn[aria-pressed="true"]{background:rgba(56,189,248,0.28);border-color:rgba(125,211,252,0.58);color:#e0f2fe}
+.dock-btn:focus-visible,.dock-link:focus-visible{outline:2px solid #38bdf8;outline-offset:2px}
+.dock-drawer{
+  position:fixed;bottom:54px;right:14px;z-index:79;
+  width:min(720px,calc(100vw - 28px));padding:14px 16px;border-radius:22px;
+  background:linear-gradient(180deg,rgba(4,6,11,0.96),rgba(15,21,34,0.90));
+  border:1px solid rgba(255,255,255,0.22);box-shadow:0 22px 54px rgba(0,0,0,0.58);
+  backdrop-filter:blur(22px);color:#fff;display:none;
+}
+.dock-drawer.open{display:grid;grid-template-columns:repeat(auto-fit,minmax(220px,1fr));gap:12px}
+.drawer-group h4{margin:0 0 7px;font-size:11.5px;color:var(--ink-dim);font-weight:600}
+.drawer-row{display:flex;flex-wrap:wrap;gap:6px}
+.drawer-note{font-size:11px;color:var(--ink-dim);margin-top:6px;line-height:1.45}
+
+.live-toast{
+  position:fixed;top:14px;right:18px;z-index:95;
+  padding:7px 14px;border-radius:999px;font-size:12px;font-weight:600;
+  color:#fff;background:rgba(4,7,14,0.92);border:1px solid rgba(255,255,255,0.22);
+  box-shadow:0 10px 26px rgba(0,0,0,0.42);opacity:0;pointer-events:none;transition:opacity 160ms ease;
+}
+.live-toast.show{opacity:1}
+</style>
+</head>
+<body data-bg="dark">
+<div class="live-toast" id="toast" role="status" aria-live="polite"></div>
+
+<main class="viewport" aria-label="G-05 截图偏好与隐私设置演示">
+  <div class="stage-scaler" id="stage">
+    <section class="settings-win" aria-label="Monolith 设置窗口">
+      <!-- Left Sidebar matching settings.rs -->
+      <aside class="side-nav" aria-label="设置分区导航">
+        <div class="brand-row"><span class="brand-mark"></span><span>Monolith 设置</span></div>
+        <button type="button" class="nav-item" data-nav="general">通用</button>
+        <button type="button" class="nav-item" data-nav="display">机箱副屏</button>
+        <button type="button" class="nav-item" data-nav="island">灵动岛</button>
+        <button type="button" class="nav-item" aria-current="page" data-nav="privacy">截图与隐私</button>
+        <button type="button" class="nav-item" data-nav="about">关于</button>
+        <div class="side-foot">
+          演示说明：所有快捷键仅在本演示控件内模拟捕获，不注册真实系统热键，也不接管系统 Win 键。
+        </div>
+      </aside>
+
+      <!-- Right Main Settings Scroll Area -->
+      <div class="main-pane" id="mainPane">
+        <div class="pane-head">
+          <h1>截图偏好与隐私</h1>
+          <a class="verify-link" id="goIslandLink" href="../island/index.html#from=preferences">前往 G-06 验证效果 →</a>
+        </div>
+
+        <!-- Section 1: Shortcuts & Conflict Resolution -->
+        <div class="sec-title">
+          <span>快捷键设置（仅控件内演示，勿使用 Win 键）</span>
+          <button type="button" class="sm-btn" id="restoreDefaultKeysBtn">恢复默认快捷键</button>
+        </div>
+
+        <div class="undo-bar" id="undoBar" role="status">
+          <span>已恢复默认快捷键（截图：Alt + A，贴图：F3）</span>
+          <button type="button" class="sm-btn accent" id="undoDefaultsBtn">撤销恢复</button>
+        </div>
+
+        <div class="set-card">
+          <div class="set-info">
+            <div class="set-name">框选截图快捷键</div>
+            <div class="set-desc">点击右侧按键框后按下新组合键；默认 <strong>Alt + A</strong>。支持冲突检测与保留原值。</div>
+          </div>
+          <div class="hotkey-group">
+            <button type="button" class="hotkey-pill" id="captureKeyBtn" aria-label="编辑截图快捷键">Alt + A</button>
+            <button type="button" class="sm-btn warn" id="simConflictBtn" title="一键模拟输入已被占用的 Ctrl+Shift+S">模拟冲突</button>
+          </div>
+        </div>
+
+        <div class="set-card">
+          <div class="set-info">
+            <div class="set-name">贴图到桌面快捷键</div>
+            <div class="set-desc">将当前选区或最近有效成品固定到桌面浮动窗口；默认 <strong>F3</strong>。</div>
+          </div>
+          <div class="hotkey-group">
+            <button type="button" class="hotkey-pill" id="pinKeyBtn" aria-label="编辑贴图快捷键">F3</button>
+          </div>
+        </div>
+
+        <!-- Conflict Resolution Card -->
+        <div class="conflict-box" id="conflictBox" role="alert">
+          <div id="conflictMsg">检测到快捷键冲突：原快捷键已保持不变。</div>
+          <div class="conflict-actions">
+            <button type="button" class="sm-btn warn" id="rebindBtn">换键（重新录制）</button>
+            <button type="button" class="sm-btn" id="cancelConflictBtn">取消并保留原值</button>
+          </div>
+        </div>
+
+        <!-- Section 2: Independent Privacy & Behavior Switches -->
+        <div class="sec-title"><span>行为与隐私独立开关（明确区分应用历史与系统剪贴板）</span></div>
+
+        <div class="set-card">
+          <div class="set-info">
+            <div class="set-name">截图完成后飞入灵动岛预览</div>
+            <div class="set-desc">关闭后仍执行剪贴板复制，但不在顶部灵动岛弹出缩略图卡片。</div>
+          </div>
+          <button type="button" class="switch-btn" role="switch" id="swIsland" aria-checked="true" aria-label="截图完成后飞入灵动岛预览"></button>
+        </div>
+
+        <div class="set-card">
+          <div class="set-info">
+            <div class="set-name">记录到 Monolith 应用历史</div>
+            <div class="set-desc">仅控制是否写入 <strong>Monolith 本地历史列表</strong>；关闭后仍能正常写入 <strong>Windows 系统剪贴板</strong>（可 Ctrl+V 与贴图），但本开关无法控制系统云同步或其他应用已读取的剪贴板内容。</div>
+          </div>
+          <button type="button" class="switch-btn" role="switch" id="swHistory" aria-checked="true" aria-label="记录到 Monolith 应用历史"></button>
+        </div>
+
+        <div class="set-card">
+          <div class="set-info">
+            <div class="set-name">限制文件型拖放（纯内存敏感模式）</div>
+            <div class="set-desc">禁止为拖放生成受管临时 PNG 文件，仅通过内存对象粘贴；无法拖放到只接收文件路径的桌面应用或网页上传框。</div>
+          </div>
+          <button type="button" class="switch-btn" role="switch" id="swNoFileDrop" aria-checked="false" aria-label="限制文件型拖放"></button>
+        </div>
+
+        <div class="set-card">
+          <div class="set-info">
+            <div class="set-name">降低动态效果</div>
+            <div class="set-desc">截图飞入改为直接切换，灵动岛展开/收起取消弹性过冲，减少视觉位移。</div>
+          </div>
+          <button type="button" class="switch-btn" role="switch" id="swMotion" aria-checked="false" aria-label="降低动态效果"></button>
+        </div>
+
+        <div class="set-card">
+          <div class="set-info">
+            <div class="set-name">演示时关闭实时玻璃取景</div>
+            <div class="set-desc">录屏或远程会议共享画面时关闭应用侧桌面背景采样并取消抓屏排除，改用系统材质以防灵动岛在录屏中消失。</div>
+          </div>
+          <button type="button" class="switch-btn" role="switch" id="swDemo" aria-checked="false" aria-label="演示时关闭实时玻璃取景"></button>
+        </div>
+
+        <!-- Section 3: Combined State Presets & Live Matrix -->
+        <div class="sec-title"><span>组合状态实时验证示例</span></div>
+        <div class="combo-box">
+          <div class="combo-presets">
+            <button type="button" class="sm-btn accent" data-combo="no-history">示例 1：关历史仍能复制和贴图</button>
+            <button type="button" class="sm-btn warn" data-combo="memory-only">示例 2：纯内存模式限制文件拖放</button>
+            <button type="button" class="sm-btn" data-combo="presentation">示例 3：演示时关闭实时取景</button>
+            <button type="button" class="sm-btn" id="testFileDropBtn">测试拖放到“只收文件”的目标</button>
+          </div>
+          <div class="matrix-grid" id="matrixGrid"></div>
+        </div>
+
+        <!-- Section 4: Honest Hardware Acceleration & Material Fallback Note -->
+        <div class="sec-title"><span>光学材质与退回策略说明</span></div>
+        <div class="info-panel" id="fallbackNote">
+          <strong>当前实现状态：</strong>默认使用 <strong>软件光学参考路径</strong> 保障画质一致性；硬件 D3D11 + Composition 光学仍处于实验验证阶段，<strong>尚未作为默认路径上线</strong>。<br>
+          <strong>未启用硬件加速 / 取景失败退回：</strong>若系统禁用硬件加速、设备重置、自采样校验失败或开启“演示时关闭实时玻璃取景”，灵动岛将自动平滑退回至 <strong>Windows 系统材质（无应用侧桌面取景）</strong> 并延迟重试，手动截图与贴图功能始终不受阻断。
+        </div>
+      </div>
+    </section>
+  </div>
+</main>
+
+<!-- Edge Dock & Environment Drawer -->
+<div class="dock-drawer" id="dockDrawer" role="region" aria-label="背景与缩放控制">
+  <div class="drawer-group">
+    <h4>三背景对比</h4>
+    <div class="drawer-row">
+      <button type="button" class="dock-btn" data-bg-btn="dark" aria-pressed="true">深色</button>
+      <button type="button" class="dock-btn" data-bg-btn="light" aria-pressed="false">白底文档</button>
+      <button type="button" class="dock-btn" data-bg-btn="dense" aria-pressed="false">密集纹理</button>
+    </div>
+  </div>
+  <div class="drawer-group">
+    <h4>预览缩放（界面 DPI）</h4>
+    <div class="drawer-row">
+      <button type="button" class="dock-btn" data-zoom="1" aria-pressed="true">100%</button>
+      <button type="button" class="dock-btn" data-zoom="1.5" aria-pressed="false">150%</button>
+      <button type="button" class="dock-btn" data-zoom="2" aria-pressed="false">200%</button>
+    </div>
+    <div class="drawer-note">此处仅调整设置界面的 DPI 预览倍率；截图源图像分辨率仍按物理像素处理。</div>
+  </div>
+</div>
+
+<nav class="edge-dock" aria-label="原型快捷栏">
+  <a class="dock-link" href="../index.html">← 总览</a>
+  <a class="dock-link" href="../clipboard/index.html">G-04 历史</a>
+  <button type="button" class="dock-btn" id="drawerToggle" aria-expanded="false">背景 / 缩放</button>
+  <button type="button" class="dock-btn" id="resetBtn">重置</button>
+</nav>
+
+<script>
+(() => {
+  const captureKeyBtn = document.getElementById('captureKeyBtn');
+  const pinKeyBtn = document.getElementById('pinKeyBtn');
+  const simConflictBtn = document.getElementById('simConflictBtn');
+  const conflictBox = document.getElementById('conflictBox');
+  const conflictMsg = document.getElementById('conflictMsg');
+  const rebindBtn = document.getElementById('rebindBtn');
+  const cancelConflictBtn = document.getElementById('cancelConflictBtn');
+  const restoreDefaultKeysBtn = document.getElementById('restoreDefaultKeysBtn');
+  const undoBar = document.getElementById('undoBar');
+  const undoDefaultsBtn = document.getElementById('undoDefaultsBtn');
+  const matrixGrid = document.getElementById('matrixGrid');
+  const goIslandLink = document.getElementById('goIslandLink');
+  const toastEl = document.getElementById('toast');
+  const drawerToggle = document.getElementById('drawerToggle');
+  const dockDrawer = document.getElementById('dockDrawer');
+
+  const sw = {
+    island: document.getElementById('swIsland'),
+    history: document.getElementById('swHistory'),
+    noFileDrop: document.getElementById('swNoFileDrop'),
+    motion: document.getElementById('swMotion'),
+    demo: document.getElementById('swDemo')
+  };
+
+  const KNOWN_CONFLICTS = {
+    'Ctrl + Shift + S': '被浏览器“另存为 / 网页捕获”占用',
+    'Ctrl + Alt + A': '被即时通讯应用“快捷截图”占用',
+    'Ctrl + C': '属于系统基础复制快捷键，不可覆盖',
+    'Ctrl + V': '属于系统基础粘贴快捷键，不可覆盖'
+  };
+
+  let state = {
+    captureKey: 'Alt + A',
+    pinKey: 'F3',
+    island: true,
+    history: true,
+    noFileDrop: false,
+    motion: window.matchMedia && window.matchMedia('(prefers-reduced-motion: reduce)').matches,
+    demo: false
+  };
+
+  let recordingTarget = null; // 'capture' | 'pin' | null
+  let conflictTarget = null;
+  let undoSnapshot = null;
+  let zoom = 1;
+  let toastTimer = null;
+
+  function showToast(msg) {
+    toastEl.textContent = msg;
+    toastEl.classList.add('show');
+    clearTimeout(toastTimer);
+    toastTimer = setTimeout(() => toastEl.classList.remove('show'), 2600);
+  }
+
+  function renderUI() {
+    captureKeyBtn.textContent = recordingTarget === 'capture' ? '请按下组合键…' : state.captureKey;
+    pinKeyBtn.textContent = recordingTarget === 'pin' ? '请按下组合键…' : state.pinKey;
+    captureKeyBtn.classList.toggle('recording', recordingTarget === 'capture');
+    pinKeyBtn.classList.toggle('recording', recordingTarget === 'pin');
+
+    Object.keys(sw).forEach(k => sw[k].setAttribute('aria-checked', String(state[k])));
+    document.body.classList.toggle('reduced-motion', state.motion);
+
+    // Update G-06 link hash with clean enum only
+    const hashTag = state.demo ? '#demo-fallback' : (state.motion ? '#reduced' : '#from-preferences');
+    goIslandLink.setAttribute('href', '../island/index.html' + hashTag);
+
+    // Update live combination matrix
+    const rows = [
+      ['系统剪贴板复制 (Ctrl+V)', true, '始终可用（不受应用历史开关限制）', 'state-ok'],
+      ['桌面浮动贴图 (F3)', true, '始终可用（独立 ImageId 引用）', 'state-ok'],
+      ['Monolith 应用历史写入', state.history, state.history ? '开启写入' : '已关闭（不写入历史列表）', state.history ? 'state-ok' : 'state-off'],
+      ['灵动岛到达预览', state.island, state.island ? (state.motion ? '直接切换（无飞行）' : '弧线飞入展开') : '已关闭弹窗', state.island ? 'state-ok' : 'state-off'],
+      ['文件型拖放（仅收文件路径目标）', !state.noFileDrop, state.noFileDrop ? '已拦截（纯内存，不落地临时 PNG）' : '按需创建受管临时 PNG', state.noFileDrop ? 'state-block' : 'state-ok'],
+      ['玻璃取景与材质', !state.demo, state.demo ? '已停采 · 退回系统材质（录屏可见）' : '软件光学按需取景（无硬件承诺）', state.demo ? 'state-off' : 'state-ok']
+    ];
+    matrixGrid.innerHTML = rows.map(([label, , text, cls]) =>
+      `<div class="matrix-cell"><span>${label}</span><span class="${cls}">${text}</span></div>`
+    ).join('');
+  }
+
+  function beginRecord(target) {
+    conflictBox.classList.remove('open');
+    recordingTarget = target;
+    conflictTarget = target;
+    renderUI();
+    showToast(`正在录制“${target === 'capture' ? '框选截图' : '贴图到桌面'}”快捷键（Esc 取消，禁止 Win 键）`);
+  }
+
+  function applyCombo(target, combo) {
+    const otherKey = target === 'capture' ? state.pinKey : state.captureKey;
+    const otherName = target === 'capture' ? '贴图到桌面' : '框选截图';
+    let reason = KNOWN_CONFLICTS[combo] || null;
+    if (!reason && combo === otherKey) {
+      reason = `与本应用“${otherName}”快捷键重复`;
+    }
+
+    recordingTarget = null;
+    if (reason) {
+      conflictTarget = target;
+      const prevVal = target === 'capture' ? state.captureKey : state.pinKey;
+      conflictMsg.innerHTML = `<strong>快捷键冲突（${combo}）：</strong>${reason}。已保留原值 <strong>${prevVal}</strong>，请选择“换键”或“取消”。`;
+      conflictBox.classList.add('open');
+      renderUI();
+      showToast(`冲突拦截：${combo} 已被占用，原设置 ${prevVal} 已保留`);
+      return;
+    }
+
+    if (target === 'capture') state.captureKey = combo;
+    else state.pinKey = combo;
+    conflictBox.classList.remove('open');
+    undoBar.classList.remove('open');
+    renderUI();
+    showToast(`已更新快捷键：${combo}（演示控件内生效）`);
+  }
+
+  captureKeyBtn.addEventListener('click', () => beginRecord('capture'));
+  pinKeyBtn.addEventListener('click', () => beginRecord('pin'));
+
+  simConflictBtn.addEventListener('click', () => {
+    recordingTarget = 'capture';
+    applyCombo('capture', 'Ctrl + Shift + S');
+  });
+
+  rebindBtn.addEventListener('click', () => beginRecord(conflictTarget || 'capture'));
+  cancelConflictBtn.addEventListener('click', () => {
+    const kept = (conflictTarget === 'pin') ? state.pinKey : state.captureKey;
+    conflictBox.classList.remove('open');
+    recordingTarget = null;
+    renderUI();
+    showToast(`已取消更改，保留原快捷键 ${kept}`);
+  });
+
+  restoreDefaultKeysBtn.addEventListener('click', () => {
+    undoSnapshot = { captureKey: state.captureKey, pinKey: state.pinKey };
+    state.captureKey = 'Alt + A';
+    state.pinKey = 'F3';
+    recordingTarget = null;
+    conflictBox.classList.remove('open');
+    undoBar.classList.add('open');
+    renderUI();
+    showToast('已恢复默认快捷键，可点击“撤销恢复”回到之前的值');
+  });
+
+  undoDefaultsBtn.addEventListener('click', () => {
+    if (!undoSnapshot) return;
+    state.captureKey = undoSnapshot.captureKey;
+    state.pinKey = undoSnapshot.pinKey;
+    undoSnapshot = null;
+    undoBar.classList.remove('open');
+    renderUI();
+    showToast(`已撤销恢复：还原为 ${state.captureKey} / ${state.pinKey}`);
+  });
+
+  // Keyboard recording inside control ONLY (never captures Win/Meta key!)
+  window.addEventListener('keydown', (e) => {
+    if (!recordingTarget) {
+      if (e.key === 'Escape' && conflictBox.classList.contains('open')) {
+        cancelConflictBtn.click();
+      }
+      return;
+    }
+    e.preventDefault();
+    e.stopPropagation();
+
+    if (e.key === 'Escape') {
+      const kept = recordingTarget === 'capture' ? state.captureKey : state.pinKey;
+      recordingTarget = null;
+      renderUI();
+      showToast(`Esc：已取消录制，保留原值 ${kept}`);
+      return;
+    }
+
+    // Explicitly reject Windows / Meta key!
+    if (e.key === 'Meta' || e.metaKey) {
+      const kept = recordingTarget === 'capture' ? state.captureKey : state.pinKey;
+      recordingTarget = null;
+      conflictMsg.innerHTML = `<strong>不支持系统 Win 键：</strong>Monolith 不捕获或接管 Windows 系统键。已保留原值 <strong>${kept}</strong>。`;
+      conflictBox.classList.add('open');
+      renderUI();
+      showToast('已拒绝 Win 键组合，原快捷键保持不变');
+      return;
+    }
+
+    if (['Control', 'Shift', 'Alt'].includes(e.key)) return;
+
+    const parts = [];
+    if (e.ctrlKey) parts.push('Ctrl');
+    if (e.altKey) parts.push('Alt');
+    if (e.shiftKey) parts.push('Shift');
+    let keyName = e.key.length === 1 ? e.key.toUpperCase() : e.key;
+    if (/^F\d+$/.test(keyName)) {
+      parts.push(keyName);
+    } else if (parts.length > 0) {
+      parts.push(keyName);
+    } else {
+      showToast('请结合 Ctrl / Alt / Shift 或使用功能键 (F1–F12)');
+      return;
+    }
+    applyCombo(recordingTarget, parts.join(' + '));
+  });
+
+  // Independent toggles
+  Object.entries(sw).forEach(([k, btn]) => {
+    btn.addEventListener('click', () => {
+      state[k] = !state[k];
+      renderUI();
+      const msgs = {
+        island: state.island ? '截图入岛预览已开启' : '截图入岛预览已关闭（复制仍可用）',
+        history: state.history ? '已开启 Monolith 应用历史记录' : '已关闭应用历史：仍可复制与贴图，不影响系统剪贴板',
+        noFileDrop: state.noFileDrop ? '纯内存模式已开启：禁止生成临时 PNG 拖放到文件型目标' : '已允许按需创建受管临时 PNG 拖放',
+        motion: state.motion ? '已开启降低动态效果' : '已恢复弹簧与飞入动效',
+        demo: state.demo ? '演示模式已开启：关闭实时玻璃取景并退回系统材质' : '已恢复软件光学按需取景'
+      };
+      showToast(msgs[k]);
+    });
+  });
+
+  // Combo presets
+  document.querySelectorAll('[data-combo]').forEach(btn => {
+    btn.addEventListener('click', () => {
+      const c = btn.dataset.combo;
+      if (c === 'no-history') {
+        state.history = false;
+        state.island = true;
+        state.noFileDrop = false;
+        showToast('组合示例：关闭历史后，系统剪贴板复制、灵动岛预览与桌面贴图依然全部可用');
+      } else if (c === 'memory-only') {
+        state.history = false;
+        state.noFileDrop = true;
+        showToast('组合示例：纯内存敏感模式已启用，无法拖放到只接收文件路径的目标');
+      } else if (c === 'presentation') {
+        state.demo = true;
+        showToast('组合示例：演示模式已关闭实时取景，退回系统材质防止录屏隐藏');
+      }
+      renderUI();
+    });
+  });
+
+  document.getElementById('testFileDropBtn').addEventListener('click', () => {
+    if (state.noFileDrop) {
+      showToast('已拦截文件型拖放：当前处于“限制文件型拖放”纯内存模式，请改用 Ctrl+V 粘贴');
+    } else {
+      showToast('演示允许：已按需创建受管临时 PNG 供文件型目标接收（拖放后按生命周期清理）');
+    }
+  });
+
+  // Sidebar dummy buttons give honest feedback (zero fake buttons!)
+  document.querySelectorAll('.nav-item[data-nav]').forEach(btn => {
+    btn.addEventListener('click', () => {
+      if (btn.dataset.nav === 'privacy') {
+        showToast('当前位于“截图与隐私”完整演示页');
+      } else {
+        showToast(`“${btn.textContent}”分区保持现有设置结构，本页重点演示“截图与隐私”`);
+      }
+    });
+  });
+
+  // Drawer controls
+  drawerToggle.addEventListener('click', () => {
+    const open = dockDrawer.classList.toggle('open');
+    drawerToggle.setAttribute('aria-expanded', String(open));
+  });
+  document.querySelectorAll('[data-bg-btn]').forEach(btn => {
+    btn.addEventListener('click', () => {
+      document.body.dataset.bg = btn.dataset.bgBtn;
+      document.querySelectorAll('[data-bg-btn]').forEach(b => b.setAttribute('aria-pressed', String(b === btn)));
+      showToast(`背景已切换：${btn.textContent}`);
+    });
+  });
+  document.querySelectorAll('[data-zoom]').forEach(btn => {
+    btn.addEventListener('click', () => {
+      zoom = parseFloat(btn.dataset.zoom);
+      document.documentElement.style.setProperty('--zoom', String(zoom));
+      document.querySelectorAll('[data-zoom]').forEach(b => b.setAttribute('aria-pressed', String(b === btn)));
+      showToast(`预览缩放：${Math.round(zoom * 100)}%`);
+    });
+  });
+  document.getElementById('resetBtn').addEventListener('click', () => {
+    zoom = 1;
+    document.documentElement.style.setProperty('--zoom', '1');
+    document.body.dataset.bg = 'dark';
+    state = { captureKey: 'Alt + A', pinKey: 'F3', island: true, history: true, noFileDrop: false, motion: false, demo: false };
+    recordingTarget = null;
+    undoSnapshot = null;
+    conflictBox.classList.remove('open');
+    undoBar.classList.remove('open');
+    document.querySelectorAll('[data-bg-btn]').forEach(b => b.setAttribute('aria-pressed', String(b.dataset.bgBtn === 'dark')));
+    document.querySelectorAll('[data-zoom]').forEach(b => b.setAttribute('aria-pressed', String(b.dataset.zoom === '1')));
+    renderUI();
+    showToast('已重置所有截图偏好与隐私开关');
+  });
+
+  renderUI();
+})();
+</script>
+</body>
+</html>

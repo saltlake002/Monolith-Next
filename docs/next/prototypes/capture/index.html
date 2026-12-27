@@ -1,0 +1,1197 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>G-01 截图选区与液态玻璃工具条 · Monolith Next 原型</title>
+<style>
+:root{
+  --ink:#ffffff;
+  --ink-dim:rgba(255,255,255,0.70);
+  --ink-faint:rgba(255,255,255,0.46);
+  --live:#34d399;
+  --warn:#fbbf24;
+  --danger:#fb7185;
+  --accent:#38bdf8;
+  --r-outer:36px;
+  --r-inner:20px;
+  --zoom:1;
+  --dur:220ms;
+}
+*{box-sizing:border-box}
+html,body{margin:0;padding:0;height:100%;overflow:hidden;font:13.5px/1.45 "Segoe UI Variable Text","Segoe UI","Microsoft YaHei UI",system-ui,sans-serif;color:var(--ink);user-select:none;-webkit-font-smoothing:antialiased}
+body.reduced-motion,body.reduced-motion *{transition-duration:1ms !important;animation-duration:1ms !important}
+
+/* Three switchable backgrounds */
+body[data-bg="dark"]{background:radial-gradient(1200px 760px at 18% 12%,#1b2640 0%,#0b1020 52%,#060811 100%)}
+body[data-bg="light"]{background:linear-gradient(145deg,#eef4ff 0%,#f7f9fc 48%,#fff5e6 100%);color:#0f172a}
+body[data-bg="dense"]{
+  background-color:#131b26;
+  background-image:
+    repeating-linear-gradient(45deg,rgba(56,189,248,0.16) 0 8px,rgba(244,63,94,0.12) 8px 16px,rgba(250,204,21,0.12) 16px 24px,rgba(52,211,153,0.14) 24px 32px),
+    repeating-linear-gradient(-45deg,rgba(255,255,255,0.08) 0 2px,transparent 2px 12px);
+}
+
+/* Main viewport */
+.viewport{position:relative;width:100vw;height:100vh;overflow:hidden;display:flex;align-items:center;justify-content:center}
+
+/* Scalable stage container: preview zoom simulates OS DPI scaling */
+.stage-scaler{
+  position:relative;
+  width:1160px;height:680px;
+  transform:scale(var(--zoom));
+  transform-origin:center center;
+  transition:transform var(--dur) cubic-bezier(.22,1,.36,1);
+  border-radius:20px;
+  overflow:hidden;
+  box-shadow:0 24px 70px rgba(0,0,0,0.45),0 0 0 1px rgba(255,255,255,0.14);
+}
+body[data-bg="light"] .stage-scaler{box-shadow:0 24px 64px rgba(15,23,42,0.18),0 0 0 1px rgba(15,23,42,0.12)}
+
+/* Cross-screen seam indicator (only visible in cross-screen preset) */
+.screen-seam{
+  position:absolute;top:0;bottom:0;left:580px;width:2px;pointer-events:none;z-index:8;
+  background:repeating-linear-gradient(to bottom,rgba(56,189,248,0.85) 0 8px,transparent 8px 14px);
+  display:none;
+}
+.stage-scaler.cross-screen .screen-seam{display:block}
+.seam-tag{
+  position:absolute;top:10px;padding:3px 9px;border-radius:999px;font-size:11px;font-weight:600;
+  background:rgba(4,7,12,0.84);color:#e2e8f0;border:1px solid rgba(255,255,255,0.18);pointer-events:none;z-index:9;display:none;
+}
+.stage-scaler.cross-screen .seam-tag{display:block}
+.seam-tag.left{left:14px}
+.seam-tag.right{left:594px}
+
+/* Shared fictional desktop scene (crisp vector + HTML, zero white fog) */
+.desktop-scene{position:absolute;inset:0;overflow:hidden}
+body[data-bg="dark"] .desktop-scene{background:linear-gradient(155deg,#111a2e 0%,#0b1120 60%,#131826 100%)}
+body[data-bg="light"] .desktop-scene{background:linear-gradient(150deg,#f8fafc 0%,#eef2f8 60%,#fef9ee 100%)}
+body[data-bg="dense"] .desktop-scene{
+  background-color:#151d2a;
+  background-image:
+    radial-gradient(circle at 20% 25%,rgba(56,189,248,0.22),transparent 42%),
+    radial-gradient(circle at 82% 76%,rgba(244,114,182,0.20),transparent 42%),
+    repeating-linear-gradient(90deg,rgba(255,255,255,0.06) 0 1px,transparent 1px 18px),
+    repeating-linear-gradient(0deg,rgba(255,255,255,0.06) 0 1px,transparent 1px 18px);
+}
+
+/* Synthetic desktop windows */
+.mock-win{
+  position:absolute;border-radius:16px;overflow:hidden;
+  border:1px solid rgba(255,255,255,0.14);
+  background:rgba(15,23,38,0.92);
+  color:#f1f5f9;
+  box-shadow:0 16px 38px rgba(0,0,0,0.34);
+}
+body[data-bg="light"] .mock-win{
+  background:#ffffff;color:#0f172a;border-color:rgba(15,23,42,0.12);
+  box-shadow:0 14px 36px rgba(15,23,42,0.10);
+}
+body[data-bg="dense"] .mock-win{background:rgba(16,22,34,0.94)}
+.mock-titlebar{
+  height:36px;padding:0 14px;display:flex;align-items:center;gap:8px;
+  border-bottom:1px solid rgba(255,255,255,0.08);font-size:12px;font-weight:600;
+}
+body[data-bg="light"] .mock-titlebar{border-bottom-color:rgba(15,23,42,0.08);background:#f8fafc}
+.dot{width:9px;height:9px;border-radius:50%;display:inline-block}
+.dot.r{background:#fb7185}.dot.y{background:#fbbf24}.dot.g{background:#34d399}
+.mock-body{padding:14px 16px}
+.code-line{font:12px/1.65 ui-monospace,SFMono-Regular,Consolas,monospace;opacity:0.9;white-space:nowrap}
+.kw{color:#38bdf8}.str{color:#34d399}.num{color:#fbbf24}.cm{opacity:0.55}
+body[data-bg="light"] .kw{color:#0369a1}
+body[data-bg="light"] .str{color:#047857}
+body[data-bg="light"] .num{color:#b45309}
+
+.win-editor{left:28px;top:52px;width:470px;height:390px}
+.win-review{left:526px;top:64px;width:596px;height:470px}
+.win-chat{left:46px;top:468px;width:452px;height:180px}
+
+.metric-row{display:grid;grid-template-columns:repeat(3,1fr);gap:10px;margin:10px 0 14px}
+.metric-box{
+  padding:11px 12px;border-radius:12px;background:rgba(255,255,255,0.05);
+  border:1px solid rgba(255,255,255,0.08);
+}
+body[data-bg="light"] .metric-box{background:#f1f5f9;border-color:rgba(15,23,42,0.08)}
+.metric-box .k{font-size:11px;opacity:0.68}
+.metric-box .v{font-size:20px;font-weight:700;margin-top:2px;font-variant-numeric:tabular-nums}
+.metric-box .v.live{color:#34d399}
+body[data-bg="light"] .metric-box .v.live{color:#059669}
+
+.secret-card{
+  margin-top:12px;padding:11px 13px;border-radius:12px;
+  background:rgba(251,113,133,0.10);border:1px dashed rgba(251,113,133,0.45);
+  display:flex;align-items:center;justify-content:space-between;gap:10px;
+}
+body[data-bg="light"] .secret-card{background:#fff1f2;border-color:#fda4af}
+.secret-code{font:600 13px/1.4 ui-monospace,Consolas,monospace;letter-spacing:.03em}
+.badge-demo{
+  font-size:10.5px;padding:2px 7px;border-radius:999px;font-weight:600;
+  background:rgba(56,189,248,0.18);color:#38bdf8;
+}
+body[data-bg="light"] .badge-demo{background:#e0f2fe;color:#0369a1}
+
+/* Selection dim overlay built from 4 crisp surrounding masks so interior stays 100% pure pixels */
+.capture-layer{position:absolute;inset:0;z-index:12;cursor:crosshair}
+.dim-mask{position:absolute;background:rgba(4,7,14,0.56);pointer-events:none;transition:background var(--dur) ease}
+body[data-bg="light"] .dim-mask{background:rgba(15,23,42,0.42)}
+
+/* Selection box */
+.sel-box{
+  position:absolute;z-index:14;pointer-events:auto;
+  border:1.5px solid rgba(255,255,255,0.95);
+  box-shadow:0 0 0 1px rgba(0,0,0,0.45),0 0 22px rgba(56,189,248,0.28);
+  display:none;
+}
+.sel-box.active{display:block}
+.sel-box.tool-select{cursor:move}
+.sel-box.tool-draw{cursor:crosshair}
+.sel-box.tool-text{cursor:text}
+
+/* 8 Resize handles */
+.handle{
+  position:absolute;width:12px;height:12px;border-radius:50%;
+  background:linear-gradient(180deg,#ffffff,#d8e6f8);
+  border:1.5px solid rgba(6,10,18,0.75);
+  box-shadow:0 2px 6px rgba(0,0,0,0.45);
+  z-index:18;
+}
+.handle[data-dir="nw"]{top:-6px;left:-6px;cursor:nwse-resize}
+.handle[data-dir="ne"]{top:-6px;right:-6px;cursor:nesw-resize}
+.handle[data-dir="sw"]{bottom:-6px;left:-6px;cursor:nesw-resize}
+.handle[data-dir="se"]{bottom:-6px;right:-6px;cursor:nwse-resize}
+.handle[data-dir="n"]{top:-6px;left:50%;margin-left:-6px;cursor:ns-resize}
+.handle[data-dir="s"]{bottom:-6px;left:50%;margin-left:-6px;cursor:ns-resize}
+.handle[data-dir="w"]{left:-6px;top:50%;margin-top:-6px;cursor:ew-resize}
+.handle[data-dir="e"]{right:-6px;top:50%;margin-top:-6px;cursor:ew-resize}
+
+/* Source pixel readout chip */
+.size-chip{
+  position:absolute;z-index:19;pointer-events:none;
+  padding:4px 10px;border-radius:10px;font-size:11.5px;font-weight:600;
+  font-variant-numeric:tabular-nums;white-space:nowrap;
+  color:#fff;text-shadow:0 1px 2px rgba(0,0,0,0.45);
+  background:linear-gradient(180deg,rgba(4,6,11,0.92),rgba(14,18,28,0.72));
+  border:1px solid rgba(255,255,255,0.22);
+  box-shadow:0 8px 20px rgba(0,0,0,0.36);
+  backdrop-filter:blur(12px) saturate(140%);
+  display:none;
+}
+.size-chip.visible{display:flex;align-items:center;gap:6px}
+.size-chip .muted{color:rgba(255,255,255,0.65);font-weight:500}
+
+/* Annotation SVG layer clipped cleanly to selection */
+.anno-svg{position:absolute;inset:0;width:100%;height:100%;pointer-events:none;z-index:15;overflow:visible}
+
+/* Inline text annotation editor */
+.text-editor{
+  position:absolute;z-index:25;display:none;
+  min-width:140px;max-width:300px;
+  background:rgba(4,7,14,0.92);
+  border:1.5px solid #38bdf8;
+  border-radius:10px;padding:4px 8px;
+  box-shadow:0 10px 28px rgba(0,0,0,0.48);
+}
+.text-editor.open{display:flex;align-items:center;gap:6px}
+.text-editor input{
+  background:transparent;border:0;outline:0;color:#fff;font:600 13px/1.35 "Segoe UI","Microsoft YaHei UI",sans-serif;width:168px;
+}
+.text-editor button{
+  border:0;border-radius:6px;padding:3px 7px;font-size:11.5px;font-weight:600;cursor:pointer;
+  background:rgba(56,189,248,0.25);color:#e0f2fe;
+}
+.text-editor button:hover{background:rgba(56,189,248,0.42)}
+
+/* Obsidian-to-Liquid-Glass Capture Toolbar (height 46px -> outer R=23px, pad=5px -> inner R=18px) */
+.glass-toolbar{
+  position:absolute;z-index:24;display:none;
+  height:46px;padding:5px 7px;border-radius:23px;
+  align-items:center;gap:4px;
+  background:linear-gradient(180deg,rgba(4,6,11,0.94) 0%,rgba(12,16,26,0.74) 55%,rgba(22,28,42,0.50) 100%);
+  border:1px solid rgba(255,255,255,0.22);
+  box-shadow:
+    0 14px 34px rgba(0,0,0,0.46),
+    inset 0 1px 0 rgba(255,255,255,0.26),
+    inset 0 -1px 0 rgba(56,189,248,0.22);
+  backdrop-filter:blur(18px) saturate(165%);
+  transition:left 120ms cubic-bezier(.22,1,.36,1),top 120ms cubic-bezier(.22,1,.36,1);
+}
+.glass-toolbar.visible{display:flex}
+.tb-group{display:flex;align-items:center;gap:3px}
+.tb-sep{width:1px;height:20px;background:rgba(255,255,255,0.15);margin:0 3px}
+.tb-btn{
+  position:relative;height:36px;min-width:36px;padding:0 9px;border-radius:18px;
+  border:1px solid transparent;background:transparent;color:#fff;
+  display:inline-flex;align-items:center;justify-content:center;gap:5px;
+  font:600 12px/1 "Segoe UI","Microsoft YaHei UI",sans-serif;cursor:pointer;
+  text-shadow:0 1px 2px rgba(0,0,0,0.42);
+  transition:background 130ms ease,border-color 130ms ease,transform 90ms ease;
+}
+.tb-btn svg{width:16px;height:16px;flex:none}
+.tb-btn:hover:not(:disabled){background:rgba(255,255,255,0.12);border-color:rgba(255,255,255,0.16)}
+.tb-btn:active:not(:disabled){transform:scale(0.96)}
+.tb-btn:focus-visible{outline:2px solid #38bdf8;outline-offset:2px}
+.tb-btn[aria-pressed="true"]{
+  background:linear-gradient(180deg,rgba(56,189,248,0.34),rgba(56,189,248,0.16));
+  border-color:rgba(125,211,252,0.58);color:#fff;
+  box-shadow:inset 0 1px 0 rgba(255,255,255,0.25);
+}
+.tb-btn.primary{
+  background:linear-gradient(180deg,rgba(52,211,153,0.92),rgba(16,185,129,0.82));
+  color:#032017;text-shadow:none;padding:0 13px;
+  border-color:rgba(167,243,208,0.65);
+}
+.tb-btn.primary:hover:not(:disabled){filter:brightness(1.06)}
+.tb-btn.secondary-act{
+  background:rgba(255,255,255,0.11);border-color:rgba(255,255,255,0.20);padding:0 11px;
+}
+.tb-btn:disabled{opacity:0.36;cursor:not-allowed}
+
+/* Narrow selection collapses secondary tools into overflow menu */
+.glass-toolbar.compact .tb-secondary{display:none}
+.tb-more-wrap{position:relative;display:none}
+.glass-toolbar.compact .tb-more-wrap{display:inline-flex}
+.tb-popover{
+  position:absolute;bottom:52px;left:0;min-width:178px;padding:6px;border-radius:16px;
+  background:linear-gradient(180deg,rgba(4,6,11,0.95),rgba(16,22,34,0.88));
+  border:1px solid rgba(255,255,255,0.22);
+  box-shadow:0 16px 38px rgba(0,0,0,0.52);
+  backdrop-filter:blur(16px);
+  display:none;flex-direction:column;gap:3px;z-index:30;
+}
+.tb-popover.open{display:flex}
+.tb-popover .tb-btn{width:100%;justify-content:flex-start;border-radius:11px;height:34px;padding:0 10px}
+
+/* Commit result glass sheet (shows merged redacted sample + links to G-02 / G-03) */
+.commit-sheet{
+  position:absolute;top:20px;right:20px;z-index:35;width:338px;
+  padding:16px;border-radius:26px;
+  background:linear-gradient(180deg,rgba(3,5,10,0.96) 0%,rgba(12,17,28,0.84) 55%,rgba(24,31,46,0.68) 100%);
+  border:1px solid rgba(255,255,255,0.22);
+  box-shadow:0 22px 54px rgba(0,0,0,0.54),inset 0 1px 0 rgba(255,255,255,0.26);
+  backdrop-filter:blur(22px) saturate(160%);
+  color:#fff;
+  display:none;
+}
+.commit-sheet.open{display:block;animation:sheetIn 220ms cubic-bezier(.22,1,.36,1)}
+@keyframes sheetIn{from{opacity:0;transform:translateY(-10px) scale(0.96)}to{opacity:1;transform:none}}
+.commit-head{display:flex;align-items:center;justify-content:space-between;gap:8px;margin-bottom:10px}
+.commit-title{display:flex;align-items:center;gap:8px;font-weight:600;font-size:14px}
+.orb-live{width:9px;height:9px;border-radius:50%;background:#34d399;box-shadow:0 0 10px rgba(52,211,153,0.7)}
+.merged-preview{
+  position:relative;border-radius:14px;overflow:hidden;border:1px solid rgba(255,255,255,0.18);
+  background:#0c1322;margin-bottom:10px;
+}
+.merged-preview svg{display:block;width:100%;height:auto}
+.commit-meta{font-size:12px;color:var(--ink-dim);margin-bottom:12px;line-height:1.5}
+.commit-actions{display:flex;gap:8px;flex-wrap:wrap}
+.pill-link,.pill-btn{
+  display:inline-flex;align-items:center;justify-content:center;gap:6px;
+  height:34px;padding:0 13px;border-radius:17px;font-size:12.5px;font-weight:600;
+  text-decoration:none;cursor:pointer;border:1px solid rgba(255,255,255,0.20);
+  background:rgba(255,255,255,0.10);color:#fff;
+}
+.pill-link.primary,.pill-btn.primary{
+  background:linear-gradient(180deg,#34d399,#10b981);color:#042117;border-color:rgba(167,243,208,0.6);
+}
+.pill-link:hover,.pill-btn:hover{filter:brightness(1.08)}
+.pill-link:focus-visible,.pill-btn:focus-visible{outline:2px solid #38bdf8;outline-offset:2px}
+
+/* Edge-collapsed floating control dock (keeps main canvas uncluttered) */
+.edge-dock{
+  position:fixed;bottom:14px;left:50%;transform:translateX(-50%);z-index:60;
+  display:flex;align-items:center;gap:6px;padding:6px 10px;border-radius:24px;
+  background:linear-gradient(180deg,rgba(4,6,11,0.92),rgba(14,19,30,0.78));
+  border:1px solid rgba(255,255,255,0.20);
+  box-shadow:0 14px 36px rgba(0,0,0,0.45),inset 0 1px 0 rgba(255,255,255,0.22);
+  backdrop-filter:blur(18px);
+  color:#fff;font-size:12px;max-width:calc(100vw - 24px);
+}
+.dock-btn,.dock-link{
+  height:30px;padding:0 10px;border-radius:15px;border:1px solid rgba(255,255,255,0.14);
+  background:rgba(255,255,255,0.07);color:#fff;font:500 12px/1 "Segoe UI","Microsoft YaHei UI",sans-serif;
+  display:inline-flex;align-items:center;gap:5px;cursor:pointer;text-decoration:none;white-space:nowrap;
+}
+.dock-btn:hover,.dock-link:hover{background:rgba(255,255,255,0.16)}
+.dock-btn[aria-pressed="true"]{background:rgba(56,189,248,0.28);border-color:rgba(125,211,252,0.58);color:#e0f2fe}
+.dock-btn:focus-visible,.dock-link:focus-visible{outline:2px solid #38bdf8;outline-offset:2px}
+.dock-sep{width:1px;height:18px;background:rgba(255,255,255,0.16);flex:none}
+.dock-drawer{
+  position:fixed;bottom:58px;left:50%;transform:translateX(-50%);z-index:59;
+  width:min(860px,calc(100vw - 28px));padding:14px 16px;border-radius:22px;
+  background:linear-gradient(180deg,rgba(4,6,11,0.95),rgba(15,21,34,0.88));
+  border:1px solid rgba(255,255,255,0.22);
+  box-shadow:0 20px 50px rgba(0,0,0,0.55);
+  backdrop-filter:blur(22px);
+  color:#fff;display:none;
+}
+.dock-drawer.open{display:grid;grid-template-columns:repeat(auto-fit,minmax(220px,1fr));gap:12px}
+.drawer-group h4{margin:0 0 7px;font-size:11.5px;color:var(--ink-dim);font-weight:600;letter-spacing:.03em}
+.drawer-row{display:flex;flex-wrap:wrap;gap:6px;align-items:center}
+.scale-note{font-size:11px;color:var(--ink-dim);margin-top:6px;line-height:1.45}
+
+/* Live feedback toast */
+.live-toast{
+  position:fixed;top:14px;left:50%;transform:translateX(-50%);z-index:70;
+  padding:7px 14px;border-radius:999px;font-size:12.5px;font-weight:600;
+  color:#fff;background:rgba(4,7,14,0.90);border:1px solid rgba(255,255,255,0.22);
+  box-shadow:0 10px 26px rgba(0,0,0,0.4);backdrop-filter:blur(14px);
+  opacity:0;pointer-events:none;transition:opacity 160ms ease,transform 160ms ease;
+}
+.live-toast.show{opacity:1}
+.kbd{
+  display:inline-block;padding:1px 5px;border-radius:5px;font:600 11px/1.3 ui-monospace,Consolas,monospace;
+  background:rgba(255,255,255,0.14);border:1px solid rgba(255,255,255,0.18);color:#f8fafc;
+}
+</style>
+</head>
+<body data-bg="dark">
+<div class="live-toast" id="toast" role="status" aria-live="polite"></div>
+
+<main class="viewport" aria-label="G-01 截图选区与标注演示画布">
+  <div class="stage-scaler" id="stage">
+    <div class="screen-seam" aria-hidden="true"></div>
+    <div class="seam-tag left">主屏 100% · 坐标 (0, 0)</div>
+    <div class="seam-tag right">副屏 150% · 虚拟坐标 (1920, 0)</div>
+
+    <!-- Shared Fictional Scene: 星澜工作室 · Release 2.4 -->
+    <div class="desktop-scene" id="scene" aria-hidden="true">
+      <div class="mock-win win-editor">
+        <div class="mock-titlebar">
+          <span class="dot r"></span><span class="dot y"></span><span class="dot g"></span>
+          <span>release-notes.md · 星澜工作室</span>
+          <span class="badge-demo" style="margin-left:auto">虚构演示</span>
+        </div>
+        <div class="mock-body">
+          <div class="code-line"><span class="cm"># Monolith Next · Release 2.4 验收草稿</span></div>
+          <div class="code-line"><span class="kw">const</span> glassProfile = <span class="str">"obsidian-to-liquid"</span>;</div>
+          <div class="code-line"><span class="kw">const</span> outerRadius = <span class="num">36</span>; <span class="cm">// DIP, inner = 20</span></div>
+          <div class="code-line"><span class="kw">const</span> hoverPeekMs = <span class="num">190</span>;</div>
+          <div class="code-line"><span class="kw">const</span> leaveHideMs = <span class="num">240</span>;</div>
+          <div class="code-line" style="margin-top:8px"><span class="cm">// 截图管线：仅提交已合并实色遮盖成品</span></div>
+          <div class="code-line"><span class="kw">function</span> commitShot(selection, annotations) {</div>
+          <div class="code-line">&nbsp;&nbsp;<span class="kw">return</span> flattenOpaqueRedactions(selection, annotations);</div>
+          <div class="code-line">}</div>
+          <div class="code-line" style="margin-top:10px"><span class="cm">// 快捷键提示：Space 平移 · 方向键微调 · Esc 分层取消</span></div>
+        </div>
+      </div>
+
+      <div class="mock-win win-review">
+        <div class="mock-titlebar">
+          <span class="dot r"></span><span class="dot y"></span><span class="dot g"></span>
+          <span>Q4 视觉与性能评审 · 桌面玻璃基准</span>
+          <span class="badge-demo" style="margin-left:auto">统一场景 SC-01</span>
+        </div>
+        <div class="mock-body">
+          <div style="font-size:15px;font-weight:700;margin-bottom:4px">液态玻璃渲染对比（软件参考路径）</div>
+          <div style="font-size:12px;opacity:.72">420×428 控制中心面板 · 100% 物理像素对照</div>
+          <div class="metric-row">
+            <div class="metric-box"><div class="k">动态 p50 耗时</div><div class="v live">13.9 ms</div></div>
+            <div class="metric-box"><div class="k">目标合成帧率</div><div class="v">60 FPS</div></div>
+            <div class="metric-box"><div class="k">内存预算上限</div><div class="v">192 MiB</div></div>
+          </div>
+          <!-- Crisp SVG mini performance chart -->
+          <svg viewBox="0 0 540 120" width="100%" height="120" style="display:block;border-radius:12px;background:rgba(15,23,42,0.28);border:1px solid rgba(148,163,184,0.22)">
+            <defs>
+              <linearGradient id="chartArea" x1="0" y1="0" x2="0" y2="1">
+                <stop offset="0%" stop-color="#34d399" stop-opacity="0.38"/>
+                <stop offset="100%" stop-color="#34d399" stop-opacity="0.02"/>
+              </linearGradient>
+            </defs>
+            <g stroke="rgba(148,163,184,0.18)" stroke-width="1">
+              <line x1="20" y1="30" x2="520" y2="30"/><line x1="20" y1="60" x2="520" y2="60"/><line x1="20" y1="90" x2="520" y2="90"/>
+            </g>
+            <path d="M24 88 L110 76 L195 62 L280 54 L365 38 L450 32 L516 26 L516 108 L24 108 Z" fill="url(#chartArea)"/>
+            <polyline fill="none" stroke="#34d399" stroke-width="2.5" stroke-linecap="round" stroke-linejoin="round" points="24,88 110,76 195,62 280,54 365,38 450,32 516,26"/>
+            <circle cx="516" cy="26" r="4.5" fill="#ffffff" stroke="#34d399" stroke-width="2.5"/>
+            <text x="28" y="21" fill="#94a3b8" font-size="11" font-weight="600">帧耗时下降趋势（优化前 20.3ms → 优化后 13.9ms）</text>
+          </svg>
+
+          <div class="secret-card">
+            <div>
+              <div style="font-size:11px;opacity:.75">敏感测试区（发图前请使用“实色遮盖”）</div>
+              <div class="secret-code">内部凭证: MLT-9842-K7X9 · 联系分机: 8824-09</div>
+            </div>
+            <span style="font-size:11px;padding:3px 8px;border-radius:8px;background:rgba(251,113,133,0.22);color:#fb7185;font-weight:600">需完全遮盖</span>
+          </div>
+
+          <div style="margin-top:12px;display:flex;justify-content:space-between;font-size:12px;opacity:.78">
+            <span>评审结论：底部弧形聚光与白底文字对比度通过</span>
+            <span>修订号 #2026.12.28</span>
+          </div>
+        </div>
+      </div>
+
+      <div class="mock-win win-chat">
+        <div class="mock-titlebar">
+          <span class="dot r"></span><span class="dot y"></span><span class="dot g"></span>
+          <span>设计讨论群 · 等待粘贴截图</span>
+        </div>
+        <div class="mock-body" style="font-size:12.5px;line-height:1.65">
+          <div><strong>林澈：</strong>把右下角的性能卡片截一下，注意把里面的测试凭证完全遮盖掉。</div>
+          <div style="margin-top:6px;opacity:.75"><strong>提示：</strong>直接在本画布拖拽框选，或点底部预设按钮体验右下角翻转、极窄折叠与跨屏选区。</div>
+        </div>
+      </div>
+    </div>
+
+    <!-- Interactive Capture Overlay -->
+    <div class="capture-layer" id="captureLayer" tabindex="0" aria-label="截图交互区：拖拽框选，按 Space 平移，方向键微调，Enter 模拟复制，Esc 分层取消">
+      <div class="dim-mask" id="dimTop"></div>
+      <div class="dim-mask" id="dimBottom"></div>
+      <div class="dim-mask" id="dimLeft"></div>
+      <div class="dim-mask" id="dimRight"></div>
+
+      <svg class="anno-svg" id="annoSvg"></svg>
+
+      <div class="sel-box tool-select" id="selBox" role="region" aria-label="当前选区">
+        <div class="handle" data-dir="nw" title="缩放左上角"></div>
+        <div class="handle" data-dir="ne" title="缩放右上角"></div>
+        <div class="handle" data-dir="sw" title="缩放左下角"></div>
+        <div class="handle" data-dir="se" title="缩放右下角"></div>
+        <div class="handle" data-dir="n" title="调整上边缘"></div>
+        <div class="handle" data-dir="s" title="调整下边缘"></div>
+        <div class="handle" data-dir="w" title="调整左边缘"></div>
+        <div class="handle" data-dir="e" title="调整右边缘"></div>
+      </div>
+
+      <div class="size-chip" id="sizeChip"></div>
+
+      <!-- Inline Text Annotation Editor -->
+      <div class="text-editor" id="textEditor" role="dialog" aria-label="输入文字标注">
+        <input id="textInput" type="text" placeholder="输入标注文字，Enter 提交..." aria-label="标注文字内容">
+        <button type="button" id="textCommitBtn">确定</button>
+      </div>
+
+      <!-- Liquid Glass Floating Capture Toolbar -->
+      <div class="glass-toolbar" id="toolbar" role="toolbar" aria-label="截图液态玻璃工具条">
+        <div class="tb-group tb-secondary">
+          <button type="button" class="tb-btn" data-tool="select" aria-pressed="true" aria-label="选区调整工具" title="选区与移动">
+            <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="M5 3l14 9-7 1.5L9 21 5 3z"/></svg>
+          </button>
+          <button type="button" class="tb-btn" data-tool="rect" aria-pressed="false" aria-label="矩形标注" title="矩形标注">
+            <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><rect x="4" y="5" width="16" height="14" rx="2"/></svg>
+          </button>
+          <button type="button" class="tb-btn" data-tool="arrow" aria-pressed="false" aria-label="箭头标注" title="箭头标注">
+            <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="M5 19L19 5M11 5h8v8"/></svg>
+          </button>
+          <button type="button" class="tb-btn" data-tool="text" aria-pressed="false" aria-label="文字标注" title="文字标注">
+            <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="M4 6h16M12 6v13M9 19h6"/></svg>
+          </button>
+          <button type="button" class="tb-btn" data-tool="redact" aria-pressed="false" aria-label="实色遮盖（完全不透明）" title="实色遮盖（完全不透明）">
+            <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><rect x="3" y="6" width="18" height="12" rx="2" fill="currentColor"/><path d="M7 12h10" stroke="#0b0d12" stroke-width="2.2"/></svg>
+            <span>遮盖</span>
+          </button>
+          <button type="button" class="tb-btn" id="undoBtn" aria-label="撤销上一步标注" title="撤销 (Ctrl+Z)" disabled>
+            <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="M9 14L4 9l5-5"/><path d="M4 9h10.5a5.5 5.5 0 0 1 0 11H11"/></svg>
+          </button>
+        </div>
+
+        <!-- Overflow menu when selection is narrow -->
+        <div class="tb-more-wrap">
+          <button type="button" class="tb-btn" id="moreBtn" aria-expanded="false" aria-label="更多标注工具" title="更多标注工具">
+            <svg viewBox="0 0 24 24" fill="currentColor"><circle cx="5" cy="12" r="2"/><circle cx="12" cy="12" r="2"/><circle cx="19" cy="12" r="2"/></svg>
+            <span>标注</span>
+          </button>
+          <div class="tb-popover" id="morePopover" role="menu" aria-label="折叠的标注工具">
+            <button type="button" class="tb-btn" data-tool-pop="select" aria-label="选区调整">选区调整</button>
+            <button type="button" class="tb-btn" data-tool-pop="rect" aria-label="矩形标注">矩形标注</button>
+            <button type="button" class="tb-btn" data-tool-pop="arrow" aria-label="箭头标注">箭头标注</button>
+            <button type="button" class="tb-btn" data-tool-pop="text" aria-label="文字标注">文字标注</button>
+            <button type="button" class="tb-btn" data-tool-pop="redact" aria-label="实色遮盖">实色遮盖（不透明）</button>
+            <button type="button" class="tb-btn" id="undoPopBtn" aria-label="撤销标注" disabled>撤销上一步</button>
+          </div>
+        </div>
+
+        <div class="tb-sep tb-secondary"></div>
+
+        <div class="tb-group">
+          <button type="button" class="tb-btn secondary-act" id="pinBtn" aria-label="贴图到桌面" title="贴图到桌面 (F3)">
+            <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="M12 17v5M9 4h6l1 6 3 2v2H5v-2l3-2 1-6z"/></svg>
+            <span>贴图</span>
+          </button>
+          <button type="button" class="tb-btn primary" id="copyBtn" aria-label="模拟复制成品" title="模拟复制 (Enter / 双击)">
+            <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2"><path d="M5 13l4 4L19 7"/></svg>
+            <span>复制</span>
+          </button>
+          <button type="button" class="tb-btn" id="cancelBtn" aria-label="取消选区" title="取消 (Esc)">
+            <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="M18 6L6 18M6 6l12 12"/></svg>
+          </button>
+        </div>
+      </div>
+
+      <!-- Merged Redacted Commit Preview Sheet -->
+      <aside class="commit-sheet" id="commitSheet" aria-label="已合并成品演示">
+        <div class="commit-head">
+          <div class="commit-title"><span class="orb-live"></span><span id="commitHeading">已模拟复制成品</span></div>
+          <button type="button" class="tb-btn" id="closeCommitBtn" style="height:28px;min-width:28px;padding:0" aria-label="关闭成品预览">
+            <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="M18 6L6 18M6 6l12 12"/></svg>
+          </button>
+        </div>
+        <div class="merged-preview" id="mergedPreview" aria-label="已合并遮盖的合成缩略图"></div>
+        <div class="commit-meta" id="commitMeta"></div>
+        <div class="commit-actions">
+          <a class="pill-link primary" id="goArrivalLink" href="../arrival/index.html#sc01-success">进入 G-02 飞入灵动岛 →</a>
+          <a class="pill-link" id="goPinsLink" href="../pins/index.html#sc01-pin">前往 G-03 桌面贴图</a>
+        </div>
+      </aside>
+    </div>
+  </div>
+</main>
+
+<!-- Edge-collapsed Debug & Environment Dock -->
+<div class="dock-drawer" id="dockDrawer" role="region" aria-label="调试与环境设置面板">
+  <div class="drawer-group">
+    <h4>选区预设与演示</h4>
+    <div class="drawer-row">
+      <button type="button" class="dock-btn" data-preset="corner" aria-label="右下角选区预设">右下角预设</button>
+      <button type="button" class="dock-btn" data-preset="narrow" aria-label="极窄选区预设">极窄预设</button>
+      <button type="button" class="dock-btn" data-preset="cross" aria-label="跨屏选区预设">跨屏预设</button>
+      <button type="button" class="dock-btn" data-preset="zero" aria-label="零面积选区测试">零面积测试</button>
+    </div>
+    <div class="scale-note">操作提示：<span class="kbd">拖拽</span> 框选/反向拖，<span class="kbd">Space</span> 按住平移，<span class="kbd">方向键</span> 微调 1px，<span class="kbd">Esc</span> 先退文字→再退工具→再消选区。</div>
+  </div>
+  <div class="drawer-group">
+    <h4>三背景对比</h4>
+    <div class="drawer-row">
+      <button type="button" class="dock-btn" data-bg-btn="dark" aria-pressed="true">深色</button>
+      <button type="button" class="dock-btn" data-bg-btn="light" aria-pressed="false">白底文档</button>
+      <button type="button" class="dock-btn" data-bg-btn="dense" aria-pressed="false">密集纹理</button>
+    </div>
+    <h4 style="margin-top:10px">动效偏好</h4>
+    <div class="drawer-row">
+      <button type="button" class="dock-btn" id="motionBtn" aria-pressed="false">降低动态效果：关</button>
+    </div>
+  </div>
+  <div class="drawer-group">
+    <h4>预览缩放（界面 DPI）</h4>
+    <div class="drawer-row">
+      <button type="button" class="dock-btn" data-zoom="1" aria-pressed="true">100%</button>
+      <button type="button" class="dock-btn" data-zoom="1.5" aria-pressed="false">150%</button>
+      <button type="button" class="dock-btn" data-zoom="2" aria-pressed="false">200%</button>
+    </div>
+    <div class="scale-note">区别说明：此处切换的是 <strong>预览缩放（DPI 视图）</strong>；选区上方显示的尺寸始终是 <strong>图像源像素</strong>，不随预览缩放伪造数值。</div>
+  </div>
+</div>
+
+<nav class="edge-dock" aria-label="原型快捷栏">
+  <a class="dock-link" href="../index.html">← 总览</a>
+  <span class="dock-sep"></span>
+  <span style="font-weight:600;color:#e2e8f0">G-01 选区与标注</span>
+  <span class="dock-sep"></span>
+  <button type="button" class="dock-btn" data-preset="corner">右下角</button>
+  <button type="button" class="dock-btn" data-preset="narrow">极窄</button>
+  <button type="button" class="dock-btn" data-preset="cross">跨屏</button>
+  <span class="dock-sep"></span>
+  <button type="button" class="dock-btn" id="drawerToggle" aria-expanded="false">环境 / 缩放</button>
+  <button type="button" class="dock-btn" id="resetBtn">重置</button>
+</nav>
+
+<script>
+(() => {
+  const STAGE_W = 1160, STAGE_H = 680;
+  const stage = document.getElementById('stage');
+  const layer = document.getElementById('captureLayer');
+  const selBox = document.getElementById('selBox');
+  const annoSvg = document.getElementById('annoSvg');
+  const toolbar = document.getElementById('toolbar');
+  const sizeChip = document.getElementById('sizeChip');
+  const textEditor = document.getElementById('textEditor');
+  const textInput = document.getElementById('textInput');
+  const textCommitBtn = document.getElementById('textCommitBtn');
+  const undoBtn = document.getElementById('undoBtn');
+  const undoPopBtn = document.getElementById('undoPopBtn');
+  const copyBtn = document.getElementById('copyBtn');
+  const pinBtn = document.getElementById('pinBtn');
+  const cancelBtn = document.getElementById('cancelBtn');
+  const moreBtn = document.getElementById('moreBtn');
+  const morePopover = document.getElementById('morePopover');
+  const commitSheet = document.getElementById('commitSheet');
+  const commitHeading = document.getElementById('commitHeading');
+  const commitMeta = document.getElementById('commitMeta');
+  const mergedPreview = document.getElementById('mergedPreview');
+  const closeCommitBtn = document.getElementById('closeCommitBtn');
+  const toastEl = document.getElementById('toast');
+  const dimTop = document.getElementById('dimTop');
+  const dimBottom = document.getElementById('dimBottom');
+  const dimLeft = document.getElementById('dimLeft');
+  const dimRight = document.getElementById('dimRight');
+  const drawerToggle = document.getElementById('drawerToggle');
+  const dockDrawer = document.getElementById('dockDrawer');
+  const motionBtn = document.getElementById('motionBtn');
+  const resetBtn = document.getElementById('resetBtn');
+
+  let zoom = 1;
+  let reducedMotion = window.matchMedia && window.matchMedia('(prefers-reduced-motion: reduce)').matches;
+  let tool = 'select'; // select | rect | arrow | text | redact
+  let spaceDown = false;
+  let crossScreen = false;
+  let toastTimer = null;
+
+  // Selection in source pixels (1:1 with stage coordinates; cross-screen shows logical virtual offset)
+  let sel = null; // {x, y, w, h}
+  let annotations = []; // [{type, x1, y1, x2, y2, text}]
+  let draftAnno = null;
+  let pendingTextPos = null;
+
+  // Pointer drag state
+  let dragMode = null; // null | 'new' | 'move' | 'resize' | 'draw'
+  let resizeDir = '';
+  let dragOrigin = { x: 0, y: 0 };
+  let selSnapshot = null;
+
+  function showToast(msg) {
+    toastEl.textContent = msg;
+    toastEl.classList.add('show');
+    clearTimeout(toastTimer);
+    toastTimer = setTimeout(() => toastEl.classList.remove('show'), 2200);
+  }
+
+  function clamp(v, min, max) { return Math.max(min, Math.min(max, v)); }
+
+  function stagePoint(e) {
+    const r = stage.getBoundingClientRect();
+    return {
+      x: clamp(Math.round((e.clientX - r.left) / zoom), 0, STAGE_W),
+      y: clamp(Math.round((e.clientY - r.top) / zoom), 0, STAGE_H)
+    };
+  }
+
+  function isZeroArea(s) {
+    return !s || Math.round(s.w) <= 1 || Math.round(s.h) <= 1;
+  }
+
+  function updateToolUI() {
+    document.querySelectorAll('[data-tool]').forEach(btn => {
+      btn.setAttribute('aria-pressed', String(btn.dataset.tool === tool));
+    });
+    document.querySelectorAll('[data-tool-pop]').forEach(btn => {
+      btn.setAttribute('aria-pressed', String(btn.dataset.toolPop === tool));
+    });
+    selBox.classList.remove('tool-select', 'tool-draw', 'tool-text');
+    if (tool === 'select' || spaceDown) selBox.classList.add('tool-select');
+    else if (tool === 'text') selBox.classList.add('tool-text');
+    else selBox.classList.add('tool-draw');
+  }
+
+  function updateUndoUI() {
+    const empty = annotations.length === 0;
+    undoBtn.disabled = empty;
+    undoPopBtn.disabled = empty;
+  }
+
+  function renderAnnotations() {
+    const list = draftAnno ? [...annotations, draftAnno] : annotations;
+    const defs = '<defs><marker id="arrHead" viewBox="0 0 10 10" refX="8" refY="5" markerWidth="6.5" markerHeight="6.5" orient="auto-start-reverse"><path d="M1 1.5L9 5L1 8.5Z" fill="#fb7185"/></marker></defs>';
+    let body = '';
+    for (const a of list) {
+      if (a.type === 'rect') {
+        const x = Math.min(a.x1, a.x2), y = Math.min(a.y1, a.y2);
+        const w = Math.abs(a.x2 - a.x1), h = Math.abs(a.y2 - a.y1);
+        body += `<rect x="${x}" y="${y}" width="${w}" height="${h}" rx="4" fill="none" stroke="#38bdf8" stroke-width="2.6"/>`;
+      } else if (a.type === 'arrow') {
+        body += `<line x1="${a.x1}" y1="${a.y1}" x2="${a.x2}" y2="${a.y2}" stroke="#fb7185" stroke-width="2.8" stroke-linecap="round" marker-end="url(#arrHead)"/>`;
+      } else if (a.type === 'redact') {
+        const x = Math.min(a.x1, a.x2), y = Math.min(a.y1, a.y2);
+        const w = Math.max(4, Math.abs(a.x2 - a.x1)), h = Math.max(4, Math.abs(a.y2 - a.y1));
+        body += `<rect x="${x}" y="${y}" width="${w}" height="${h}" rx="3" fill="#0b0d12" fill-opacity="1" stroke="#334155" stroke-width="1"/>`;
+      } else if (a.type === 'text') {
+        const safe = a.text.replace(/&/g,'&amp;').replace(/</g,'&lt;').replace(/>/g,'&gt;');
+        const tw = Math.max(56, a.text.length * 12 + 18);
+        body += `<g><rect x="${a.x1 - 6}" y="${a.y1 - 18}" width="${tw}" height="25" rx="7" fill="#0b0d12" fill-opacity="0.88" stroke="rgba(56,189,248,0.6)" stroke-width="1"/><text x="${a.x1 + 2}" y="${a.y1 - 1}" fill="#ffffff" font-size="13" font-weight="600">${safe}</text></g>`;
+      }
+    }
+    annoSvg.innerHTML = defs + body;
+  }
+
+  function renderSelection() {
+    if (!sel) {
+      dimTop.style.cssText = 'left:0;top:0;width:100%;height:100%';
+      dimBottom.style.cssText = 'display:none';
+      dimLeft.style.cssText = 'display:none';
+      dimRight.style.cssText = 'display:none';
+      selBox.classList.remove('active');
+      toolbar.classList.remove('visible');
+      sizeChip.classList.remove('visible');
+      morePopover.classList.remove('open');
+      moreBtn.setAttribute('aria-expanded', 'false');
+      renderAnnotations();
+      return;
+    }
+
+    const { x, y, w, h } = sel;
+    dimTop.style.cssText = `left:0;top:0;width:${STAGE_W}px;height:${y}px`;
+    dimBottom.style.cssText = `display:block;left:0;top:${y + h}px;width:${STAGE_W}px;height:${Math.max(0, STAGE_H - y - h)}px`;
+    dimLeft.style.cssText = `display:block;left:0;top:${y}px;width:${x}px;height:${h}px`;
+    dimRight.style.cssText = `display:block;left:${x + w}px;top:${y}px;width:${Math.max(0, STAGE_W - x - w)}px;height:${h}px`;
+
+    selBox.classList.add('active');
+    selBox.style.left = x + 'px';
+    selBox.style.top = y + 'px';
+    selBox.style.width = w + 'px';
+    selBox.style.height = h + 'px';
+
+    const zero = isZeroArea(sel);
+    copyBtn.disabled = zero;
+    pinBtn.disabled = zero;
+
+    // Source pixel readout
+    const srcW = Math.round(w), srcH = Math.round(h);
+    const screenTag = crossScreen ? ' · 跨屏合并' : '';
+    sizeChip.innerHTML = zero
+      ? `<span>0 × 0 px</span><span class="muted">零面积不可复制</span>`
+      : `<span>${srcW} × ${srcH} px</span><span class="muted">源像素${screenTag}</span>`;
+    sizeChip.classList.add('visible');
+    const chipY = y >= 34 ? y - 30 : y + 8;
+    sizeChip.style.left = clamp(x, 8, STAGE_W - 210) + 'px';
+    sizeChip.style.top = clamp(chipY, 8, STAGE_H - 32) + 'px';
+
+    // Smart Toolbar positioning: prefer below, flip above if bottom lacks room, else clamp inside
+    const compact = w < 320;
+    toolbar.classList.toggle('compact', compact);
+    toolbar.classList.add('visible');
+    const tbW = compact ? 252 : 458;
+    const tbH = 46;
+    const gap = 10;
+    let tbX = x + w - tbW;
+    if (tbX < 10) tbX = Math.max(10, x);
+    tbX = clamp(tbX, 10, STAGE_W - tbW - 10);
+
+    let tbY;
+    let placement = '下方';
+    if (y + h + gap + tbH <= STAGE_H - 10) {
+      tbY = y + h + gap;
+      placement = '下方';
+    } else if (y - gap - tbH >= 10) {
+      tbY = y - gap - tbH;
+      placement = '上方翻转';
+    } else {
+      tbY = STAGE_H - tbH - 12;
+      placement = '屏内夹持';
+    }
+    toolbar.style.left = tbX + 'px';
+    toolbar.style.top = tbY + 'px';
+    toolbar.dataset.placement = placement;
+    renderAnnotations();
+  }
+
+  function openTextEditor(pt) {
+    pendingTextPos = pt;
+    textEditor.style.left = clamp(pt.x, 12, STAGE_W - 240) + 'px';
+    textEditor.style.top = clamp(pt.y - 22, 12, STAGE_H - 46) + 'px';
+    textEditor.classList.add('open');
+    textInput.value = '';
+    textInput.focus();
+  }
+
+  function closeTextEditor(commit) {
+    if (!textEditor.classList.contains('open')) return false;
+    const val = textInput.value.trim();
+    textEditor.classList.remove('open');
+    if (commit && val && pendingTextPos) {
+      annotations.push({ type: 'text', x1: pendingTextPos.x, y1: pendingTextPos.y, x2: pendingTextPos.x, y2: pendingTextPos.y, text: val });
+      updateUndoUI();
+      renderAnnotations();
+      showToast('已提交文字标注（未触发复制）');
+    } else {
+      showToast('已退出文字编辑');
+    }
+    pendingTextPos = null;
+    layer.focus();
+    return true;
+  }
+
+  function buildMergedThumbnailSVG() {
+    // Always shows the merged, redacted finished product (sensitive token permanently covered)
+    const hasCustomRedact = annotations.some(a => a.type === 'redact');
+    const annoCount = annotations.length;
+    return `<svg viewBox="0 0 304 156" xmlns="http://www.w3.org/2000/svg">
+      <rect width="304" height="156" fill="#0f172a"/>
+      <rect x="10" y="10" width="284" height="136" rx="11" fill="#162136" stroke="rgba(255,255,255,0.14)"/>
+      <text x="22" y="30" fill="#f8fafc" font-size="11.5" font-weight="700">Q4 视觉与性能评审 · SC-01 合并成品</text>
+      <rect x="22" y="40" width="82" height="36" rx="7" fill="rgba(255,255,255,0.06)"/>
+      <text x="29" y="53" fill="#94a3b8" font-size="8.5">动态 p50</text>
+      <text x="29" y="69" fill="#34d399" font-size="13" font-weight="700">13.9 ms</text>
+      <rect x="112" y="40" width="82" height="36" rx="7" fill="rgba(255,255,255,0.06)"/>
+      <text x="119" y="53" fill="#94a3b8" font-size="8.5">合成帧率</text>
+      <text x="119" y="69" fill="#f8fafc" font-size="13" font-weight="700">60 FPS</text>
+      <polyline fill="none" stroke="#34d399" stroke-width="2" points="206,68 228,60 250,52 280,44"/>
+      <rect x="19" y="37" width="88" height="42" rx="8" fill="none" stroke="#38bdf8" stroke-width="2"/>
+      <line x1="168" y1="86" x2="112" y2="62" stroke="#fb7185" stroke-width="2.2"/>
+      <polygon points="112,62 120,61 117,68" fill="#fb7185"/>
+      <rect x="150" y="78" width="128" height="19" rx="5" fill="#0b0d12" stroke="rgba(56,189,248,0.6)"/>
+      <text x="157" y="91" fill="#ffffff" font-size="9.5" font-weight="600">已复核：玻璃渲染达标</text>
+      <!-- 100% opaque merged redaction over sensitive area -->
+      <rect x="22" y="106" width="260" height="28" rx="6" fill="rgba(251,113,133,0.12)" stroke="rgba(251,113,133,0.35)" stroke-dasharray="3 2"/>
+      <rect x="28" y="112" width="186" height="16" rx="3" fill="#0b0d12" fill-opacity="1"/>
+      <text x="222" y="123" fill="#94a3b8" font-size="8.5">${hasCustomRedact ? '实色已合并' : '默认脱敏已合并'}</text>
+      <text x="22" y="143" fill="#64748b" font-size="8">标注数: ${annoCount} · 源像素: ${sel ? Math.round(sel.w) + '×' + Math.round(sel.h) : '0×0'}</text>
+    </svg>`;
+  }
+
+  function simulateCommit(kind) {
+    if (textEditor.classList.contains('open')) {
+      closeTextEditor(true);
+      return;
+    }
+    if (isZeroArea(sel)) {
+      showToast('零面积选区不可复制或贴图，请先拖出有效区域');
+      return;
+    }
+    mergedPreview.innerHTML = buildMergedThumbnailSVG();
+    const srcW = Math.round(sel.w), srcH = Math.round(sel.h);
+    const hasRedact = annotations.some(a => a.type === 'redact');
+    if (kind === 'copy') {
+      commitHeading.textContent = '已模拟复制（合并成品）';
+      commitMeta.textContent = `演示结果：${srcW}×${srcH} 源像素已合并 ${annotations.length} 项标注${hasRedact ? '（含完全不透明实色遮盖）' : '（敏感区保持遮盖）'}。不写入真实系统剪贴板。`;
+      showToast('模拟复制成功 · 可进入 G-02 体验飞入灵动岛');
+    } else {
+      commitHeading.textContent = '已模拟贴图到桌面';
+      commitMeta.textContent = `演示结果：生成独立贴图引用 Pin-01（${srcW}×${srcH} 源像素），遮盖区域在后续页面保持不透明。`;
+      showToast('模拟贴图成功 · 可前往 G-03 管理双屏贴图');
+    }
+    commitSheet.classList.add('open');
+  }
+
+  function applyPreset(name) {
+    closeTextEditor(false);
+    commitSheet.classList.remove('open');
+    crossScreen = (name === 'cross');
+    stage.classList.toggle('cross-screen', crossScreen);
+    tool = 'select';
+    if (name === 'corner') {
+      sel = { x: 642, y: 342, w: 492, h: 318 };
+      annotations = [
+        { type: 'rect', x1: 664, y1: 368, x2: 830, y2: 432 },
+        { type: 'redact', x1: 660, y1: 482, x2: 990, y2: 514 }
+      ];
+      showToast('已切到右下角预设：底部不足，工具条自动翻转到选区上方');
+    } else if (name === 'narrow') {
+      sel = { x: 560, y: 150, w: 150, h: 250 };
+      annotations = [];
+      showToast('已切到极窄选区预设：次要标注已收进“标注”折叠菜单，主操作保留');
+    } else if (name === 'cross') {
+      sel = { x: 430, y: 120, w: 360, h: 300 };
+      annotations = [{ type: 'arrow', x1: 480, y1: 210, x2: 650, y2: 245 }];
+      showToast('已切到跨屏选区预设：跨越主屏(100%)与副屏(150%)边界');
+    } else if (name === 'zero') {
+      sel = { x: 560, y: 280, w: 0, h: 0 };
+      annotations = [];
+      showToast('已切到零面积选区：复制与贴图按钮已禁用');
+    } else {
+      // Default comfortable ready state
+      sel = { x: 526, y: 64, w: 596, h: 470 };
+      annotations = [
+        { type: 'rect', x1: 548, y1: 156, x2: 724, y2: 222 },
+        { type: 'arrow', x1: 815, y1: 264, x2: 728, y2: 204 },
+        { type: 'text', x1: 822, y1: 274, x2: 822, y2: 274, text: '已复核：玻璃渲染达标' },
+        { type: 'redact', x1: 552, y1: 400, x2: 960, y2: 438 }
+      ];
+    }
+    updateToolUI();
+    updateUndoUI();
+    renderSelection();
+  }
+
+  // Pointer interactions on stage
+  layer.addEventListener('pointerdown', (e) => {
+    if (e.target.closest('.glass-toolbar') || e.target.closest('.commit-sheet') || e.target.closest('.text-editor')) return;
+    if (textEditor.classList.contains('open')) {
+      closeTextEditor(true);
+      return;
+    }
+    morePopover.classList.remove('open');
+    moreBtn.setAttribute('aria-expanded', 'false');
+
+    const pt = stagePoint(e);
+    const handle = e.target.closest('.handle');
+    if (handle && sel) {
+      dragMode = 'resize';
+      resizeDir = handle.dataset.dir;
+      dragOrigin = pt;
+      selSnapshot = { ...sel };
+      layer.setPointerCapture(e.pointerId);
+      return;
+    }
+
+    const insideSel = sel && pt.x >= sel.x && pt.x <= sel.x + sel.w && pt.y >= sel.y && pt.y <= sel.y + sel.h;
+    if (insideSel && (spaceDown || tool === 'select')) {
+      dragMode = 'move';
+      dragOrigin = pt;
+      selSnapshot = { ...sel };
+      layer.setPointerCapture(e.pointerId);
+      return;
+    }
+
+    if (insideSel && tool === 'text') {
+      openTextEditor(pt);
+      return;
+    }
+
+    if (insideSel && (tool === 'rect' || tool === 'arrow' || tool === 'redact')) {
+      dragMode = 'draw';
+      draftAnno = { type: tool, x1: pt.x, y1: pt.y, x2: pt.x, y2: pt.y };
+      layer.setPointerCapture(e.pointerId);
+      renderAnnotations();
+      return;
+    }
+
+    // Start new rectangle selection (supports reverse drag)
+    dragMode = 'new';
+    dragOrigin = pt;
+    sel = { x: pt.x, y: pt.y, w: 0, h: 0 };
+    annotations = [];
+    commitSheet.classList.remove('open');
+    updateUndoUI();
+    layer.setPointerCapture(e.pointerId);
+    renderSelection();
+  });
+
+  layer.addEventListener('pointermove', (e) => {
+    if (!dragMode) return;
+    const pt = stagePoint(e);
+    if (dragMode === 'new') {
+      const x = Math.min(dragOrigin.x, pt.x);
+      const y = Math.min(dragOrigin.y, pt.y);
+      sel = { x, y, w: Math.abs(pt.x - dragOrigin.x), h: Math.abs(pt.y - dragOrigin.y) };
+      renderSelection();
+    } else if (dragMode === 'move' && selSnapshot) {
+      const dx = pt.x - dragOrigin.x, dy = pt.y - dragOrigin.y;
+      sel = {
+        x: clamp(selSnapshot.x + dx, 0, STAGE_W - selSnapshot.w),
+        y: clamp(selSnapshot.y + dy, 0, STAGE_H - selSnapshot.h),
+        w: selSnapshot.w,
+        h: selSnapshot.h
+      };
+      renderSelection();
+    } else if (dragMode === 'resize' && selSnapshot) {
+      let x1 = selSnapshot.x, y1 = selSnapshot.y;
+      let x2 = selSnapshot.x + selSnapshot.w, y2 = selSnapshot.y + selSnapshot.h;
+      if (resizeDir.includes('w')) x1 = pt.x;
+      if (resizeDir.includes('e')) x2 = pt.x;
+      if (resizeDir.includes('n')) y1 = pt.y;
+      if (resizeDir.includes('s')) y2 = pt.y;
+      sel = { x: Math.min(x1, x2), y: Math.min(y1, y2), w: Math.abs(x2 - x1), h: Math.abs(y2 - y1) };
+      renderSelection();
+    } else if (dragMode === 'draw' && draftAnno && sel) {
+      draftAnno.x2 = clamp(pt.x, sel.x, sel.x + sel.w);
+      draftAnno.y2 = clamp(pt.y, sel.y, sel.y + sel.h);
+      renderAnnotations();
+    }
+  });
+
+  layer.addEventListener('pointerup', (e) => {
+    if (!dragMode) return;
+    if (dragMode === 'draw' && draftAnno) {
+      const dist = Math.hypot(draftAnno.x2 - draftAnno.x1, draftAnno.y2 - draftAnno.y1);
+      if (dist >= 6) {
+        annotations.push(draftAnno);
+        updateUndoUI();
+        const names = { rect: '矩形', arrow: '箭头', redact: '实色遮盖（完全不透明）' };
+        showToast(`已添加${names[draftAnno.type] || '标注'}`);
+      }
+      draftAnno = null;
+      renderAnnotations();
+    } else if (dragMode === 'new' && isZeroArea(sel)) {
+      showToast('选区面积为 0，不能复制；请拖动拉出有效选区');
+    }
+    dragMode = null;
+    selSnapshot = null;
+    try { layer.releasePointerCapture(e.pointerId); } catch {}
+  });
+
+  selBox.addEventListener('dblclick', (e) => {
+    if (tool === 'text' || textEditor.classList.contains('open')) return;
+    e.stopPropagation();
+    simulateCommit('copy');
+  });
+
+  // Toolbar tool buttons
+  function selectTool(next) {
+    closeTextEditor(false);
+    tool = next;
+    updateToolUI();
+    morePopover.classList.remove('open');
+    moreBtn.setAttribute('aria-expanded', 'false');
+    const labels = { select: '选区调整', rect: '矩形标注', arrow: '箭头标注', text: '文字标注（点击选区内输入）', redact: '实色遮盖（100% 不透明）' };
+    showToast(`当前工具：${labels[next]}`);
+  }
+  document.querySelectorAll('[data-tool]').forEach(btn => btn.addEventListener('click', () => selectTool(btn.dataset.tool)));
+  document.querySelectorAll('[data-tool-pop]').forEach(btn => btn.addEventListener('click', () => selectTool(btn.dataset.toolPop)));
+
+  function undoAnnotation() {
+    if (!annotations.length) return;
+    annotations.pop();
+    updateUndoUI();
+    renderAnnotations();
+    showToast('已撤销上一步标注');
+  }
+  undoBtn.addEventListener('click', undoAnnotation);
+  undoPopBtn.addEventListener('click', () => { undoAnnotation(); morePopover.classList.remove('open'); });
+
+  copyBtn.addEventListener('click', () => simulateCommit('copy'));
+  pinBtn.addEventListener('click', () => simulateCommit('pin'));
+  cancelBtn.addEventListener('click', () => {
+    closeTextEditor(false);
+    commitSheet.classList.remove('open');
+    sel = null;
+    annotations = [];
+    tool = 'select';
+    updateToolUI();
+    updateUndoUI();
+    renderSelection();
+    showToast('已取消当前选区，拖拽可重新框选');
+  });
+  closeCommitBtn.addEventListener('click', () => commitSheet.classList.remove('open'));
+
+  moreBtn.addEventListener('click', () => {
+    const open = morePopover.classList.toggle('open');
+    moreBtn.setAttribute('aria-expanded', String(open));
+  });
+
+  textInput.addEventListener('keydown', (e) => {
+    e.stopPropagation();
+    if (e.key === 'Enter') {
+      e.preventDefault();
+      closeTextEditor(true);
+    } else if (e.key === 'Escape') {
+      e.preventDefault();
+      closeTextEditor(false);
+    }
+  });
+  textCommitBtn.addEventListener('click', () => closeTextEditor(true));
+
+  // Global keyboard shortcuts (layered Esc, Space pan, Arrow nudge, Enter copy, Ctrl+Z undo)
+  window.addEventListener('keydown', (e) => {
+    if (e.target === textInput) return;
+
+    if (e.key === ' ' || e.code === 'Space') {
+      if (!spaceDown) { spaceDown = true; updateToolUI(); }
+      if (e.target === layer || e.target === document.body) e.preventDefault();
+      return;
+    }
+
+    if ((e.ctrlKey || e.metaKey) && e.key.toLowerCase() === 'z') {
+      e.preventDefault();
+      undoAnnotation();
+      return;
+    }
+
+    if (e.key === 'Escape') {
+      e.preventDefault();
+      if (textEditor.classList.contains('open')) {
+        closeTextEditor(false);
+      } else if (commitSheet.classList.contains('open')) {
+        commitSheet.classList.remove('open');
+        showToast('已关闭成品确认卡片');
+      } else if (morePopover.classList.contains('open')) {
+        morePopover.classList.remove('open');
+        moreBtn.setAttribute('aria-expanded', 'false');
+      } else if (tool !== 'select') {
+        tool = 'select';
+        updateToolUI();
+        showToast('Esc：已退出标注工具，回到选区模式');
+      } else if (sel) {
+        sel = null;
+        annotations = [];
+        updateUndoUI();
+        renderSelection();
+        showToast('Esc：已取消选区');
+      }
+      return;
+    }
+
+    if (e.key === 'Enter' && sel && !e.target.closest('button,a,input')) {
+      e.preventDefault();
+      simulateCommit('copy');
+      return;
+    }
+
+    if (e.key === 'F3' && sel) {
+      e.preventDefault();
+      simulateCommit('pin');
+      return;
+    }
+
+    if (sel && ['ArrowUp', 'ArrowDown', 'ArrowLeft', 'ArrowRight'].includes(e.key)) {
+      e.preventDefault();
+      const step = e.shiftKey ? 10 : 1;
+      if (e.key === 'ArrowLeft') sel.x = clamp(sel.x - step, 0, STAGE_W - sel.w);
+      if (e.key === 'ArrowRight') sel.x = clamp(sel.x + step, 0, STAGE_W - sel.w);
+      if (e.key === 'ArrowUp') sel.y = clamp(sel.y - step, 0, STAGE_H - sel.h);
+      if (e.key === 'ArrowDown') sel.y = clamp(sel.y + step, 0, STAGE_H - sel.h);
+      renderSelection();
+      showToast(`方向键微调：(${Math.round(sel.x)}, ${Math.round(sel.y)})`);
+    }
+  });
+
+  window.addEventListener('keyup', (e) => {
+    if (e.key === ' ' || e.code === 'Space') {
+      spaceDown = false;
+      updateToolUI();
+    }
+  });
+
+  // Edge dock & drawer controls
+  drawerToggle.addEventListener('click', () => {
+    const open = dockDrawer.classList.toggle('open');
+    drawerToggle.setAttribute('aria-expanded', String(open));
+  });
+
+  document.querySelectorAll('[data-preset]').forEach(btn => {
+    btn.addEventListener('click', () => applyPreset(btn.dataset.preset));
+  });
+
+  document.querySelectorAll('[data-bg-btn]').forEach(btn => {
+    btn.addEventListener('click', () => {
+      const bg = btn.dataset.bgBtn;
+      document.body.dataset.bg = bg;
+      document.querySelectorAll('[data-bg-btn]').forEach(b => b.setAttribute('aria-pressed', String(b === btn)));
+      showToast(`背景已切换：${btn.textContent}`);
+    });
+  });
+
+  document.querySelectorAll('[data-zoom]').forEach(btn => {
+    btn.addEventListener('click', () => {
+      zoom = parseFloat(btn.dataset.zoom);
+      document.documentElement.style.setProperty('--zoom', String(zoom));
+      document.querySelectorAll('[data-zoom]').forEach(b => b.setAttribute('aria-pressed', String(b === btn)));
+      showToast(`预览缩放：${Math.round(zoom * 100)}%（选区尺寸仍按图像源像素显示）`);
+    });
+  });
+
+  function syncMotionUI() {
+    document.body.classList.toggle('reduced-motion', reducedMotion);
+    motionBtn.setAttribute('aria-pressed', String(reducedMotion));
+    motionBtn.textContent = `降低动态效果：${reducedMotion ? '开' : '关'}`;
+  }
+  motionBtn.addEventListener('click', () => {
+    reducedMotion = !reducedMotion;
+    syncMotionUI();
+    showToast(reducedMotion ? '已开启降低动态效果' : '已恢复弹簧与过渡动画');
+  });
+
+  resetBtn.addEventListener('click', () => {
+    zoom = 1;
+    document.documentElement.style.setProperty('--zoom', '1');
+    document.body.dataset.bg = 'dark';
+    document.querySelectorAll('[data-bg-btn]').forEach(b => b.setAttribute('aria-pressed', String(b.dataset.bgBtn === 'dark')));
+    document.querySelectorAll('[data-zoom]').forEach(b => b.setAttribute('aria-pressed', String(b.dataset.zoom === '1')));
+    applyPreset('default');
+    showToast('已重置到默认选区与演示状态');
+  });
+
+  // URL hash state support
+  function initFromHash() {
+    const h = location.hash.replace(/^#/, '');
+    if (h === 'corner') applyPreset('corner');
+    else if (h === 'narrow') applyPreset('narrow');
+    else if (h === 'cross') applyPreset('cross');
+    else applyPreset('default');
+  }
+
+  syncMotionUI();
+  initFromHash();
+})();
+</script>
+</body>
+</html>

@@ -1,0 +1,399 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>Monolith Next · 截图与灵动岛液态玻璃交互原型总览</title>
+<style>
+:root{
+  --ink:#ffffff;
+  --ink-dim:rgba(255,255,255,0.72);
+  --ink-faint:rgba(255,255,255,0.50);
+  --live:#34d399;
+  --warn:#fbbf24;
+  --accent:#38bdf8;
+  --zoom:1;
+}
+*{box-sizing:border-box}
+html,body{margin:0;padding:0;min-height:100%;font:14px/1.55 "Segoe UI Variable Text","Segoe UI","Microsoft YaHei UI",system-ui,sans-serif;color:var(--ink);-webkit-font-smoothing:antialiased}
+body.reduced-motion,body.reduced-motion *{transition-duration:1ms !important;animation-duration:1ms !important}
+
+body[data-bg="dark"]{background:radial-gradient(1200px 800px at 22% 8%,#1c2948 0%,#0b1020 55%,#05070f 100%)}
+body[data-bg="light"]{background:linear-gradient(145deg,#ebf3ff 0%,#f8fafc 50%,#fff4e4 100%);color:#0f172a}
+body[data-bg="dense"]{
+  background-color:#121925;
+  background-image:
+    repeating-linear-gradient(45deg,rgba(56,189,248,0.16) 0 8px,rgba(244,63,94,0.12) 8px 16px,rgba(250,204,21,0.12) 16px 24px,rgba(52,211,153,0.14) 24px 32px),
+    repeating-linear-gradient(-45deg,rgba(255,255,255,0.07) 0 2px,transparent 2px 12px);
+}
+
+.page-wrap{
+  max-width:1120px;margin:0 auto;padding:28px 20px 84px;
+  transform:scale(var(--zoom));transform-origin:top center;
+  transition:transform 220ms cubic-bezier(.22,1,.36,1);
+}
+
+/* Top Obsidian-to-Liquid-Glass Hero Sheet (R=36, pad=22, inner cards R=20) */
+.hero-sheet{
+  position:relative;padding:24px;border-radius:36px;overflow:hidden;
+  background:linear-gradient(180deg,rgba(2,4,8,0.97) 0%,rgba(9,13,24,0.88) 42%,rgba(17,24,38,0.68) 78%,rgba(28,36,54,0.52) 100%);
+  border:1px solid rgba(255,255,255,0.22);
+  box-shadow:0 26px 70px rgba(0,0,0,0.52),inset 0 1px 0 rgba(255,255,255,0.26),inset 0 -1.5px 0 rgba(125,211,252,0.28);
+  backdrop-filter:blur(24px) saturate(175%);
+  color:#fff;
+}
+.hero-sheet::after{
+  content:"";position:absolute;left:10%;right:10%;bottom:0;height:2px;pointer-events:none;
+  background:linear-gradient(90deg,transparent,rgba(56,189,248,0.48) 28%,rgba(255,255,255,0.75) 50%,rgba(244,114,182,0.42) 72%,transparent);
+}
+
+.hero-top{display:flex;align-items:center;justify-content:space-between;gap:14px;flex-wrap:wrap;margin-bottom:14px}
+.brand{display:flex;align-items:center;gap:11px}
+.orb-mark{
+  width:14px;height:14px;border-radius:50%;background:#34d399;
+  box-shadow:0 0 0 5px rgba(52,211,153,0.22);
+}
+.hero-top h1{margin:0;font-size:23px;font-weight:700;letter-spacing:-0.01em;text-shadow:0 1px 2px rgba(0,0,0,0.45)}
+.hero-sub{margin:4px 0 0;font-size:13.5px;color:var(--ink-dim);max-width:740px}
+
+.hero-cta-row{display:flex;align-items:center;gap:10px;flex-wrap:wrap;margin-top:16px}
+.cta-link{
+  height:38px;padding:0 16px;border-radius:19px;font-size:13px;font-weight:700;
+  text-decoration:none;display:inline-flex;align-items:center;gap:7px;
+  border:1px solid rgba(255,255,255,0.22);background:rgba(255,255,255,0.10);color:#fff;
+}
+.cta-link.primary{background:linear-gradient(180deg,#34d399,#10b981);color:#042016;border-color:#a7f3d0}
+.cta-link.accent{background:rgba(56,189,248,0.24);border-color:rgba(125,211,252,0.58);color:#e0f2fe}
+.cta-link:hover{filter:brightness(1.08)}
+.cta-link:focus-visible{outline:2px solid #38bdf8;outline-offset:2px}
+
+/* Recommended Guided Path Bar */
+.path-strip{
+  margin-top:18px;padding:14px 16px;border-radius:20px;
+  background:rgba(255,255,255,0.06);border:1px solid rgba(255,255,255,0.12);
+}
+.path-head{display:flex;align-items:center;justify-content:space-between;gap:8px;flex-wrap:wrap;margin-bottom:10px}
+.path-steps{display:grid;grid-template-columns:repeat(6,1fr);gap:8px}
+.step-node{
+  padding:10px 11px;border-radius:14px;border:1px solid rgba(255,255,255,0.14);
+  background:rgba(4,7,14,0.46);color:#fff;text-decoration:none;
+  display:flex;flex-direction:column;gap:4px;transition:all 150ms ease;
+}
+.step-node:hover{background:rgba(56,189,248,0.18);border-color:rgba(125,211,252,0.56);transform:translateY(-2px)}
+.step-node.highlight{border-color:rgba(52,211,153,0.62);background:rgba(52,211,153,0.12)}
+.step-node:focus-visible{outline:2px solid #38bdf8;outline-offset:2px}
+.step-id{font:700 11px/1 ui-monospace,Consolas,monospace;color:#7dd3fc}
+.step-node.highlight .step-id{color:#34d399}
+.step-name{font-size:13px;font-weight:700}
+.step-desc{font-size:11.5px;color:var(--ink-dim);line-height:1.4}
+
+/* Six Direct Prototype Cards */
+.cards-grid{
+  margin-top:20px;display:grid;grid-template-columns:repeat(auto-fit,minmax(310px,1fr));gap:14px;
+}
+.proto-card{
+  position:relative;padding:18px;border-radius:26px;
+  background:linear-gradient(180deg,rgba(4,7,14,0.94) 0%,rgba(14,20,34,0.78) 65%,rgba(24,33,50,0.62) 100%);
+  border:1px solid rgba(255,255,255,0.20);
+  box-shadow:0 16px 40px rgba(0,0,0,0.38),inset 0 1px 0 rgba(255,255,255,0.22);
+  backdrop-filter:blur(18px);
+  color:#fff;display:flex;flex-direction:column;gap:10px;
+}
+.proto-card.featured{
+  border-color:rgba(52,211,153,0.55);
+  box-shadow:0 18px 46px rgba(0,0,0,0.44),0 0 0 1px rgba(52,211,153,0.20),inset 0 1px 0 rgba(255,255,255,0.26);
+}
+.card-head{display:flex;align-items:center;justify-content:space-between;gap:8px}
+.card-badge{
+  padding:3px 9px;border-radius:999px;font:700 11px/1.2 ui-monospace,Consolas,monospace;
+  background:rgba(56,189,248,0.22);color:#bae6fd;border:1px solid rgba(125,211,252,0.42);
+}
+.proto-card.featured .card-badge{background:rgba(52,211,153,0.24);color:#a7f3d0;border-color:rgba(52,211,153,0.55)}
+.card-title{margin:0;font-size:16.5px;font-weight:700}
+.card-body{margin:0;font-size:12.5px;color:var(--ink-dim);line-height:1.55;flex:1}
+.card-tags{display:flex;flex-wrap:wrap;gap:5px}
+.mini-tag{
+  font-size:11px;padding:2px 8px;border-radius:8px;
+  background:rgba(255,255,255,0.08);border:1px solid rgba(255,255,255,0.10);color:#e2e8f0;
+}
+.card-foot{display:flex;align-items:center;justify-content:space-between;gap:8px;padding-top:6px;border-top:1px solid rgba(255,255,255,0.10)}
+.open-link{
+  height:32px;padding:0 13px;border-radius:16px;font-size:12.5px;font-weight:700;text-decoration:none;
+  background:rgba(255,255,255,0.14);border:1px solid rgba(255,255,255,0.24);color:#fff;
+  display:inline-flex;align-items:center;gap:5px;
+}
+.proto-card.featured .open-link{background:linear-gradient(180deg,#34d399,#10b981);color:#042016;border-color:#a7f3d0}
+.open-link:hover{filter:brightness(1.08)}
+.open-link:focus-visible{outline:2px solid #38bdf8;outline-offset:2px}
+.note-ref{font-size:11.5px;color:var(--ink-faint)}
+
+/* Shared Merged Sample Preview Strip */
+.sample-strip{
+  margin-top:18px;padding:16px 18px;border-radius:24px;
+  background:rgba(4,7,14,0.84);border:1px solid rgba(255,255,255,0.18);
+  color:#fff;display:flex;align-items:center;justify-content:space-between;gap:16px;flex-wrap:wrap;
+}
+
+/* Edge Dock */
+.edge-dock{
+  position:fixed;bottom:12px;right:16px;z-index:80;
+  display:flex;align-items:center;gap:6px;padding:6px 10px;border-radius:22px;
+  background:linear-gradient(180deg,rgba(4,6,11,0.92),rgba(14,19,30,0.82));
+  border:1px solid rgba(255,255,255,0.20);box-shadow:0 14px 36px rgba(0,0,0,0.45);backdrop-filter:blur(18px);color:#fff;
+}
+.dock-btn{
+  height:30px;padding:0 10px;border-radius:15px;border:1px solid rgba(255,255,255,0.14);
+  background:rgba(255,255,255,0.07);color:#fff;font:500 12px/1 "Segoe UI","Microsoft YaHei UI",sans-serif;
+  display:inline-flex;align-items:center;gap:5px;cursor:pointer;white-space:nowrap;
+}
+.dock-btn:hover{background:rgba(255,255,255,0.16)}
+.dock-btn[aria-pressed="true"]{background:rgba(56,189,248,0.28);border-color:rgba(125,211,252,0.58);color:#e0f2fe}
+.dock-btn:focus-visible{outline:2px solid #38bdf8;outline-offset:2px}
+
+.live-toast{
+  position:fixed;top:14px;right:18px;z-index:95;
+  padding:7px 14px;border-radius:999px;font-size:12px;font-weight:600;
+  color:#fff;background:rgba(4,7,14,0.92);border:1px solid rgba(255,255,255,0.22);
+  box-shadow:0 10px 26px rgba(0,0,0,0.42);opacity:0;pointer-events:none;transition:opacity 160ms ease;
+}
+.live-toast.show{opacity:1}
+
+@media (max-width:840px){.path-steps{grid-template-columns:repeat(2,1fr)}}
+</style>
+</head>
+<body data-bg="dark">
+<div class="live-toast" id="toast" role="status" aria-live="polite"></div>
+
+<main class="page-wrap">
+  <header class="hero-sheet">
+    <div class="hero-top">
+      <div>
+        <div class="brand">
+          <span class="orb-mark"></span>
+          <h1>Monolith Next · 截图与灵动岛交互原型</h1>
+        </div>
+        <p class="hero-sub">
+          延续顶部深黑过渡到透光折射液态玻璃的视觉基准（控制中心外圆角 36 / 内边距 16 / 内卡片圆角 20 DIP）。六页共享同一虚构场景 <strong>SC-01（星澜工作室 · Release 2.4 性能评审）</strong> 与合并遮盖成品，全部纯离线可双击运行。
+        </p>
+      </div>
+    </div>
+
+    <div class="hero-cta-row">
+      <a class="cta-link primary" href="capture/index.html">从 G-01 开始完整体验 →</a>
+      <a class="cta-link accent" href="arrival/index.html">重点打磨：G-02 截图飞入灵动岛 →</a>
+      <a class="cta-link" href="island/index.html">直达 G-06 控制中心与多屏</a>
+    </div>
+
+    <!-- Recommended End-to-End Walkthrough Path -->
+    <nav class="path-strip" aria-label="推荐端到端演示路径">
+      <div class="path-head">
+        <strong style="font-size:13px">推荐完整体验路径（点击任一步直达，页间通过枚举片段联动）</strong>
+        <span style="font-size:11.5px;color:var(--ink-dim)">所有演示结果仅模拟，不读取真实屏幕或剪贴板</span>
+      </div>
+      <div class="path-steps">
+        <a class="step-node" href="capture/index.html">
+          <span class="step-id">G-01</span>
+          <span class="step-name">选区与实色遮盖</span>
+          <span class="step-desc">框选标注、工具条智能避让</span>
+        </a>
+        <a class="step-node highlight" href="arrival/index.html">
+          <span class="step-id">G-02 ★ 重点</span>
+          <span class="step-name">飞入灵动岛</span>
+          <span class="step-desc">先可粘贴再飞入、拖出与重试</span>
+        </a>
+        <a class="step-node" href="pins/index.html">
+          <span class="step-id">G-03</span>
+          <span class="step-name">双屏贴图与救援</span>
+          <span class="step-desc">穿透、一键解除与断屏找回</span>
+        </a>
+        <a class="step-node" href="clipboard/index.html">
+          <span class="step-id">G-04</span>
+          <span class="step-name">剪贴板历史</span>
+          <span class="step-desc">筛选搜索、全键盘与边界样本</span>
+        </a>
+        <a class="step-node" href="preferences/index.html">
+          <span class="step-id">G-05</span>
+          <span class="step-name">偏好与隐私</span>
+          <span class="step-desc">热键冲突撤销、纯内存组合</span>
+        </a>
+        <a class="step-node" href="island/index.html">
+          <span class="step-id">G-06</span>
+          <span class="step-name">日常岛与多屏</span>
+          <span class="step-desc">6 DIP 唤回、硬件缺失与抢占</span>
+        </a>
+      </div>
+    </nav>
+  </header>
+
+  <!-- Six Detailed Direct Cards -->
+  <section class="cards-grid" aria-label="六个原型页面详细入口">
+    <article class="proto-card">
+      <div class="card-head">
+        <span class="card-badge">G-01 · capture</span>
+        <span class="note-ref">含 capture/notes.md</span>
+      </div>
+      <h2 class="card-title">截图选区与液态玻璃工具条</h2>
+      <p class="card-body">支持反向框选、四角调整、Space 平移与方向键微调；实绘矩形、箭头、文字与完全不透明实色遮盖；右下角翻转、极窄折叠与跨屏三预设，双击或 Enter 输出已合并遮盖成品。</p>
+      <div class="card-tags">
+        <span class="mini-tag">源像素读数</span><span class="mini-tag">Esc 分层取消</span><span class="mini-tag">零面积禁复制</span>
+      </div>
+      <div class="card-foot">
+        <a class="open-link" href="capture/index.html">打开 G-01 →</a>
+        <a class="open-link" href="capture/index.html#corner" style="font-weight:500">右下角预设</a>
+      </div>
+    </article>
+
+    <article class="proto-card featured">
+      <div class="card-head">
+        <span class="card-badge">G-02 · arrival · 优先打磨</span>
+        <span class="note-ref">含 arrival/notes.md</span>
+      </div>
+      <h2 class="card-title">截图飞入灵动岛、拖出与失败恢复</h2>
+      <p class="card-body">进入自动演示并支持暂停、重播与 6 阶段逐帧检视。复制确认先于飞行结束；悬停延长预览、点击放大、拖到模拟聊天框锁定不收起；内置 AI 中途更新、连续双截图、重复通知去重、失败重试与旧请求迟到保护。</p>
+      <div class="card-tags">
+        <span class="mini-tag">贝塞尔弧线 + 弹簧</span><span class="mini-tag">拖出至聊天框</span><span class="mini-tag">迟到不覆盖</span>
+      </div>
+      <div class="card-foot">
+        <a class="open-link" href="arrival/index.html">打开 G-02 →</a>
+        <a class="open-link" href="arrival/index.html#retry" style="font-weight:500">失败重试剧本</a>
+      </div>
+    </article>
+
+    <article class="proto-card">
+      <div class="card-head">
+        <span class="card-badge">G-03 · pins</span>
+        <span class="note-ref">含 pins/notes.md</span>
+      </div>
+      <h2 class="card-title">双屏浮动贴图与救援控制中心</h2>
+      <p class="card-body">同一合并成品在主副屏各贴一份，支持独立平移、滚轮单张缩放、置顶、锁定与穿透。两张同时穿透仍可通过独立控制中心一键解除，支持断开副屏后找回屏外贴图，删除历史不影响贴图，静止零刷新循环。</p>
+      <div class="card-tags">
+        <span class="mini-tag">一键解除穿透</span><span class="mini-tag">断屏找回</span><span class="mini-tag">静止 0 Hz</span>
+      </div>
+      <div class="card-foot">
+        <a class="open-link" href="pins/index.html">打开 G-03 →</a>
+      </div>
+    </article>
+
+    <article class="proto-card">
+      <div class="card-head">
+        <span class="card-badge">G-04 · clipboard</span>
+        <span class="note-ref">含 clipboard/notes.md</span>
+      </div>
+      <h2 class="card-title">剪贴板历史与缩略图先显预览</h2>
+      <p class="card-body">全部 / 图片 / 文本 / 文件四筛选，固定项置顶、中英文搜索、列表与图片网格切换。内置空列表、无匹配、历史关闭、图片不可用、超长文本与透明 PNG 六类边界样本，区分“固定历史”与“贴到桌面”。</p>
+      <div class="card-tags">
+        <span class="mini-tag">全键盘导航</span><span class="mini-tag">清空仅删未固定</span><span class="mini-tag">重复截图去重</span>
+      </div>
+      <div class="card-foot">
+        <a class="open-link" href="clipboard/index.html">打开 G-04 →</a>
+      </div>
+    </article>
+
+    <article class="proto-card">
+      <div class="card-head">
+        <span class="card-badge">G-05 · preferences</span>
+        <span class="note-ref">含 preferences/notes.md</span>
+      </div>
+      <h2 class="card-title">截图偏好、快捷键冲突与隐私设置</h2>
+      <p class="card-body">延续现有设置窗口风格：截图/贴图热键控件内录制与冲突处理（拒绝 Win 键、保留原值、换键/取消、恢复默认可撤销）；5 项独立隐私开关与实时组合矩阵，诚实说明软件参考与系统材质退回。</p>
+      <div class="card-tags">
+        <span class="mini-tag">冲突保留原值</span><span class="mini-tag">纯内存敏感模式</span><span class="mini-tag">应用历史 ≠ 系统剪贴板</span>
+      </div>
+      <div class="card-foot">
+        <a class="open-link" href="preferences/index.html">打开 G-05 →</a>
+      </div>
+    </article>
+
+    <article class="proto-card">
+      <div class="card-head">
+        <span class="card-badge">G-06 · island</span>
+        <span class="note-ref">含 island/notes.md</span>
+      </div>
+      <h2 class="card-title">日常灵动岛、控制中心与多屏策略</h2>
+      <p class="card-body">胶囊 / 软预览 / 固定控制中心 / 退场四态，上沿 6 DIP 唤回、190ms 预览、240ms 收起且不抢工作编辑器焦点。涵盖音乐、AI、确认、截图、音量及 4 种硬件数据缺失格式，验证副屏视频、前台游戏与锁屏抢占。</p>
+      <div class="card-tags">
+        <span class="mini-tag">420×428 基准</span><span class="mini-tag">4 种遥测缺失</span><span class="mini-tag">锁屏不恢复旧图</span>
+      </div>
+      <div class="card-foot">
+        <a class="open-link" href="island/index.html">打开 G-06 →</a>
+      </div>
+    </article>
+  </section>
+
+  <section class="sample-strip" aria-label="验收文档说明">
+    <div>
+      <strong>整体验收与交接记录：</strong>根目录 <code>acceptance.md</code> 逐条记录 10 项端到端场景与各页三背景 × 三缩放的真实浏览器交互核验结果；各子目录 <code>notes.md</code> 含尺寸、状态机、时序与 Windows 原生实现差异说明。
+    </div>
+    <span style="font-size:12px;color:var(--ink-dim)">纯离线单文件 HTML · 无外链 · 无真实系统读写</span>
+  </section>
+</main>
+
+<!-- Floating Environment Dock -->
+<nav class="edge-dock" aria-label="总览环境切换">
+  <button type="button" class="dock-btn" data-bg-btn="dark" aria-pressed="true">深色</button>
+  <button type="button" class="dock-btn" data-bg-btn="light" aria-pressed="false">白底文档</button>
+  <button type="button" class="dock-btn" data-bg-btn="dense" aria-pressed="false">密集纹理</button>
+  <button type="button" class="dock-btn" data-zoom="1" aria-pressed="true">100%</button>
+  <button type="button" class="dock-btn" data-zoom="1.5" aria-pressed="false">150%</button>
+  <button type="button" class="dock-btn" data-zoom="2" aria-pressed="false">200%</button>
+  <button type="button" class="dock-btn" id="motionBtn" aria-pressed="false">降低动效：关</button>
+  <button type="button" class="dock-btn" id="resetBtn">重置</button>
+</nav>
+
+<script>
+(() => {
+  const toastEl = document.getElementById('toast');
+  const motionBtn = document.getElementById('motionBtn');
+  let reducedMotion = window.matchMedia && window.matchMedia('(prefers-reduced-motion: reduce)').matches;
+  let toastTimer = null;
+
+  function showToast(msg) {
+    toastEl.textContent = msg;
+    toastEl.classList.add('show');
+    clearTimeout(toastTimer);
+    toastTimer = setTimeout(() => toastEl.classList.remove('show'), 2200);
+  }
+
+  document.querySelectorAll('[data-bg-btn]').forEach(btn => {
+    btn.addEventListener('click', () => {
+      document.body.dataset.bg = btn.dataset.bgBtn;
+      document.querySelectorAll('[data-bg-btn]').forEach(b => b.setAttribute('aria-pressed', String(b === btn)));
+      showToast(`总览背景：${btn.textContent}`);
+    });
+  });
+
+  document.querySelectorAll('[data-zoom]').forEach(btn => {
+    btn.addEventListener('click', () => {
+      const z = parseFloat(btn.dataset.zoom);
+      document.documentElement.style.setProperty('--zoom', String(z));
+      document.querySelectorAll('[data-zoom]').forEach(b => b.setAttribute('aria-pressed', String(b === btn)));
+      showToast(`预览缩放：${Math.round(z * 100)}%（仅缩放界面预览，不改变子页源图像像素）`);
+    });
+  });
+
+  function syncMotion() {
+    document.body.classList.toggle('reduced-motion', reducedMotion);
+    motionBtn.setAttribute('aria-pressed', String(reducedMotion));
+    motionBtn.textContent = `降低动效：${reducedMotion ? '开' : '关'}`;
+  }
+  motionBtn.addEventListener('click', () => {
+    reducedMotion = !reducedMotion;
+    syncMotion();
+    showToast(reducedMotion ? '已开启降低动态效果' : '已恢复过渡动效');
+  });
+
+  document.getElementById('resetBtn').addEventListener('click', () => {
+    document.body.dataset.bg = 'dark';
+    document.documentElement.style.setProperty('--zoom', '1');
+    reducedMotion = false;
+    syncMotion();
+    document.querySelectorAll('[data-bg-btn]').forEach(b => b.setAttribute('aria-pressed', String(b.dataset.bgBtn === 'dark')));
+    document.querySelectorAll('[data-zoom]').forEach(b => b.setAttribute('aria-pressed', String(b.dataset.zoom === '1')));
+    showToast('已重置总览环境设置');
+  });
+
+  syncMotion();
+})();
+</script>
+</body>
+</html>

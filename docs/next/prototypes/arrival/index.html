@@ -1,0 +1,1257 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>G-02 截图飞入灵动岛、拖出与失败恢复 · Monolith Next 原型</title>
+<style>
+:root{
+  --ink:#ffffff;
+  --ink-dim:rgba(255,255,255,0.70);
+  --ink-faint:rgba(255,255,255,0.46);
+  --live:#34d399;
+  --warn:#fbbf24;
+  --danger:#fb7185;
+  --accent:#38bdf8;
+  --zoom:1;
+}
+*{box-sizing:border-box}
+html,body{margin:0;padding:0;height:100%;overflow:hidden;font:13.5px/1.45 "Segoe UI Variable Text","Segoe UI","Microsoft YaHei UI",system-ui,sans-serif;color:var(--ink);user-select:none;-webkit-font-smoothing:antialiased}
+body.reduced-motion,body.reduced-motion *{transition-duration:1ms !important;animation-duration:1ms !important}
+
+/* Three backgrounds */
+body[data-bg="dark"]{background:radial-gradient(1200px 760px at 22% 10%,#1a2644 0%,#0b1020 55%,#05070f 100%)}
+body[data-bg="light"]{background:linear-gradient(145deg,#ecf3ff 0%,#f8fafc 50%,#fff4e4 100%);color:#0f172a}
+body[data-bg="dense"]{
+  background-color:#121925;
+  background-image:
+    repeating-linear-gradient(45deg,rgba(56,189,248,0.16) 0 8px,rgba(244,63,94,0.12) 8px 16px,rgba(250,204,21,0.12) 16px 24px,rgba(52,211,153,0.14) 24px 32px),
+    repeating-linear-gradient(-45deg,rgba(255,255,255,0.07) 0 2px,transparent 2px 12px);
+}
+
+.viewport{position:relative;width:100vw;height:100vh;overflow:hidden;display:flex;align-items:center;justify-content:center}
+
+.stage-scaler{
+  position:relative;width:1160px;height:680px;
+  transform:scale(var(--zoom));transform-origin:center center;
+  transition:transform 220ms cubic-bezier(.22,1,.36,1);
+  border-radius:22px;overflow:hidden;
+  box-shadow:0 24px 72px rgba(0,0,0,0.48),0 0 0 1px rgba(255,255,255,0.14);
+}
+body[data-bg="light"] .stage-scaler{box-shadow:0 24px 66px rgba(15,23,42,0.16),0 0 0 1px rgba(15,23,42,0.12)}
+
+/* Desktop background inside stage */
+.desktop-scene{position:absolute;inset:0;overflow:hidden}
+body[data-bg="dark"] .desktop-scene{background:linear-gradient(155deg,#101a30 0%,#0a1020 58%,#131929 100%)}
+body[data-bg="light"] .desktop-scene{background:linear-gradient(150deg,#f8fafc 0%,#eef3fa 58%,#fef8ee 100%)}
+body[data-bg="dense"] .desktop-scene{
+  background-color:#151d2b;
+  background-image:
+    radial-gradient(circle at 20% 25%,rgba(56,189,248,0.22),transparent 42%),
+    radial-gradient(circle at 82% 76%,rgba(244,114,182,0.20),transparent 42%),
+    repeating-linear-gradient(90deg,rgba(255,255,255,0.06) 0 1px,transparent 1px 18px),
+    repeating-linear-gradient(0deg,rgba(255,255,255,0.06) 0 1px,transparent 1px 18px);
+}
+
+/* Mock desktop windows: Left Simulated Chat Dropzone, Right Shared Review Window */
+.mock-win{
+  position:absolute;border-radius:16px;overflow:hidden;
+  border:1px solid rgba(255,255,255,0.14);
+  background:rgba(15,23,38,0.92);color:#f1f5f9;
+  box-shadow:0 16px 38px rgba(0,0,0,0.34);
+  transition:border-color 160ms ease,box-shadow 160ms ease;
+}
+body[data-bg="light"] .mock-win{background:#ffffff;color:#0f172a;border-color:rgba(15,23,42,0.12);box-shadow:0 14px 36px rgba(15,23,42,0.10)}
+.mock-titlebar{
+  height:36px;padding:0 14px;display:flex;align-items:center;gap:8px;
+  border-bottom:1px solid rgba(255,255,255,0.08);font-size:12px;font-weight:600;
+}
+body[data-bg="light"] .mock-titlebar{border-bottom-color:rgba(15,23,42,0.08);background:#f8fafc}
+.dot{width:9px;height:9px;border-radius:50%;display:inline-block}
+.dot.r{background:#fb7185}.dot.y{background:#fbbf24}.dot.g{background:#34d399}
+
+/* Chat drop target window */
+.win-chat{left:34px;top:150px;width:458px;height:444px;display:flex;flex-direction:column}
+.win-chat.drop-hot{
+  border-color:#34d399 !important;
+  box-shadow:0 0 0 3px rgba(52,211,153,0.32),0 20px 44px rgba(0,0,0,0.42);
+}
+.chat-messages{flex:1;padding:14px;overflow-y:auto;display:flex;flex-direction:column;gap:10px}
+.chat-bubble{
+  max-width:92%;padding:10px 12px;border-radius:14px;font-size:12.5px;line-height:1.5;
+  background:rgba(255,255,255,0.07);border:1px solid rgba(255,255,255,0.09);
+}
+body[data-bg="light"] .chat-bubble{background:#f1f5f9;border-color:rgba(15,23,42,0.08)}
+.chat-bubble.mine{align-self:flex-end;background:rgba(56,189,248,0.16);border-color:rgba(56,189,248,0.32)}
+body[data-bg="light"] .chat-bubble.mine{background:#e0f2fe;border-color:#7dd3fc}
+.chat-dropzone{
+  margin:0 14px 14px;padding:12px 14px;border-radius:13px;
+  border:1.5px dashed rgba(56,189,248,0.45);
+  background:rgba(56,189,248,0.07);
+  text-align:center;font-size:12px;color:#7dd3fc;font-weight:600;
+  transition:all 150ms ease;
+}
+body[data-bg="light"] .chat-dropzone{color:#0369a1;background:#f0f9ff;border-color:#38bdf8}
+.win-chat.drop-hot .chat-dropzone{background:rgba(52,211,153,0.18);border-color:#34d399;color:#34d399;transform:scale(1.01)}
+body[data-bg="light"] .win-chat.drop-hot .chat-dropzone{color:#047857;background:#d1fae5}
+
+/* Right source window where screenshot lifts off */
+.win-source{left:526px;top:150px;width:596px;height:444px}
+.source-body{padding:14px 16px;position:relative}
+.freeze-frame{
+  position:relative;border-radius:14px;overflow:hidden;
+  border:1.5px solid rgba(255,255,255,0.16);
+  transition:border-color 180ms ease,box-shadow 180ms ease;
+}
+.freeze-frame.freezing{
+  border-color:#38bdf8;
+  box-shadow:0 0 0 2px rgba(56,189,248,0.28),0 14px 30px rgba(0,0,0,0.34);
+}
+.freeze-frame.confirmed{
+  border-color:#34d399;
+  box-shadow:0 0 0 3px rgba(52,211,153,0.42),0 14px 36px rgba(52,211,153,0.20);
+}
+.freeze-flash{
+  position:absolute;inset:0;background:#ffffff;opacity:0;pointer-events:none;
+  transition:opacity 180ms ease;
+}
+.freeze-flash.pop{opacity:0.42}
+
+/* Clipboard Ready Instant Badge (appears BEFORE flight ends!) */
+.clip-ready-badge{
+  position:absolute;right:38px;top:78px;z-index:26;
+  display:inline-flex;align-items:center;gap:7px;
+  padding:5px 12px;border-radius:999px;font-size:12px;font-weight:600;
+  color:#ecfdf5;
+  background:linear-gradient(180deg,rgba(4,24,18,0.94),rgba(6,54,40,0.82));
+  border:1px solid rgba(52,211,153,0.62);
+  box-shadow:0 10px 26px rgba(0,0,0,0.38);
+  opacity:0;transform:translateY(6px) scale(0.95);pointer-events:none;
+  transition:opacity 140ms ease,transform 180ms cubic-bezier(.22,1,.36,1);
+}
+.clip-ready-badge.show{opacity:1;transform:none}
+.clip-ready-badge.warn{
+  background:linear-gradient(180deg,rgba(32,20,4,0.95),rgba(58,36,8,0.86));
+  border-color:rgba(251,191,36,0.68);color:#fef3c7;
+}
+.clip-ready-badge.err{
+  background:linear-gradient(180deg,rgba(36,8,14,0.95),rgba(64,16,26,0.86));
+  border-color:rgba(251,113,133,0.72);color:#ffe4e6;
+}
+
+/* =====================================================================
+   OBSIDIAN-TO-LIQUID-GLASS DYNAMIC ISLAND (Hero focus of G-02!)
+   ===================================================================== */
+.island-anchor{
+  position:absolute;top:14px;left:50%;transform:translateX(-50%);z-index:40;
+  display:flex;flex-direction:column;align-items:center;
+}
+
+.island-shell{
+  position:relative;
+  width:248px;height:40px;border-radius:20px;
+  background:linear-gradient(180deg,rgba(2,3,6,0.98) 0%,rgba(6,9,15,0.90) 44%,rgba(16,22,34,0.62) 78%,rgba(28,36,52,0.44) 100%);
+  border:1px solid rgba(255,255,255,0.22);
+  box-shadow:
+    0 14px 36px rgba(0,0,0,0.48),
+    inset 0 1px 0 rgba(255,255,255,0.26),
+    inset 0 -1.5px 0 rgba(125,211,252,0.22),
+    inset 0 -6px 14px rgba(56,189,248,0.08);
+  backdrop-filter:blur(22px) saturate(175%);
+  overflow:hidden;
+  transition:
+    width 320ms cubic-bezier(.22,1.22,.36,1),
+    height 320ms cubic-bezier(.22,1.22,.36,1),
+    border-radius 320ms cubic-bezier(.22,1.22,.36,1),
+    box-shadow 240ms ease,
+    border-color 240ms ease;
+}
+/* Bottom luminous meniscus caustic matching dark/light-liquid-glass.png */
+.island-shell::after{
+  content:"";position:absolute;left:12%;right:12%;bottom:0;height:2px;pointer-events:none;
+  background:linear-gradient(90deg,transparent,rgba(56,189,248,0.45) 28%,rgba(255,255,255,0.72) 50%,rgba(244,114,182,0.42) 72%,transparent);
+  opacity:0.85;
+}
+.island-shell.expanded{
+  width:412px;height:112px;border-radius:30px;
+  box-shadow:
+    0 22px 58px rgba(0,0,0,0.56),
+    inset 0 1px 0 rgba(255,255,255,0.28),
+    inset 0 -1.5px 0 rgba(125,211,252,0.30);
+}
+.island-shell.error-state{
+  width:426px;height:118px;border-radius:30px;
+  border-color:rgba(251,191,36,0.58);
+}
+.island-shell.pulse{animation:islandPulse 280ms cubic-bezier(.22,1.3,.36,1)}
+@keyframes islandPulse{0%{transform:scale(1)}42%{transform:scale(1.035,1.06)}100%{transform:scale(1)}}
+
+/* Resting Pill Content */
+.island-pill-view{
+  position:absolute;inset:0;padding:0 15px;
+  display:flex;align-items:center;gap:9px;
+  opacity:1;transition:opacity 160ms ease;
+}
+.island-shell.expanded .island-pill-view,
+.island-shell.error-state .island-pill-view{opacity:0;pointer-events:none}
+
+.orb{width:9px;height:9px;border-radius:50%;flex:none;position:relative}
+.orb.live{background:#34d399;box-shadow:0 0 0 3.5px rgba(52,211,153,0.24)}
+.orb.warn{background:#fbbf24;box-shadow:0 0 0 3.5px rgba(251,191,36,0.25)}
+.orb.music{background:linear-gradient(135deg,#c084fc,#38bdf8);box-shadow:0 0 0 3px rgba(56,189,248,0.22)}
+.pill-title{font-weight:600;font-size:13px;color:#fff;white-space:nowrap;text-shadow:0 1px 2px rgba(0,0,0,0.45)}
+.pill-sub{font-size:12px;color:var(--ink-dim);white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
+.pill-right{margin-left:auto;font:600 12.5px/1 ui-monospace,Consolas,monospace;color:#34d399}
+
+/* Expanded Screenshot Arrival Card (inner platter R=16 inside outer R=30, pad=14) */
+.island-shot-view{
+  position:absolute;inset:0;padding:12px 14px;
+  display:flex;align-items:center;gap:12px;
+  opacity:0;pointer-events:none;transform:scale(0.96);
+  transition:opacity 180ms ease 60ms,transform 220ms cubic-bezier(.22,1,.36,1) 40ms;
+}
+.island-shell.expanded .island-shot-view,
+.island-shell.error-state .island-shot-view{opacity:1;pointer-events:auto;transform:none}
+
+.shot-thumb-slot{
+  position:relative;width:118px;height:82px;border-radius:16px;flex:none;overflow:hidden;
+  border:1px solid rgba(255,255,255,0.28);
+  background:#0d1424;
+  cursor:grab;touch-action:none;
+  box-shadow:0 8px 20px rgba(0,0,0,0.42);
+  transition:transform 160ms ease,border-color 160ms ease;
+}
+.shot-thumb-slot:hover{transform:scale(1.03);border-color:#7dd3fc}
+.shot-thumb-slot:active{cursor:grabbing;transform:scale(0.98)}
+.shot-thumb-slot svg{width:100%;height:100%;display:block}
+.drag-hint-pill{
+  position:absolute;left:5px;right:5px;bottom:4px;
+  font-size:9.5px;font-weight:600;text-align:center;color:#fff;
+  padding:1px 4px;border-radius:6px;background:rgba(4,7,14,0.78);
+  backdrop-filter:blur(6px);pointer-events:none;
+}
+
+.shot-info{flex:1;min-width:0;display:flex;flex-direction:column;gap:5px}
+.shot-top-row{display:flex;align-items:center;gap:6px}
+.shot-status-title{font-size:13.5px;font-weight:700;color:#fff;white-space:nowrap;overflow:hidden;text-overflow:ellipsis;text-shadow:0 1px 2px rgba(0,0,0,0.45)}
+.shot-meta{font-size:11.5px;color:var(--ink-dim);white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
+.shot-actions{display:flex;align-items:center;gap:6px;margin-top:2px;flex-wrap:wrap}
+.is-btn,.is-link{
+  height:27px;padding:0 9px;border-radius:13.5px;font:600 11.5px/1 "Segoe UI","Microsoft YaHei UI",sans-serif;
+  border:1px solid rgba(255,255,255,0.20);background:rgba(255,255,255,0.11);color:#fff;
+  display:inline-flex;align-items:center;gap:4px;cursor:pointer;text-decoration:none;white-space:nowrap;
+  transition:background 130ms ease,transform 90ms ease;
+}
+.is-btn:hover,.is-link:hover{background:rgba(255,255,255,0.20)}
+.is-btn:focus-visible,.is-link:focus-visible{outline:2px solid #38bdf8;outline-offset:2px}
+.is-btn.warn-act{background:rgba(251,191,36,0.26);border-color:rgba(251,191,36,0.62);color:#fef3c7}
+.is-btn.live-act{background:rgba(52,211,153,0.25);border-color:rgba(52,211,153,0.6);color:#d1fae5}
+
+/* Hold countdown hairline inside bottom of expanded island */
+.hold-bar-wrap{
+  position:absolute;left:22px;right:22px;bottom:4px;height:2.5px;border-radius:2px;
+  background:rgba(255,255,255,0.12);overflow:hidden;opacity:0;transition:opacity 160ms ease;
+}
+.island-shell.expanded .hold-bar-wrap{opacity:1}
+.hold-bar{height:100%;width:100%;background:linear-gradient(90deg,#38bdf8,#34d399);transform-origin:left center}
+
+/* Flying Thumbnail Actor */
+.fly-actor{
+  position:absolute;z-index:45;pointer-events:none;
+  border-radius:14px;overflow:hidden;
+  border:1.5px solid rgba(255,255,255,0.72);
+  box-shadow:0 18px 46px rgba(0,0,0,0.52),0 0 24px rgba(56,189,248,0.34);
+  transform-origin:center center;
+  opacity:0;display:none;
+}
+.fly-actor svg{display:block;width:100%;height:100%}
+
+/* Trajectory & Physics HUD overlay */
+.hud-svg{position:absolute;inset:0;width:100%;height:100%;pointer-events:none;z-index:35;opacity:0;transition:opacity 200ms ease}
+.hud-svg.visible{opacity:1}
+
+/* Drag Ghost following pointer */
+.drag-ghost{
+  position:fixed;z-index:90;width:142px;border-radius:14px;overflow:hidden;pointer-events:none;
+  border:1.5px solid rgba(125,211,252,0.85);
+  box-shadow:0 20px 48px rgba(0,0,0,0.55);
+  display:none;transform:translate(-50%,-50%) rotate(-2deg);
+}
+.drag-ghost svg{width:100%;display:block}
+.drag-ghost .ghost-tag{
+  background:rgba(4,7,14,0.92);color:#e0f2fe;font-size:10.5px;font-weight:600;
+  text-align:center;padding:3px 6px;
+}
+
+/* Lightbox Expanded Image Modal */
+.lightbox-backdrop{
+  position:absolute;inset:0;z-index:55;display:none;align-items:center;justify-content:center;
+  background:rgba(4,7,14,0.68);backdrop-filter:blur(10px);
+}
+.lightbox-backdrop.open{display:flex}
+.lightbox-card{
+  width:640px;padding:18px;border-radius:30px;
+  background:linear-gradient(180deg,rgba(4,6,11,0.96) 0%,rgba(14,20,32,0.88) 100%);
+  border:1px solid rgba(255,255,255,0.22);
+  box-shadow:0 28px 70px rgba(0,0,0,0.62);color:#fff;
+}
+.lb-head{display:flex;align-items:center;justify-content:space-between;margin-bottom:12px}
+.lb-img{border-radius:16px;overflow:hidden;border:1px solid rgba(255,255,255,0.18);background:#0c1322}
+.lb-img svg{width:100%;display:block}
+.lb-foot{display:flex;align-items:center;justify-content:space-between;gap:10px;margin-top:12px;flex-wrap:wrap}
+
+/* Timeline Scrubber Bar inside bottom of stage (compact liquid glass) */
+.timeline-bar{
+  position:absolute;left:34px;right:34px;bottom:14px;z-index:32;
+  padding:8px 14px;border-radius:20px;
+  background:linear-gradient(180deg,rgba(4,6,11,0.92),rgba(14,19,30,0.76));
+  border:1px solid rgba(255,255,255,0.20);
+  box-shadow:0 12px 32px rgba(0,0,0,0.42),inset 0 1px 0 rgba(255,255,255,0.20);
+  backdrop-filter:blur(18px);
+  display:flex;align-items:center;gap:10px;color:#fff;
+}
+.tl-stages{display:flex;align-items:center;gap:5px;flex:1;overflow-x:auto}
+.stage-pill{
+  height:28px;padding:0 10px;border-radius:14px;border:1px solid rgba(255,255,255,0.14);
+  background:rgba(255,255,255,0.06);color:var(--ink-dim);font:600 11.5px/1 "Segoe UI","Microsoft YaHei UI",sans-serif;
+  cursor:pointer;white-space:nowrap;transition:all 140ms ease;
+}
+.stage-pill:hover{background:rgba(255,255,255,0.14);color:#fff}
+.stage-pill.active{background:rgba(56,189,248,0.28);border-color:rgba(125,211,252,0.65);color:#fff}
+.stage-pill:focus-visible{outline:2px solid #38bdf8;outline-offset:2px}
+.tl-meta{font-size:11.5px;color:var(--ink-dim);white-space:nowrap;font-variant-numeric:tabular-nums}
+
+/* Status Telemetry Strip (clipboard state, dedup log) */
+.status-strip{
+  position:absolute;left:34px;top:70px;z-index:25;
+  display:flex;align-items:center;gap:8px;flex-wrap:wrap;max-width:340px;
+}
+.mini-chip{
+  padding:4px 10px;border-radius:999px;font-size:11.5px;font-weight:600;
+  background:rgba(4,7,14,0.82);color:#e2e8f0;border:1px solid rgba(255,255,255,0.18);
+  backdrop-filter:blur(12px);
+}
+.mini-chip strong{color:#34d399}
+.mini-chip.warn strong{color:#fbbf24}
+
+/* Edge-collapsed Debug & Scenarios Dock */
+.edge-dock{
+  position:fixed;bottom:10px;right:14px;z-index:65;
+  display:flex;align-items:center;gap:6px;padding:6px 10px;border-radius:22px;
+  background:linear-gradient(180deg,rgba(4,6,11,0.92),rgba(14,19,30,0.80));
+  border:1px solid rgba(255,255,255,0.20);
+  box-shadow:0 14px 36px rgba(0,0,0,0.45);backdrop-filter:blur(18px);color:#fff;
+}
+.dock-btn,.dock-link{
+  height:30px;padding:0 10px;border-radius:15px;border:1px solid rgba(255,255,255,0.14);
+  background:rgba(255,255,255,0.07);color:#fff;font:500 12px/1 "Segoe UI","Microsoft YaHei UI",sans-serif;
+  display:inline-flex;align-items:center;gap:5px;cursor:pointer;text-decoration:none;white-space:nowrap;
+}
+.dock-btn:hover,.dock-link:hover{background:rgba(255,255,255,0.16)}
+.dock-btn[aria-pressed="true"]{background:rgba(56,189,248,0.28);border-color:rgba(125,211,252,0.58);color:#e0f2fe}
+.dock-btn:focus-visible,.dock-link:focus-visible{outline:2px solid #38bdf8;outline-offset:2px}
+.dock-drawer{
+  position:fixed;bottom:54px;right:14px;z-index:64;
+  width:min(820px,calc(100vw - 28px));padding:15px 17px;border-radius:22px;
+  background:linear-gradient(180deg,rgba(4,6,11,0.96),rgba(15,21,34,0.90));
+  border:1px solid rgba(255,255,255,0.22);box-shadow:0 22px 54px rgba(0,0,0,0.58);
+  backdrop-filter:blur(22px);color:#fff;display:none;
+}
+.dock-drawer.open{display:grid;grid-template-columns:repeat(auto-fit,minmax(230px,1fr));gap:13px}
+.drawer-group h4{margin:0 0 7px;font-size:11.5px;color:var(--ink-dim);font-weight:600}
+.drawer-row{display:flex;flex-wrap:wrap;gap:6px}
+.drawer-note{font-size:11px;color:var(--ink-dim);margin-top:6px;line-height:1.45}
+
+.live-toast{
+  position:fixed;top:14px;right:18px;z-index:80;
+  padding:7px 14px;border-radius:999px;font-size:12px;font-weight:600;
+  color:#fff;background:rgba(4,7,14,0.92);border:1px solid rgba(255,255,255,0.22);
+  box-shadow:0 10px 26px rgba(0,0,0,0.42);opacity:0;pointer-events:none;transition:opacity 160ms ease;
+}
+.live-toast.show{opacity:1}
+</style>
+</head>
+<body data-bg="dark">
+<div class="live-toast" id="toast" role="status" aria-live="polite"></div>
+
+<div class="drag-ghost" id="dragGhost" aria-hidden="true">
+  <div id="dragGhostImg"></div>
+  <div class="ghost-tag">拖到聊天框发送成品（已合并遮盖）</div>
+</div>
+
+<main class="viewport" aria-label="G-02 截图飞入灵动岛交互演示">
+  <div class="stage-scaler" id="stage">
+    <div class="desktop-scene" aria-hidden="true"></div>
+
+    <!-- Trajectory & Physics HUD Overlay -->
+    <svg class="hud-svg" id="hudSvg" viewBox="0 0 1160 680" aria-hidden="true">
+      <defs>
+        <marker id="hudArr" viewBox="0 0 10 10" refX="7" refY="5" markerWidth="6" markerHeight="6" orient="auto">
+          <path d="M0 1L8 5L0 9Z" fill="#38bdf8"/>
+        </marker>
+      </defs>
+      <path id="hudPath" d="M824 345 Q730 105 446 68" fill="none" stroke="#38bdf8" stroke-width="2.2" stroke-dasharray="6 5" marker-end="url(#hudArr)"/>
+      <circle cx="824" cy="345" r="5" fill="#34d399"/>
+      <text x="836" y="349" fill="#d1fae5" font-size="11.5" font-weight="600">起点 P0 (824,345) · 选区中心</text>
+      <circle cx="730" cy="105" r="4" fill="#fbbf24"/>
+      <text x="742" y="108" fill="#fef3c7" font-size="11">贝塞尔控制点 C (730,105) · 上扬弧线</text>
+      <circle cx="446" cy="68" r="6" fill="none" stroke="#38bdf8" stroke-width="2"/>
+      <text x="278" y="90" fill="#bae6fd" font-size="11.5" font-weight="600">落点 P2 (446,68) · 胶囊左缩略图槽</text>
+      <rect x="760" y="54" width="366" height="74" rx="14" fill="rgba(4,7,14,0.88)" stroke="rgba(255,255,255,0.2)"/>
+      <text x="774" y="75" fill="#ffffff" font-size="11.5" font-weight="700">物理与打断参数（演示）</text>
+      <text x="774" y="94" fill="#cbd5e1" font-size="11">复制确认 80ms（先于飞行结束）· 飞行 260ms · 弹簧 ω=26 ζ=0.78</text>
+      <text x="774" y="112" fill="#94a3b8" font-size="11">可打断点：1) 飞行中被新截图接管 2) 悬停保活 3) 拖拽锁定不收起</text>
+    </svg>
+
+    <!-- Status Telemetry Strip -->
+    <div class="status-strip" aria-live="polite">
+      <div class="mini-chip" id="clipStateChip">剪贴板：<strong>待命中 (seq=17)</strong></div>
+      <div class="mini-chip" id="historyStateChip">应用历史：<strong>开启 (已记录)</strong></div>
+    </div>
+
+    <!-- Instant Copy-Ready Badge (explicitly confirms BEFORE flight finishes) -->
+    <div class="clip-ready-badge" id="clipReadyBadge" role="status" aria-live="polite">
+      <span class="orb live" style="width:7px;height:7px"></span>
+      <span id="clipReadyText">已复制 · 可直接 Ctrl+V 粘贴（先于飞入完成）</span>
+    </div>
+
+    <!-- HERO: Obsidian-to-Liquid-Glass Dynamic Island -->
+    <div class="island-anchor">
+      <section class="island-shell" id="island" aria-label="灵动岛截图到达预览">
+        <!-- Resting Pill State (Music / AI) -->
+        <div class="island-pill-view" id="islandPillView">
+          <span class="orb live" id="pillOrb"></span>
+          <span class="pill-title" id="pillTitle">Codex</span>
+          <span class="pill-sub" id="pillSub">思考中</span>
+          <span class="pill-right" id="pillRight">03:26</span>
+        </div>
+
+        <!-- Expanded Screenshot Arrival State -->
+        <div class="island-shot-view" id="islandShotView">
+          <div class="shot-thumb-slot" id="shotThumb" tabindex="0" role="button" aria-label="截图成品缩略图：点击查看大图，按住拖到左侧聊天框发送">
+            <div id="islandThumbSvg"></div>
+            <div class="drag-hint-pill">按住拖出 · 点击放大</div>
+          </div>
+          <div class="shot-info">
+            <div class="shot-top-row">
+              <span class="orb live" id="shotOrb"></span>
+              <span class="shot-status-title" id="shotTitle">已可粘贴 · SC-01 成品</span>
+            </div>
+            <div class="shot-meta" id="shotMeta">Commit #402 · 实色遮盖已合并 · 悬停延长预览</div>
+            <div class="shot-actions" id="shotActions">
+              <button type="button" class="is-btn" id="expandBtn" aria-label="展开大图预览">查看大图</button>
+              <button type="button" class="is-btn warn-act" id="retryBtn" style="display:none" aria-label="重试复制">重试复制</button>
+              <a class="is-link live-act" id="pinEntryLink" href="../pins/index.html#sc01-pin">贴到桌面</a>
+              <a class="is-link" id="historyEntryLink" href="../clipboard/index.html#sc01-recent">剪贴板历史</a>
+            </div>
+          </div>
+          <div class="hold-bar-wrap"><div class="hold-bar" id="holdBar"></div></div>
+        </div>
+      </section>
+    </div>
+
+    <!-- Flying Thumbnail Actor -->
+    <div class="fly-actor" id="flyActor" aria-hidden="true"></div>
+
+    <!-- Left: Simulated Chat Box (Drag-and-Drop Target) -->
+    <section class="mock-win win-chat" id="chatWindow" aria-label="模拟聊天框：可接收从灵动岛拖出的截图成品">
+      <div class="mock-titlebar">
+        <span class="dot r"></span><span class="dot y"></span><span class="dot g"></span>
+        <span>设计讨论群 · 模拟聊天框（拖放目标）</span>
+      </div>
+      <div class="chat-messages" id="chatMessages">
+        <div class="chat-bubble">
+          <strong>林澈：</strong>把刚截好的性能评审图直接从顶部灵动岛拖进来吧，我确认一下遮盖效果。
+        </div>
+      </div>
+      <div class="chat-dropzone" id="chatDropzone">
+        将灵动岛中的截图缩略图按住拖放到这里（拖动期间灵动岛不会自动收起）
+      </div>
+    </section>
+
+    <!-- Right: Source Capture Origin Window -->
+    <section class="mock-win win-source" aria-label="截图来源区域：统一场景 SC-01">
+      <div class="mock-titlebar">
+        <span class="dot r"></span><span class="dot y"></span><span class="dot g"></span>
+        <span>Q4 视觉与性能评审 · 截图起飞源</span>
+        <span style="margin-left:auto;font-size:11px;opacity:.7">640 × 380 源像素</span>
+      </div>
+      <div class="source-body">
+        <div class="freeze-frame" id="freezeFrame">
+          <div id="sourceCardSvg"></div>
+          <div class="freeze-flash" id="freezeFlash"></div>
+        </div>
+        <div style="margin-top:10px;display:flex;align-items:center;justify-content:space-between;gap:8px;flex-wrap:wrap">
+          <div style="font-size:12px;opacity:.78" id="scriptCaption">当前剧本：日常截图飞入（进入页面自动演示）</div>
+          <div style="display:flex;gap:6px;flex-wrap:wrap">
+            <button type="button" class="is-btn" id="replayQuickBtn">重播飞入</button>
+            <button type="button" class="is-btn" id="pauseQuickBtn">暂停</button>
+            <button type="button" class="is-btn" id="hudQuickBtn" aria-pressed="false">轨迹参数</button>
+          </div>
+        </div>
+      </div>
+    </section>
+
+    <!-- Bottom Stage Timeline Scrubber (逐阶段查看) -->
+    <div class="timeline-bar" role="region" aria-label="动画阶段时间线控制">
+      <button type="button" class="stage-pill" id="stepPlayBtn" aria-label="重播或继续">▶ 重播</button>
+      <div class="tl-stages" id="stageButtons" role="tablist" aria-label="逐阶段查看">
+        <button type="button" class="stage-pill" data-stage="0">1.选区冻结</button>
+        <button type="button" class="stage-pill" data-stage="1">2.确认提交</button>
+        <button type="button" class="stage-pill" data-stage="2">3.可粘贴就绪</button>
+        <button type="button" class="stage-pill" data-stage="3">4.弧线飞入</button>
+        <button type="button" class="stage-pill" data-stage="4">5.胶囊展开</button>
+        <button type="button" class="stage-pill" data-stage="5">6.悬停/回落</button>
+      </div>
+      <span class="tl-meta" id="tlMeta">t = 0 ms</span>
+    </div>
+
+    <!-- Lightbox Expanded Preview -->
+    <div class="lightbox-backdrop" id="lightbox" role="dialog" aria-modal="true" aria-label="截图成品大图预览">
+      <div class="lightbox-card">
+        <div class="lb-head">
+          <div style="font-weight:700;font-size:15px">SC-01 成品大图预览（演示）</div>
+          <button type="button" class="is-btn" id="closeLightboxBtn" aria-label="关闭大图预览">关闭 (Esc)</button>
+        </div>
+        <div class="lb-img" id="lightboxSvg"></div>
+        <div class="lb-foot">
+          <span style="font-size:12px;color:var(--ink-dim)">640 × 380 源像素 · 敏感凭证已由 100% 不透明实色块合并遮盖</span>
+          <div style="display:flex;gap:8px">
+            <a class="is-link live-act" href="../pins/index.html#sc01-pin">贴到桌面 (G-03)</a>
+            <a class="is-link" href="../clipboard/index.html#sc01-recent">查看历史 (G-04)</a>
+          </div>
+        </div>
+      </div>
+    </div>
+  </div>
+</main>
+
+<!-- Edge-Collapsed Scenarios & Environment Drawer -->
+<div class="dock-drawer" id="dockDrawer" role="region" aria-label="交互剧本与环境调试面板">
+  <div class="drawer-group">
+    <h4>三大交互剧本</h4>
+    <div class="drawer-row">
+      <button type="button" class="dock-btn" data-script="normal">日常截图飞入</button>
+      <button type="button" class="dock-btn" data-script="mid-ai">中途 AI 状态更新</button>
+      <button type="button" class="dock-btn" data-script="double-shot">连续两次主动截图</button>
+      <button type="button" class="dock-btn" data-script="dup-notify">重复系统通知去重</button>
+    </div>
+    <h4 style="margin-top:10px">异常恢复与竞争保护</h4>
+    <div class="drawer-row">
+      <button type="button" class="dock-btn" data-script="copy-fail">复制失败 + 重试</button>
+      <button type="button" class="dock-btn" data-script="stale-late">旧请求迟到不覆盖</button>
+    </div>
+  </div>
+  <div class="drawer-group">
+    <h4>背景基态 &amp; 隐私联动</h4>
+    <div class="drawer-row">
+      <button type="button" class="dock-btn" data-base="ai" aria-pressed="true">常态：AI 执行</button>
+      <button type="button" class="dock-btn" data-base="music" aria-pressed="false">常态：音乐播放</button>
+      <button type="button" class="dock-btn" id="historyToggleBtn" aria-pressed="true">记录历史：开</button>
+      <button type="button" class="dock-btn" id="motionBtn" aria-pressed="false">降低动效：关</button>
+    </div>
+    <div class="drawer-note">关闭历史后仍能正常预览、拖出与贴图；仅提示“不写入应用历史”。开启降低动效时直接切换胶囊状态，不沿屏幕飞行。</div>
+  </div>
+  <div class="drawer-group">
+    <h4>三背景 &amp; 三缩放预览</h4>
+    <div class="drawer-row">
+      <button type="button" class="dock-btn" data-bg-btn="dark" aria-pressed="true">深色</button>
+      <button type="button" class="dock-btn" data-bg-btn="light" aria-pressed="false">白底文档</button>
+      <button type="button" class="dock-btn" data-bg-btn="dense" aria-pressed="false">密集纹理</button>
+    </div>
+    <div class="drawer-row" style="margin-top:7px">
+      <button type="button" class="dock-btn" data-zoom="1" aria-pressed="true">100%</button>
+      <button type="button" class="dock-btn" data-zoom="1.5" aria-pressed="false">150%</button>
+      <button type="button" class="dock-btn" data-zoom="2" aria-pressed="false">200%</button>
+    </div>
+    <div class="drawer-note">此处为 <strong>界面预览缩放</strong>；截图成品仍按 <strong>640×380 源像素</strong> 提交与显示。</div>
+  </div>
+</div>
+
+<nav class="edge-dock" aria-label="原型快捷栏">
+  <a class="dock-link" href="../index.html">← 总览</a>
+  <a class="dock-link" href="../capture/index.html">G-01 截图</a>
+  <button type="button" class="dock-btn" id="drawerToggle" aria-expanded="false">剧本 / 异常 / 缩放</button>
+  <button type="button" class="dock-btn" id="resetBtn">重置</button>
+</nav>
+
+<script>
+(() => {
+  const stage = document.getElementById('stage');
+  const island = document.getElementById('island');
+  const pillOrb = document.getElementById('pillOrb');
+  const pillTitle = document.getElementById('pillTitle');
+  const pillSub = document.getElementById('pillSub');
+  const pillRight = document.getElementById('pillRight');
+  const shotThumb = document.getElementById('shotThumb');
+  const shotOrb = document.getElementById('shotOrb');
+  const shotTitle = document.getElementById('shotTitle');
+  const shotMeta = document.getElementById('shotMeta');
+  const retryBtn = document.getElementById('retryBtn');
+  const expandBtn = document.getElementById('expandBtn');
+  const holdBar = document.getElementById('holdBar');
+  const flyActor = document.getElementById('flyActor');
+  const hudSvg = document.getElementById('hudSvg');
+  const freezeFrame = document.getElementById('freezeFrame');
+  const freezeFlash = document.getElementById('freezeFlash');
+  const clipReadyBadge = document.getElementById('clipReadyBadge');
+  const clipReadyText = document.getElementById('clipReadyText');
+  const clipStateChip = document.getElementById('clipStateChip');
+  const historyStateChip = document.getElementById('historyStateChip');
+  const scriptCaption = document.getElementById('scriptCaption');
+  const tlMeta = document.getElementById('tlMeta');
+  const chatWindow = document.getElementById('chatWindow');
+  const chatMessages = document.getElementById('chatMessages');
+  const lightbox = document.getElementById('lightbox');
+  const closeLightboxBtn = document.getElementById('closeLightboxBtn');
+  const dragGhost = document.getElementById('dragGhost');
+  const dragGhostImg = document.getElementById('dragGhostImg');
+  const toastEl = document.getElementById('toast');
+  const drawerToggle = document.getElementById('drawerToggle');
+  const dockDrawer = document.getElementById('dockDrawer');
+  const motionBtn = document.getElementById('motionBtn');
+  const historyToggleBtn = document.getElementById('historyToggleBtn');
+  const pauseQuickBtn = document.getElementById('pauseQuickBtn');
+  const hudQuickBtn = document.getElementById('hudQuickBtn');
+
+  // Shared merged redacted artwork SC-01 (consistent across G-01..G-06)
+  function makeShotSVG(labelTag = 'SC-01', accent = '#34d399') {
+    return `<svg viewBox="0 0 560 320" xmlns="http://www.w3.org/2000/svg">
+      <rect width="560" height="320" fill="#0f172a"/>
+      <rect x="16" y="16" width="528" height="288" rx="16" fill="#162136" stroke="rgba(255,255,255,0.14)"/>
+      <text x="34" y="48" fill="#f8fafc" font-size="18" font-weight="700">Q4 视觉与性能评审 · ${labelTag} 合并成品</text>
+      <text x="34" y="69" fill="#94a3b8" font-size="12.5">420×428 控制中心面板 · 软件参考路径对照</text>
+      <rect x="34" y="86" width="154" height="66" rx="11" fill="rgba(255,255,255,0.06)"/>
+      <text x="48" y="109" fill="#94a3b8" font-size="12">动态 p50 耗时</text>
+      <text x="48" y="138" fill="${accent}" font-size="23" font-weight="700">13.9 ms</text>
+      <rect x="202" y="86" width="154" height="66" rx="11" fill="rgba(255,255,255,0.06)"/>
+      <text x="216" y="109" fill="#94a3b8" font-size="12">合成帧率</text>
+      <text x="216" y="138" fill="#ffffff" font-size="23" font-weight="700">60 FPS</text>
+      <polyline fill="none" stroke="${accent}" stroke-width="3" stroke-linecap="round" points="376,142 414,126 456,110 518,92"/>
+      <circle cx="518" cy="92" r="5" fill="#fff" stroke="${accent}" stroke-width="2.5"/>
+      <!-- Merged annotations -->
+      <rect x="30" y="82" width="162" height="74" rx="12" fill="none" stroke="#38bdf8" stroke-width="3"/>
+      <line x1="316" y1="184" x2="198" y2="128" stroke="#fb7185" stroke-width="3.2" stroke-linecap="round"/>
+      <polygon points="198,128 212,126 207,139" fill="#fb7185"/>
+      <rect x="294" y="170" width="224" height="32" rx="8" fill="#0b0d12" stroke="rgba(56,189,248,0.65)" stroke-width="1.4"/>
+      <text x="308" y="191" fill="#ffffff" font-size="14" font-weight="600">已复核：玻璃渲染达标</text>
+      <!-- 100% opaque solid redaction permanently hiding sensitive credentials -->
+      <rect x="34" y="220" width="492" height="58" rx="11" fill="rgba(251,113,133,0.10)" stroke="rgba(251,113,133,0.35)" stroke-dasharray="5 4"/>
+      <rect x="46" y="233" width="346" height="32" rx="6" fill="#0b0d12" fill-opacity="1"/>
+      <text x="404" y="253" fill="#94a3b8" font-size="12" font-weight="600">实色遮盖已合并</text>
+    </svg>`;
+  }
+
+  document.getElementById('sourceCardSvg').innerHTML = makeShotSVG('SC-01');
+  document.getElementById('islandThumbSvg').innerHTML = makeShotSVG('SC-01');
+  document.getElementById('lightboxSvg').innerHTML = makeShotSVG('SC-01');
+  dragGhostImg.innerHTML = makeShotSVG('SC-01');
+
+  // State
+  let zoom = 1;
+  let reducedMotion = window.matchMedia && window.matchMedia('(prefers-reduced-motion: reduce)').matches;
+  let historyOn = true;
+  let baseMode = 'ai'; // 'ai' | 'music'
+  let aiDone = false;
+  let commitId = 402;
+  let clipSeq = 17;
+  let clipOwner = '待命中';
+  let currentScript = 'normal';
+  let isHoveringIsland = false;
+  let isDraggingOut = false;
+  let isPaused = false;
+  let rafId = null;
+  let holdRafId = null;
+  let activeTimers = [];
+  let toastTimer = null;
+  let activeRetryKind = null; // 'fail' | 'stale' | null
+  let holdRemainingMs = 3800;
+  let lastHoldTick = 0;
+
+  function showToast(msg) {
+    toastEl.textContent = msg;
+    toastEl.classList.add('show');
+    clearTimeout(toastTimer);
+    toastTimer = setTimeout(() => toastEl.classList.remove('show'), 2500);
+  }
+
+  function clearScheduled() {
+    cancelAnimationFrame(rafId);
+    cancelAnimationFrame(holdRafId);
+    activeTimers.forEach(id => clearTimeout(id));
+    activeTimers = [];
+  }
+
+  function later(fn, ms) {
+    const id = setTimeout(fn, ms);
+    activeTimers.push(id);
+    return id;
+  }
+
+  function renderBasePill() {
+    if (baseMode === 'music') {
+      pillOrb.className = 'orb music';
+      pillTitle.textContent = 'Midnight City';
+      pillSub.textContent = 'M83 · 播放中';
+      pillRight.textContent = '19:55';
+      pillRight.style.color = 'rgba(255,255,255,0.72)';
+    } else if (aiDone) {
+      pillOrb.className = 'orb live';
+      pillTitle.textContent = 'Codex';
+      pillSub.textContent = '任务已完成';
+      pillRight.textContent = '完成';
+      pillRight.style.color = '#34d399';
+    } else {
+      pillOrb.className = 'orb live';
+      pillTitle.textContent = 'Codex';
+      pillSub.textContent = '思考中';
+      pillRight.textContent = '03:26';
+      pillRight.style.color = '#34d399';
+    }
+  }
+
+  function updateStatusChips() {
+    clipStateChip.innerHTML = `剪贴板：<strong>${clipOwner} (seq=${clipSeq})</strong>`;
+    clipStateChip.classList.toggle('warn', activeRetryKind !== null);
+    historyStateChip.innerHTML = historyOn
+      ? `应用历史：<strong>开启（记录同步）</strong>`
+      : `应用历史：<strong>已关闭（仅本次预览与贴图）</strong>`;
+    historyStateChip.classList.toggle('warn', !historyOn);
+  }
+
+  function setStageHighlight(idx, timeText) {
+    document.querySelectorAll('[data-stage]').forEach(btn => {
+      btn.classList.toggle('active', Number(btn.dataset.stage) === idx);
+    });
+    if (timeText !== undefined) tlMeta.textContent = timeText;
+  }
+
+  // Physics Bezier trajectory from source freeze-frame center to island left thumbnail slot
+  const P0 = { x: 824, y: 345, w: 560, h: 320 };
+  const CTRL = { x: 730, y: 105 };
+  const P2 = { x: 446, y: 68, w: 118, h: 82 };
+
+  function placeFlyActor(t) {
+    // Smooth easeOutCubic along quadratic Bezier
+    const u = 1 - Math.pow(1 - t, 3);
+    const inv = 1 - u;
+    const cx = inv * inv * P0.x + 2 * inv * u * CTRL.x + u * u * P2.x;
+    const cy = inv * inv * P0.y + 2 * inv * u * CTRL.y + u * u * P2.y;
+    const w = P0.w + (P2.w - P0.w) * u;
+    const h = P0.h + (P2.h - P0.h) * u;
+    const rot = Math.sin(u * Math.PI) * -4.2;
+    flyActor.style.display = 'block';
+    flyActor.style.opacity = String(t > 0.94 ? (1 - t) / 0.06 : 1);
+    flyActor.style.width = w + 'px';
+    flyActor.style.height = h + 'px';
+    flyActor.style.left = (cx - w / 2) + 'px';
+    flyActor.style.top = (cy - h / 2) + 'px';
+    flyActor.style.transform = `rotate(${rot.toFixed(2)}deg)`;
+    flyActor.style.borderRadius = (14 + 4 * u) + 'px';
+  }
+
+  function hideFlyActor() {
+    flyActor.style.display = 'none';
+    flyActor.style.opacity = '0';
+  }
+
+  function startHoldCountdown(totalMs = 3800) {
+    cancelAnimationFrame(holdRafId);
+    holdRemainingMs = totalMs;
+    lastHoldTick = performance.now();
+    function tick(now) {
+      const dt = now - lastHoldTick;
+      lastHoldTick = now;
+      if (!isPaused && !isHoveringIsland && !isDraggingOut && !lightbox.classList.contains('open') && activeRetryKind === null) {
+        holdRemainingMs = Math.max(0, holdRemainingMs - dt);
+      }
+      const ratio = holdRemainingMs / totalMs;
+      holdBar.style.transform = `scaleX(${ratio.toFixed(3)})`;
+      if (holdRemainingMs <= 0) {
+        collapseToResting();
+        return;
+      }
+      holdRafId = requestAnimationFrame(tick);
+    }
+    holdRafId = requestAnimationFrame(tick);
+  }
+
+  function collapseToResting() {
+    cancelAnimationFrame(holdRafId);
+    island.classList.remove('expanded', 'error-state');
+    clipReadyBadge.classList.remove('show');
+    freezeFrame.classList.remove('freezing', 'confirmed');
+    renderBasePill();
+    setStageHighlight(5, '已回落常态胶囊');
+  }
+
+  function expandIslandSuccess(tag, metaExtra = '') {
+    activeRetryKind = null;
+    retryBtn.style.display = 'none';
+    island.classList.remove('error-state');
+    island.classList.add('expanded');
+    shotOrb.className = 'orb live';
+    shotTitle.textContent = `已可粘贴 · ${tag} 成品`;
+    const histTxt = historyOn ? '已写入历史' : '未写入历史（隐私模式）';
+    shotMeta.textContent = `Commit #${commitId} · ${histTxt}${metaExtra ? ' · ' + metaExtra : ''}`;
+    document.getElementById('islandThumbSvg').innerHTML = makeShotSVG(tag);
+    document.getElementById('lightboxSvg').innerHTML = makeShotSVG(tag);
+    dragGhostImg.innerHTML = makeShotSVG(tag);
+    setStageHighlight(4, 't = 340 ms · 胶囊弹性展开');
+    startHoldCountdown(4200);
+  }
+
+  function runFlightSequence(opts = {}) {
+    const tag = opts.tag || 'SC-01';
+    const failCopy = !!opts.failCopy;
+    const staleLate = !!opts.staleLate;
+    const onMidFlight = opts.onMidFlight || null;
+
+    clearScheduled();
+    isPaused = false;
+    pauseQuickBtn.textContent = '暂停';
+    activeRetryKind = null;
+    retryBtn.style.display = 'none';
+    island.classList.remove('expanded', 'error-state', 'pulse');
+    clipReadyBadge.classList.remove('show', 'warn', 'err');
+    hideFlyActor();
+    renderBasePill();
+
+    // Stage 0: Freeze (0 ms)
+    freezeFrame.classList.add('freezing');
+    freezeFrame.classList.remove('confirmed');
+    setStageHighlight(0, 't = 0 ms · 选区冻结');
+
+    // Stage 1: Confirm (65 ms)
+    later(() => {
+      freezeFrame.classList.add('confirmed');
+      freezeFlash.classList.add('pop');
+      later(() => freezeFlash.classList.remove('pop'), 140);
+      setStageHighlight(1, `t = 65 ms · 确认 Commit #${commitId}`);
+    }, reducedMotion ? 10 : 65);
+
+    // Stage 2: Clipboard Commit Ready BEFORE flight ends (80 ms)
+    later(() => {
+      if (failCopy) {
+        activeRetryKind = 'fail';
+        clipReadyBadge.classList.add('show', 'err');
+        clipReadyText.textContent = '剪贴板占用失败 · 已保留成品，可立即重试';
+        island.classList.add('error-state');
+        shotOrb.className = 'orb warn';
+        shotTitle.textContent = '复制失败 · 已保留成品';
+        shotMeta.textContent = `Commit #${commitId} 写入被其他程序占用 · 成品未丢失`;
+        retryBtn.style.display = 'inline-flex';
+        retryBtn.textContent = '重试复制';
+        updateStatusChips();
+        setStageHighlight(2, 't = 80 ms · 复制失败保留成品');
+        showToast('模拟剪贴板占用失败：成品已保留，点击“重试复制”恢复');
+        return;
+      }
+
+      if (staleLate) {
+        // User copies external B while Commit #402 is delayed
+        clipSeq++;
+        clipOwner = '外部新内容 B';
+        updateStatusChips();
+        clipReadyBadge.classList.add('show', 'warn');
+        clipReadyText.textContent = `等待写入期间检测到外部新复制 (seq=${clipSeq})`;
+        setStageHighlight(2, 't = 120 ms · 检测到更新的剪贴板');
+        later(() => {
+          activeRetryKind = 'stale';
+          island.classList.add('error-state');
+          shotOrb.className = 'orb warn';
+          shotTitle.textContent = '旧请求迟到 · 未覆盖新内容 B';
+          shotMeta.textContent = `Commit #${commitId} 期望 seq=${clipSeq - 1}，当前 seq=${clipSeq}，已拦截覆盖`;
+          retryBtn.style.display = 'inline-flex';
+          retryBtn.textContent = '手动覆盖重试';
+          clipReadyText.textContent = '已拦截迟到提交，保留外部内容 B（可手动重试）';
+          updateStatusChips();
+          setStageHighlight(4, 't = 420 ms · 竞争保护生效');
+          showToast('旧请求迟到：已保护新剪贴板内容 B 不被覆盖');
+        }, reducedMotion ? 20 : 280);
+        return;
+      }
+
+      // Normal immediate success BEFORE flight finishes!
+      clipSeq++;
+      clipOwner = `${tag} 成品`;
+      updateStatusChips();
+      clipReadyBadge.classList.add('show');
+      clipReadyText.textContent = `已复制 · 可直接 Ctrl+V 粘贴（t=80ms，先于飞入完成）`;
+      setStageHighlight(2, 't = 80 ms · 已可粘贴（先于飞入）');
+
+      if (reducedMotion) {
+        if (onMidFlight) onMidFlight();
+        expandIslandSuccess(tag, '降低动效直切');
+        return;
+      }
+
+      // Stage 3: 260ms Arc Flight (t = 80..340 ms)
+      flyActor.innerHTML = makeShotSVG(tag, tag === 'SC-02' ? '#38bdf8' : '#34d399');
+      const flightDur = 260;
+      const startTs = performance.now();
+      let midFired = false;
+      let expandOverlapFired = false;
+
+      function stepFlight(now) {
+        if (isPaused) {
+          rafId = requestAnimationFrame(stepFlight);
+          return;
+        }
+        const elapsed = now - startTs;
+        const p = Math.min(1, elapsed / flightDur);
+        placeFlyActor(p);
+        if (p < 0.85) {
+          setStageHighlight(3, `t = ${Math.round(80 + elapsed)} ms · 弧线飞入 ${Math.round(p * 100)}%`);
+        }
+
+        if (!midFired && p >= 0.45 && onMidFlight) {
+          midFired = true;
+          onMidFlight();
+        }
+        if (!expandOverlapFired && p >= 0.85) {
+          expandOverlapFired = true;
+          expandIslandSuccess(tag);
+        }
+        if (p < 1) {
+          rafId = requestAnimationFrame(stepFlight);
+        } else {
+          hideFlyActor();
+        }
+      }
+      rafId = requestAnimationFrame(stepFlight);
+    }, reducedMotion ? 20 : 80);
+  }
+
+  // Interactive Stage Scrubber (逐阶段查看)
+  function inspectStage(idx) {
+    clearScheduled();
+    isPaused = true;
+    pauseQuickBtn.textContent = '继续';
+    activeRetryKind = null;
+    retryBtn.style.display = 'none';
+    island.classList.remove('expanded', 'error-state');
+    clipReadyBadge.classList.remove('show', 'warn', 'err');
+    freezeFrame.classList.remove('freezing', 'confirmed');
+    hideFlyActor();
+    renderBasePill();
+
+    if (idx === 0) {
+      freezeFrame.classList.add('freezing');
+      setStageHighlight(0, 't = 0 ms · 选区冻结，胶囊保持原状态');
+    } else if (idx === 1) {
+      freezeFrame.classList.add('confirmed');
+      freezeFlash.classList.add('pop');
+      setTimeout(() => freezeFlash.classList.remove('pop'), 180);
+      setStageHighlight(1, 't = 65 ms · 确认提交 Commit #402');
+    } else if (idx === 2) {
+      freezeFrame.classList.add('confirmed');
+      clipReadyBadge.classList.add('show');
+      clipReadyText.textContent = '已复制 · 可直接 Ctrl+V 粘贴（先于飞入完成）';
+      if (!reducedMotion) {
+        flyActor.innerHTML = makeShotSVG('SC-01');
+        placeFlyActor(0.12);
+      }
+      setStageHighlight(2, 't = 80 ms · 复制先于飞行完成');
+    } else if (idx === 3) {
+      clipReadyBadge.classList.add('show');
+      if (!reducedMotion) {
+        flyActor.innerHTML = makeShotSVG('SC-01');
+        placeFlyActor(0.56);
+        setStageHighlight(3, 't = 225 ms · 贝塞尔弧线中段（可打断）');
+      } else {
+        island.classList.add('expanded');
+        setStageHighlight(3, '降低动效模式：跳过飞行直接切换');
+      }
+    } else if (idx === 4) {
+      clipReadyBadge.classList.add('show');
+      island.classList.add('expanded');
+      shotOrb.className = 'orb live';
+      shotTitle.textContent = '已可粘贴 · SC-01 成品';
+      shotMeta.textContent = `Commit #${commitId} · 弹簧 ω=26 ζ=0.78 展开到位`;
+      holdBar.style.transform = 'scaleX(0.82)';
+      setStageHighlight(4, 't = 340 ms · 胶囊弹性展开');
+    } else if (idx === 5) {
+      renderBasePill();
+      setStageHighlight(5, 't = 4200 ms · 离开悬停 240ms 后回落常态');
+    }
+  }
+
+  // Named Scripts
+  function runScript(name) {
+    currentScript = name;
+    aiDone = false;
+    if (name === 'normal') {
+      commitId++;
+      scriptCaption.textContent = '当前剧本：日常截图飞入（复制先于动画完成，悬停延长，可拖出）';
+      runFlightSequence({ tag: 'SC-01' });
+    } else if (name === 'mid-ai') {
+      baseMode = 'ai';
+      aiDone = false;
+      commitId++;
+      scriptCaption.textContent = '当前剧本：动画中途 AI 状态更新（不打断截图预览，收起后展示“已完成”）';
+      runFlightSequence({
+        tag: 'SC-01',
+        onMidFlight: () => {
+          aiDone = true;
+          renderBasePill();
+          showToast('动画中途 AI 已完成：暂不抢占截图预览，回落后将呈现“任务已完成”');
+        }
+      });
+    } else if (name === 'double-shot') {
+      commitId++;
+      scriptCaption.textContent = '当前剧本：连续两次主动截图（第 2 次接管动画并明确反馈）';
+      runFlightSequence({ tag: 'SC-01' });
+      later(() => {
+        clearScheduled();
+        commitId++;
+        clipSeq++;
+        clipOwner = 'SC-02 连续截图';
+        updateStatusChips();
+        hideFlyActor();
+        island.classList.remove('pulse');
+        void island.offsetWidth;
+        island.classList.add('pulse');
+        expandIslandSuccess('SC-02', '第 2 次主动截图接管');
+        clipReadyBadge.classList.add('show');
+        clipReadyText.textContent = `连续第 2 次截图已就绪 (Commit #${commitId} · seq=${clipSeq})`;
+        showToast(`第 2 次主动截图 (Commit #${commitId}) 已接管并给出独立反馈`);
+      }, reducedMotion ? 60 : 220);
+    } else if (name === 'dup-notify') {
+      scriptCaption.textContent = '当前剧本：同一次重复系统通知（按 CommitId + 序列号去重，不重复起飞）';
+      if (!island.classList.contains('expanded')) {
+        expandIslandSuccess('SC-01');
+      }
+      const prevSeq = clipSeq;
+      shotMeta.textContent = `已去重：忽略相同来源重复通知 (Commit #${commitId}, seq=${prevSeq})`;
+      showToast(`检测到重复通知 seq=${prevSeq}：保留操作反馈，不重复弹出或重播飞行`);
+    } else if (name === 'copy-fail') {
+      commitId++;
+      scriptCaption.textContent = '当前剧本：复制失败保留成品（点击岛内“重试复制”可恢复）';
+      runFlightSequence({ tag: 'SC-01', failCopy: true });
+    } else if (name === 'stale-late') {
+      commitId++;
+      scriptCaption.textContent = '当前剧本：旧请求迟到不覆盖新剪贴板内容 B';
+      runFlightSequence({ tag: 'SC-01', staleLate: true });
+    }
+  }
+
+  // Hover extends preview; leaving resumes countdown after 240ms
+  island.addEventListener('pointerenter', () => {
+    isHoveringIsland = true;
+    if (island.classList.contains('expanded') && activeRetryKind === null) {
+      shotMeta.textContent = `悬停已延长预览（移开 240ms 后回落 · 可直接拖出）`;
+    }
+  });
+  island.addEventListener('pointerleave', () => {
+    isHoveringIsland = false;
+    if (island.classList.contains('expanded') && !isDraggingOut && activeRetryKind === null) {
+      shotMeta.textContent = `Commit #${commitId} · ${historyOn ? '已写入历史' : '未写入历史'} · 移开即将回落`;
+    }
+  });
+
+  // Retry button (for copy-fail and stale-late manual override)
+  retryBtn.addEventListener('click', () => {
+    clipSeq++;
+    clipOwner = 'SC-01 重试成功';
+    activeRetryKind = null;
+    updateStatusChips();
+    clipReadyBadge.classList.remove('warn', 'err');
+    clipReadyBadge.classList.add('show');
+    clipReadyText.textContent = `手动重试成功 · 已写入剪贴板 (seq=${clipSeq})`;
+    expandIslandSuccess('SC-01', '重试已成功');
+    showToast('重试复制成功，成品已可粘贴');
+  });
+
+  // Drag thumbnail out to Simulated Chat Box (forbids auto-collapse while dragging!)
+  let dragStartPos = null;
+  let didDrag = false;
+  shotThumb.addEventListener('pointerdown', (e) => {
+    if (e.button !== 0) return;
+    e.preventDefault();
+    dragStartPos = { x: e.clientX, y: e.clientY };
+    didDrag = false;
+    isDraggingOut = true;
+    shotMeta.textContent = '正在拖出成品…（拖动期间禁止自动收起）';
+  });
+
+  window.addEventListener('pointermove', (e) => {
+    if (!isDraggingOut || !dragStartPos) return;
+    if (!didDrag && Math.hypot(e.clientX - dragStartPos.x, e.clientY - dragStartPos.y) > 6) {
+      didDrag = true;
+      dragGhost.style.display = 'block';
+    }
+    if (didDrag) {
+      dragGhost.style.left = e.clientX + 'px';
+      dragGhost.style.top = e.clientY + 'px';
+      const cr = chatWindow.getBoundingClientRect();
+      const overChat = e.clientX >= cr.left && e.clientX <= cr.right && e.clientY >= cr.top && e.clientY <= cr.bottom;
+      chatWindow.classList.toggle('drop-hot', overChat);
+    }
+  });
+
+  function finishDrag(e) {
+    if (!isDraggingOut) return;
+    isDraggingOut = false;
+    dragGhost.style.display = 'none';
+    const cr = chatWindow.getBoundingClientRect();
+    const dropped = didDrag && e.clientX >= cr.left && e.clientX <= cr.right && e.clientY >= cr.top && e.clientY <= cr.bottom;
+    chatWindow.classList.remove('drop-hot');
+
+    if (dropped) {
+      const bubble = document.createElement('div');
+      bubble.className = 'chat-bubble mine';
+      bubble.innerHTML = `<div style="font-size:11px;opacity:.78;margin-bottom:6px"><strong>我</strong> · 刚刚拖入成品（已合并实色遮盖 · 演示）</div><div style="border-radius:10px;overflow:hidden;border:1px solid rgba(255,255,255,0.2)">${makeShotSVG('SC-01')}</div>`;
+      chatMessages.appendChild(bubble);
+      chatMessages.scrollTop = chatMessages.scrollHeight;
+      shotMeta.textContent = '已拖入模拟聊天框 · 成品遮盖保持完整';
+      showToast('拖放成功：模拟聊天框已收到合并遮盖后的成品图');
+    } else if (!didDrag) {
+      // Treated as a click -> open Lightbox
+      lightbox.classList.add('open');
+      closeLightboxBtn.focus();
+    }
+    dragStartPos = null;
+    didDrag = false;
+  }
+  window.addEventListener('pointerup', finishDrag);
+  window.addEventListener('pointercancel', finishDrag);
+
+  expandBtn.addEventListener('click', () => {
+    lightbox.classList.add('open');
+    closeLightboxBtn.focus();
+  });
+  closeLightboxBtn.addEventListener('click', () => lightbox.classList.remove('open'));
+  lightbox.addEventListener('click', (e) => { if (e.target === lightbox) lightbox.classList.remove('open'); });
+
+  // Keyboard support
+  shotThumb.addEventListener('keydown', (e) => {
+    if (e.key === 'Enter' || e.key === ' ') {
+      e.preventDefault();
+      lightbox.classList.add('open');
+      closeLightboxBtn.focus();
+    }
+  });
+  window.addEventListener('keydown', (e) => {
+    if (e.key === 'Escape') {
+      if (lightbox.classList.contains('open')) {
+        lightbox.classList.remove('open');
+        showToast('已关闭大图预览');
+      } else if (island.classList.contains('expanded') || island.classList.contains('error-state')) {
+        activeRetryKind = null;
+        collapseToResting();
+        showToast('Esc：灵动岛已收起回常态胶囊');
+      }
+    }
+  });
+
+  // Timeline & Quick Buttons
+  document.getElementById('replayQuickBtn').addEventListener('click', () => runScript(currentScript));
+  document.getElementById('stepPlayBtn').addEventListener('click', () => runScript(currentScript));
+  pauseQuickBtn.addEventListener('click', () => {
+    isPaused = !isPaused;
+    pauseQuickBtn.textContent = isPaused ? '继续' : '暂停';
+    showToast(isPaused ? '已暂停动画与回落计时' : '已继续动画与回落计时');
+  });
+  hudQuickBtn.addEventListener('click', () => {
+    const on = hudSvg.classList.toggle('visible');
+    hudQuickBtn.setAttribute('aria-pressed', String(on));
+    showToast(on ? '已显示贝塞尔路径、落点与弹簧参数' : '已隐藏路径透视层');
+  });
+  document.querySelectorAll('[data-stage]').forEach(btn => {
+    btn.addEventListener('click', () => inspectStage(Number(btn.dataset.stage)));
+  });
+
+  // Drawer & Environment Controls
+  drawerToggle.addEventListener('click', () => {
+    const open = dockDrawer.classList.toggle('open');
+    drawerToggle.setAttribute('aria-expanded', String(open));
+  });
+  document.querySelectorAll('[data-script]').forEach(btn => {
+    btn.addEventListener('click', () => runScript(btn.dataset.script));
+  });
+  document.querySelectorAll('[data-base]').forEach(btn => {
+    btn.addEventListener('click', () => {
+      baseMode = btn.dataset.base;
+      aiDone = false;
+      document.querySelectorAll('[data-base]').forEach(b => b.setAttribute('aria-pressed', String(b === btn)));
+      renderBasePill();
+      showToast(`常态背景已切换：${baseMode === 'music' ? '音乐播放 (Midnight City)' : 'AI 执行 (Codex)'}`);
+    });
+  });
+  historyToggleBtn.addEventListener('click', () => {
+    historyOn = !historyOn;
+    historyToggleBtn.setAttribute('aria-pressed', String(historyOn));
+    historyToggleBtn.textContent = `记录历史：${historyOn ? '开' : '关'}`;
+    updateStatusChips();
+    showToast(historyOn ? '已开启应用历史记录' : '已关闭历史：仍可预览、拖出与贴图，不写入历史');
+  });
+  function syncMotionUI() {
+    document.body.classList.toggle('reduced-motion', reducedMotion);
+    motionBtn.setAttribute('aria-pressed', String(reducedMotion));
+    motionBtn.textContent = `降低动效：${reducedMotion ? '开' : '关'}`;
+  }
+  motionBtn.addEventListener('click', () => {
+    reducedMotion = !reducedMotion;
+    syncMotionUI();
+    showToast(reducedMotion ? '降低动效已开启：直接切换胶囊，不沿屏幕飞行' : '已恢复弧线飞入与弹簧动效');
+  });
+  document.querySelectorAll('[data-bg-btn]').forEach(btn => {
+    btn.addEventListener('click', () => {
+      document.body.dataset.bg = btn.dataset.bgBtn;
+      document.querySelectorAll('[data-bg-btn]').forEach(b => b.setAttribute('aria-pressed', String(b === btn)));
+      showToast(`背景已切换：${btn.textContent}`);
+    });
+  });
+  document.querySelectorAll('[data-zoom]').forEach(btn => {
+    btn.addEventListener('click', () => {
+      zoom = parseFloat(btn.dataset.zoom);
+      document.documentElement.style.setProperty('--zoom', String(zoom));
+      document.querySelectorAll('[data-zoom]').forEach(b => b.setAttribute('aria-pressed', String(b === btn)));
+      showToast(`界面预览缩放：${Math.round(zoom * 100)}%`);
+    });
+  });
+  document.getElementById('resetBtn').addEventListener('click', () => {
+    zoom = 1;
+    document.documentElement.style.setProperty('--zoom', '1');
+    document.body.dataset.bg = 'dark';
+    historyOn = true;
+    baseMode = 'ai';
+    aiDone = false;
+    clipSeq = 17;
+    commitId = 402;
+    clipOwner = '待命中';
+    historyToggleBtn.setAttribute('aria-pressed', 'true');
+    historyToggleBtn.textContent = '记录历史：开';
+    document.querySelectorAll('[data-bg-btn]').forEach(b => b.setAttribute('aria-pressed', String(b.dataset.bgBtn === 'dark')));
+    document.querySelectorAll('[data-zoom]').forEach(b => b.setAttribute('aria-pressed', String(b.dataset.zoom === '1')));
+    document.querySelectorAll('[data-base]').forEach(b => b.setAttribute('aria-pressed', String(b.dataset.base === 'ai')));
+    chatMessages.innerHTML = '<div class="chat-bubble"><strong>林澈：</strong>把刚截好的性能评审图直接从顶部灵动岛拖进来吧，我确认一下遮盖效果。</div>';
+    updateStatusChips();
+    runScript('normal');
+  });
+
+  // URL hash dispatch (only enum tokens)
+  function initFromHash() {
+    const h = location.hash.replace(/^#/, '');
+    if (h.includes('retry') || h.includes('fail')) runScript('copy-fail');
+    else if (h.includes('stale')) runScript('stale-late');
+    else if (h.includes('private') || h.includes('history-off')) {
+      historyOn = false;
+      historyToggleBtn.setAttribute('aria-pressed', 'false');
+      historyToggleBtn.textContent = '记录历史：关';
+      updateStatusChips();
+      runScript('normal');
+    } else {
+      runScript('normal');
+    }
+  }
+
+  syncMotionUI();
+  updateStatusChips();
+  renderBasePill();
+  initFromHash();
+})();
+</script>
+</body>
+</html>
