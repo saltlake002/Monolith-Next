@@ -15,6 +15,11 @@ pub struct Target {
 #[derive(Default)]
 pub struct Context {
     pub ai_running: bool,
+    pub needs_input: bool,
+    pub finished: bool,
+    pub quota: bool,
+    pub failed: bool,
+    pub night: bool,
     pub hot: bool,
     pub playing: bool,
     pub gaming: bool,
@@ -26,6 +31,7 @@ pub enum Event {
     Face(u8),
     Touch { mode: Option<u8>, face: u8 },
     Enable(bool),
+    Pin(u16),
     Sample(Context),
     Disconnect,
     Applied(Target),
@@ -40,6 +46,10 @@ pub struct Director {
     pub label: &'static str,
     enabled: bool,
     manual: Option<Instant>,
+    pin: Option<(Instant, u8)>,
+    pub hold: u64,
+    pub profile: u8,
+    pub night_enabled: bool,
     music: Option<Instant>,
     game: Option<Instant>,
     heat: Option<Instant>,
@@ -59,10 +69,24 @@ impl Director {
             label: if enabled { "ARMED" } else { "MANUAL" },
             enabled,
             manual: None,
+            pin: None,
+            hold: MANUAL_HOLD_SECS,
+            profile: 0,
+            night_enabled: false,
             music: None,
             game: None,
             heat: None,
         }
+    }
+
+    pub fn remaining(&self, now: Instant) -> u16 {
+        let deadline = self
+            .pin
+            .map(|p| p.0)
+            .or_else(|| self.manual.map(|t| t + Duration::from_secs(self.hold)));
+        deadline.map_or(0, |d| {
+            d.saturating_duration_since(now).as_millis().div_ceil(1000) as u16
+        })
     }
 
     pub fn enabled(&self) -> bool {
@@ -82,7 +106,10 @@ impl Director {
                 self.manual = self.enabled.then_some(now);
                 t.mode = t.preferred;
                 self.label = if self.enabled { "OVERRIDE" } else { "MANUAL" };
-                t.dim = false;
+                if let Some((_, mode)) = &mut self.pin {
+                    *mode = t.mode;
+                    self.label = "PIN";
+                }
             }
             Event::Face(face) => {
                 t.face = face.min(3);
@@ -94,7 +121,24 @@ impl Director {
                     self.reduce(Event::Select(mode), now);
                 }
             }
+            Event::Pin(minutes) => {
+                self.manual = None;
+                self.pin = (self.enabled && minutes > 0).then(|| {
+                    (
+                        now + Duration::from_secs(u64::from(minutes.min(60)) * 60),
+                        t.mode,
+                    )
+                });
+                self.label = if self.pin.is_some() {
+                    "PIN"
+                } else if self.enabled {
+                    "ARMED"
+                } else {
+                    "MANUAL"
+                };
+            }
             Event::Enable(enabled) => {
+                self.pin = None;
                 self.enabled = enabled;
                 self.manual = None;
                 self.label = if enabled { "ARMED" } else { "MANUAL" };
@@ -104,10 +148,19 @@ impl Director {
                 self.heat = None;
                 self.music = None;
                 self.game = None;
-                t.mode = t.preferred;
-                t.dim = false;
+                self.manual = None;
+                self.pin = self.pin.filter(|(until, _)| *until > now);
+                t.mode = self.pin.map_or(t.preferred, |(_, mode)| mode);
             }
-            Event::Sample(c) if self.enabled => {
+            Event::Sample(c) => {
+                t.dim = self.night_enabled && c.night;
+                if !self.enabled {
+                    return;
+                }
+                self.pin = self.pin.filter(|(until, _)| *until > now);
+                if !recent(self.manual, self.hold) {
+                    self.manual = None;
+                }
                 if c.hot {
                     self.heat = Some(now);
                 }
@@ -117,17 +170,32 @@ impl Director {
                 if c.gaming {
                     self.game = Some(now);
                 }
-                t.dim = false;
-                // Keep sampling during a manual visit so expiry follows the current scene.
-                (t.mode, self.label) = if recent(self.manual, MANUAL_HOLD_SECS) {
+                let game = recent(self.game, 3);
+                let music = recent(self.music, 6);
+                // A pinned visit never changes the preferred page on its own.
+                (t.mode, self.label) = if let Some((_, mode)) = self.pin {
+                    (mode, "PIN")
+                } else if recent(self.manual, self.hold) {
                     (t.preferred, "OVERRIDE")
+                } else if c.needs_input {
+                    (3, "INPUT")
+                } else if recent(self.heat, 3) && self.profile != 0 {
+                    (0, "THERMAL ALERT")
+                } else if game && self.profile == 1 {
+                    (0, "GAMING · MON")
+                } else if c.quota {
+                    (3, "QUOTA")
+                } else if c.failed || c.finished {
+                    (3, if c.failed { "FAILED" } else { "DONE" })
+                } else if music && self.profile == 2 {
+                    (1, "MUSIC · AUD")
                 } else if c.ai_running {
                     (3, "AI · 04")
-                } else if recent(self.game, 3) {
+                } else if game {
                     (0, "GAMING · MON")
                 } else if recent(self.heat, 3) {
                     (0, "THERMAL ALERT")
-                } else if recent(self.music, 6) {
+                } else if music {
                     (1, "MUSIC · AUD")
                 } else if c.idle {
                     (2, "IDLE · CLOCK")
@@ -135,7 +203,6 @@ impl Director {
                     (t.preferred, "DESKTOP")
                 };
             }
-            Event::Sample(_) => {}
         }
     }
 }
@@ -197,6 +264,7 @@ mod tests {
                     hot,
                     playing,
                     idle,
+                    ..Default::default()
                 }),
                 now,
             );
@@ -301,5 +369,89 @@ mod tests {
         }
         d.reduce(Event::Face(2), now);
         assert_eq!((d.desired.preferred, d.desired.face), (0, 2));
+    }
+
+    #[test]
+    fn pin_expires_without_replacing_home_and_ignores_reconnect() {
+        let mut d = Director::new(4, 0, true);
+        let t = Instant::now();
+        d.reduce(
+            Event::Sample(Context {
+                playing: true,
+                ..Default::default()
+            }),
+            t,
+        );
+        d.reduce(Event::Pin(5), t);
+        d.reduce(Event::Disconnect, t);
+        d.reduce(Event::Resume, t);
+        d.reduce(
+            Event::Sample(Context {
+                ai_running: true,
+                ..Default::default()
+            }),
+            t,
+        );
+        assert_eq!((d.desired.mode, d.remaining(t)), (1, 300));
+        d.reduce(
+            Event::Sample(Context::default()),
+            t + Duration::from_secs(300),
+        );
+        assert_eq!(
+            (d.desired.mode, d.remaining(t + Duration::from_secs(300))),
+            (4, 0)
+        );
+    }
+    #[test]
+    fn priority_night_and_completion_are_independent() {
+        let mut d = Director::new(4, 0, true);
+        d.night_enabled = true;
+        let t = Instant::now();
+        for (profile, mode) in [(0, 3), (1, 0), (2, 1)] {
+            d.profile = profile;
+            d.reduce(
+                Event::Sample(Context {
+                    gaming: true,
+                    playing: true,
+                    ai_running: true,
+                    night: true,
+                    ..Default::default()
+                }),
+                t,
+            );
+            assert_eq!((d.desired.mode, d.desired.dim), (mode, true));
+            d.reduce(
+                Event::Sample(Context {
+                    gaming: true,
+                    needs_input: true,
+                    ..Default::default()
+                }),
+                t,
+            );
+            assert_eq!(d.desired.mode, 3);
+        }
+        d.reduce(
+            Event::Sample(Context {
+                finished: true,
+                ..Default::default()
+            }),
+            t + Duration::from_secs(7),
+        );
+        assert_eq!((d.desired.mode, d.label), (3, "DONE"));
+        d.reduce(
+            Event::Sample(Context::default()),
+            t + Duration::from_secs(8),
+        );
+        assert_eq!(d.desired.mode, 4);
+        d.reduce(Event::Enable(false), t);
+        d.reduce(
+            Event::Sample(Context {
+                gaming: true,
+                night: true,
+                ..Default::default()
+            }),
+            t,
+        );
+        assert_eq!((d.desired.mode, d.desired.dim), (4, true));
     }
 }

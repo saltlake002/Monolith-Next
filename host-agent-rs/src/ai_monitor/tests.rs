@@ -6,7 +6,9 @@ fn desktop_turns_are_independent_of_gemini_and_writer_locks() {
     turns.observe(50000, "inProgress", 1, None, None);
     turns.observe(50000, "interrupted", 49900, Some(49990), None);
     assert_eq!(turns.running, 0);
-    assert_eq!(turns.last_result, None);
+    assert_eq!(turns.last_result, Some(49990));
+    assert!(turns.failed);
+    let mut turns = CodexTurns::default();
     turns.observe(50000, "completed", 49800, Some(49980), None);
     assert_eq!(
         lane_state(false, turns.failed, turns.last_result, 50000),
@@ -784,4 +786,109 @@ fn cached_reader_sees_updates_and_releases_each_statement() {
     let missing = tmp.0.join("missing.sqlite");
     assert!(db.attach_desktop(&missing).is_none());
     assert!(!missing.exists());
+}
+
+#[test]
+fn only_live_work_items_set_detailed_phase() {
+    let home = TempHome::new("work_item");
+    create_mock_t3_db(
+        &home.0,
+        r#"
+      INSERT INTO orchestration_v2_projection_threads VALUES ('active',NULL,NULL);
+      INSERT INTO orchestration_v2_projection_runs VALUES ('active',1,'codex','running',datetime('now','-20 seconds'),NULL,'{}');
+      ALTER TABLE orchestration_v2_projection_runs ADD COLUMN run_id TEXT DEFAULT 'current';
+      CREATE TABLE orchestration_v2_projection_turn_items (thread_id TEXT,run_id TEXT,ordinal INTEGER,type TEXT,status TEXT);
+      INSERT INTO orchestration_v2_projection_turn_items VALUES
+        ('active','previous',9,'dynamic_tool','running'),
+        ('active','current',1,'reasoning','running'),
+        ('active','current',2,'command_execution','completed'),
+        ('active','current',3,'todo_list','running');
+      INSERT INTO orchestration_v2_projection_runtime_requests VALUES ('auth_refresh',datetime('now'),NULL);
+    "#,
+    );
+    let snap = read_t3_db_snapshot(&home.0, today_epoch());
+    assert_eq!(snap.pending_req_kind, None);
+    assert_eq!(snap.work, Some(TaskPhase::Thinking));
+    create_mock_t3_db(
+        &home.0,
+        "UPDATE orchestration_v2_projection_turn_items SET status='running' WHERE ordinal=2;",
+    );
+    assert_eq!(
+        read_t3_db_snapshot(&home.0, today_epoch()).work,
+        Some(TaskPhase::Executing)
+    );
+}
+
+#[test]
+fn notices_expire_without_retriggering_and_ack_silences_them() {
+    use TaskPhase::*;
+    let mut n = Notices::default();
+    let hook = WebhookOverride::default();
+    let start = Instant::now();
+    let t = |s| start + Duration::from_secs(s);
+    assert_eq!(
+        n.update(t(0), 0, Some(Finished), &hook, false),
+        Some(Finished)
+    );
+    assert_eq!(n.update(t(6), 0, None, &hook, false), None);
+    assert_eq!(n.update(t(8), 4, None, &hook, false), Some(Quota));
+    assert_eq!(n.update(t(20), 4, None, &hook, false), None);
+    assert_eq!(n.update(t(21), 12, None, &hook, false), Some(Quota));
+    assert_eq!(n.quota_slot, 3);
+    assert_eq!(n.update(t(22), 12, None, &hook, true), None);
+    assert_eq!(n.update(t(23), 12, None, &hook, false), None);
+    assert_eq!(
+        n.update(t(24), 12, Some(Failed), &hook, false),
+        Some(Failed)
+    );
+    assert_eq!(n.update(t(36), 12, None, &hook, false), None);
+}
+
+#[test]
+fn gemini_weekly_exhaustion_is_distinct_from_rounding_and_unknown() {
+    let home = TempHome::new("gemini_limits");
+    std::fs::write(home.0.join(".t3/caches/agy.json"),r#"{"enabled":true,"driver":"antigravity","usageLimits":{"checkedAt":"2026-12-15T08:00:00Z","windows":[{"id":"gemini-5h","usedPercent":99.9},{"id":"gemini-weekly","usedPercent":100},{"id":"3p-5h","usedPercent":100,"resetsAt":"2026-12-15T07:00:00Z"}]}}"#).unwrap();
+    let now = parse_iso8601_utc("2026-12-15T08:00:01Z").unwrap();
+    let rows = scan_quotas(&home.0, now);
+    assert_eq!((rows[2].rem_pct, rows[3].rem_pct), (1, 0));
+    assert_eq!(quota_masks(&rows), (8, 4));
+    assert_eq!(quota_masks(&scan_quotas(&home.0, now + 3600)), (0, 0));
+}
+
+#[test]
+fn live_requests_override_execution_and_skip_archived_threads() {
+    for (kind, phase) in [
+        ("command", TaskPhase::Approval),
+        ("file_change", TaskPhase::Approval),
+        ("user_input", TaskPhase::Input),
+    ] {
+        let home = TempHome::new(kind);
+        create_mock_t3_db(&home.0,&format!("
+        ALTER TABLE orchestration_v2_projection_runtime_requests ADD COLUMN thread_id TEXT;
+        ALTER TABLE orchestration_v2_projection_runtime_requests ADD COLUMN status TEXT;
+        INSERT INTO orchestration_v2_projection_threads VALUES ('active',NULL,NULL),('old',datetime('now'),NULL);
+        INSERT INTO orchestration_v2_projection_runs VALUES ('active',1,'codex','running',datetime('now','-20 seconds'),NULL,'{{}}');
+        INSERT INTO orchestration_v2_projection_runtime_requests VALUES
+        ('{kind}',datetime('now','-2 seconds'),NULL,'active','pending'),
+        ('auth_refresh',datetime('now'),NULL,'active','pending'),
+        ('user_input',datetime('now'),NULL,'old','pending'),
+        ('command',datetime('now'),NULL,'active','resolved');"));
+        let view = Mutex::new(crate::application::SharedState::default());
+        let ctrl = Mutex::new(SharedAiControl::default());
+        let stop = AtomicBool::new(false);
+        run_monitor(&home.0, &stop, &ctrl, &view, |batch| {
+            let st = view.lock().unwrap();
+            assert_eq!(st.ai_phase, phase);
+            assert!(st.ai_running && st.ai_seen.is_some());
+            assert!(matches!(
+                &batch[0].1,
+                wire::Command::AiBeacon {
+                    state: AI_STATE_ATTN,
+                    active: 1,
+                    ..
+                }
+            ));
+            stop.store(true, Ordering::Release);
+        });
+    }
 }

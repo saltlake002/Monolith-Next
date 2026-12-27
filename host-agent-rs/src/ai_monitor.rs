@@ -148,14 +148,22 @@ pub fn diagnose() -> bool {
         t3.valid
     );
     let combined = effective_codex(&native.unwrap_or_default(), &t3);
+    let rows = scan_quotas(&home, now);
+    let (empty, low) = quota_masks(&rows);
+    for (idx, row) in rows.iter().enumerate().filter(|(_, row)| row.rem_pct == 0) {
+        println!("exhausted={} resets_in={}", QUOTA_NAMES[idx], row.reset_str);
+    }
+    println!(
+        "work_item={:?} exhausted_windows={} low_windows={}",
+        t3.work,
+        empty.count_ones(),
+        low.count_ones()
+    );
     println!(
         "codex_active={} pending={} quota_windows={} tokens_available={}",
         combined.running,
         t3.pending_req_kind.is_some(),
-        scan_quotas(&home, now)
-            .iter()
-            .filter(|q| q.rem_pct >= 0)
-            .count(),
+        rows.iter().filter(|q| q.rem_pct >= 0).count(),
         scan_usage_summary(&home).is_some()
     );
     readable
@@ -226,10 +234,10 @@ fn resolve_beacon_display(
     let any_working = agy_working || cdx_working || hook_st == Some(AI_STATE_WORKING);
 
     let has_pending_req = cached_db.pending_req_kind.is_some();
-    let beacon_state = if let Some(hs) = hook_st {
-        hs
-    } else if has_pending_req && !acked {
+    let beacon_state = if has_pending_req && !acked {
         AI_STATE_ATTN
+    } else if let Some(hs) = hook_st {
+        hs
     } else if any_working {
         AI_STATE_WORKING
     } else if !acked && (agy_st == AI_STATE_ATTN || cdx_st == AI_STATE_ATTN) {
@@ -272,7 +280,7 @@ fn resolve_beacon_display(
         AI_STATE_READY => "TASK READY • TAP TO FOCUS".into(),
         AI_STATE_ATTN => {
             if let Some(ref kind) = cached_db.pending_req_kind {
-                if kind.contains("approval") {
+                if !kind.contains("input") {
                     "APPROVAL REQUIRED • T3".into()
                 } else {
                     "WAITING FOR YOUR INPUT".into()
@@ -282,7 +290,7 @@ fn resolve_beacon_display(
             } else if agy_st == AI_STATE_ATTN || cdx_st == AI_STATE_ATTN {
                 "RUN FAILED • CHECK APP".into()
             } else {
-                "LOW 5H QUOTA WARNING".into()
+                "LOW QUOTA WARNING".into()
             }
         }
         _ if !native_ok && !t3_ok => "SOURCES OFFLINE".into(),
@@ -391,6 +399,76 @@ pub fn start(
     handle
 }
 
+use monolith_bridge::TaskPhase;
+
+const QUOTA_NAMES: [&str; 6] = [
+    "CODEX 5H",
+    "CODEX 7D",
+    "GEMINI 5H",
+    "GEMINI 7D",
+    "3P 5H",
+    "3P 7D",
+];
+
+fn quota_masks(rows: &[QuotaRow]) -> (u8, u8) {
+    let (mut empty, mut low) = (0, 0);
+    for (i, q) in rows.iter().enumerate().take(6) {
+        match q.rem_pct {
+            0 => empty |= 1 << i,
+            1..=15 => low |= 1 << i,
+            _ => {}
+        }
+    }
+    (empty, low)
+}
+
+#[derive(Default)]
+struct Notices {
+    last: Option<(TaskPhase, Instant)>,
+    exhausted: u8,
+    quota_slot: usize,
+    hook: Option<Instant>,
+}
+impl Notices {
+    fn update(
+        &mut self,
+        now: Instant,
+        exhausted: u8,
+        result: Option<TaskPhase>,
+        hook: &WebhookOverride,
+        acked: bool,
+    ) -> Option<TaskPhase> {
+        let newly_empty = exhausted & !self.exhausted;
+        if newly_empty != 0 {
+            self.quota_slot = newly_empty.trailing_zeros() as usize;
+        }
+        self.exhausted = exhausted;
+        let fresh = hook.until.is_some() && self.hook != hook.until;
+        self.hook = hook.until;
+        let notice = match (fresh, hook.state) {
+            (true, Some(AI_STATE_READY)) => Some(TaskPhase::Finished),
+            (true, Some(AI_STATE_ATTN)) => Some(TaskPhase::Alert),
+            (true, Some(AI_STATE_WORKING)) => {
+                self.last = None;
+                None
+            }
+            _ if result == Some(TaskPhase::Failed) => result,
+            _ if newly_empty != 0 => Some(TaskPhase::Quota),
+            _ => result,
+        };
+        if let Some(p) = notice {
+            self.last = Some((p, now));
+        }
+        self.last = self.last.filter(|(p, t)| {
+            !acked
+                && (*p != TaskPhase::Quota || exhausted & (1 << self.quota_slot) != 0)
+                && now.saturating_duration_since(*t).as_secs()
+                    < if *p == TaskPhase::Finished { 6 } else { 12 }
+        });
+        self.last.map(|(p, _)| p)
+    }
+}
+
 fn run_monitor(
     home: &Path,
     stop: &AtomicBool,
@@ -404,6 +482,10 @@ fn run_monitor(
     let feed = (!cfg!(test))
         .then(monolith_bridge::ActivityFeed::start)
         .flatten();
+    let task_feed = (!cfg!(test))
+        .then(monolith_bridge::TaskFeed::start)
+        .flatten();
+    let mut notices = Notices::default();
     let mut last_heavy_scan = Instant::now() - Duration::from_secs(60);
     let mut cached_quotas = [
         QuotaRow::default(),
@@ -434,7 +516,9 @@ fn run_monitor(
             .map(|d| d.as_secs() as i64)
             .unwrap_or(0);
 
-        let need_heavy = now_inst.duration_since(last_heavy_scan) >= Duration::from_secs(5);
+        let requested = ctrl.lock().unwrap_or_else(|e| e.into_inner()).force_resync;
+        let need_heavy =
+            requested || now_inst.duration_since(last_heavy_scan) >= Duration::from_secs(5);
         if need_heavy {
             last_heavy_scan = now_inst;
             cached_quotas = scan_quotas(home, now_epoch);
@@ -454,13 +538,15 @@ fn run_monitor(
         // a handle open. Poll actual turn state independently of file dates.
         native.record(now_inst, readers.native(home, now_epoch));
         let sig = t3_db_signature(home);
-        if should_poll_t3_db(
-            last_db_sig.as_ref(),
-            &sig,
-            native.value.t3_fallback.running,
-            &t3.value,
-            now_inst.duration_since(last_db_poll),
-        ) {
+        if requested
+            || should_poll_t3_db(
+                last_db_sig.as_ref(),
+                &sig,
+                native.value.t3_fallback.running,
+                &t3.value,
+                now_inst.duration_since(last_db_poll),
+            )
+        {
             let snapshot = readers.t3(home, now_epoch);
             // A schema change in Gemini or approvals must not suppress a valid Codex projection.
             let valid = snapshot.valid || snapshot.codex.is_some();
@@ -489,8 +575,8 @@ fn run_monitor(
         );
         let (cdx_st, cdx_age) = lane_state(cdx_working, cdx.failed, cdx.last_result, now_epoch);
 
-        let low_quota = cached_quotas[0].rem_pct >= 0 && cached_quotas[0].rem_pct <= 15
-            || cached_quotas[2].rem_pct >= 0 && cached_quotas[2].rem_pct <= 15;
+        let (exhausted, low) = quota_masks(&cached_quotas);
+        let low_quota = low | exhausted != 0;
 
         let latest_done_ep = cached_db
             .agy_last_done_epoch
@@ -498,7 +584,22 @@ fn run_monitor(
             .max(cdx.last_result.unwrap_or(0));
         let cur_req_ep = cached_db.pending_req_epoch.unwrap_or(0);
         let any_working_raw = agy_working || cdx_working;
-        let new_event = (any_working_raw && !prev_working)
+        let result = (latest_done_ep > last_seen_done_ep
+            && (0..=5).contains(&(now_epoch - latest_done_ep)))
+        .then(|| {
+            let failed = if cdx.last_result == Some(latest_done_ep) {
+                cdx.failed
+            } else {
+                cached_db.agy_last_failed
+            };
+            if failed {
+                TaskPhase::Failed
+            } else {
+                TaskPhase::Finished
+            }
+        });
+        let new_event = exhausted & !notices.exhausted != 0
+            || (any_working_raw && !prev_working)
             || latest_done_ep > last_seen_done_ep
             || (cur_req_ep > last_seen_req_ep && cur_req_ep > 0);
         if latest_done_ep > last_seen_done_ep {
@@ -520,7 +621,7 @@ fn run_monitor(
             (c.acked, f, c.webhook.clone())
         };
 
-        let (beacon_state, agy_st, cdx_st, any_working, headline) = resolve_beacon_display(
+        let (mut beacon_state, agy_st, cdx_st, any_working, mut headline) = resolve_beacon_display(
             cached_db,
             &cdx,
             (agy_st, cdx_st),
@@ -530,11 +631,79 @@ fn run_monitor(
             native.success.is_some(),
         );
         // A webhook can be the only signal for a lane. Never count a T3 mirror twice.
-        let active_cnt = cached_db
+        let notice = notices.update(now_inst, exhausted, result, &hook, acked);
+        let codex = cdx.running.max(u8::from(cdx_st == AI_STATE_WORKING));
+        let gemini = cached_db
             .agy_running_cnt
-            .max(u8::from(agy_st == AI_STATE_WORKING))
-            .saturating_add(cdx.running.max(u8::from(cdx_st == AI_STATE_WORKING)))
-            .max(u8::from(any_working));
+            .max(u8::from(agy_st == AI_STATE_WORKING));
+        let active_cnt = codex.saturating_add(gemini).max(u8::from(any_working));
+        let phase = if let Some(req) = cached_db.pending_req_kind.as_deref().filter(|_| !acked) {
+            if req.contains("input") {
+                headline = "WAITING FOR YOUR INPUT".into();
+                TaskPhase::Input
+            } else {
+                headline = "APPROVAL REQUIRED • T3".into();
+                TaskPhase::Approval
+            }
+        } else if let Some(p) = notice.filter(|p| *p != TaskPhase::Finished || !any_working) {
+            if p == TaskPhase::Quota {
+                beacon_state = AI_STATE_ATTN;
+                let idx = notices.quota_slot;
+                let name = QUOTA_NAMES[idx];
+                headline = format!("{name} EMPTY {}", cached_quotas[idx].reset_str);
+            } else if p == TaskPhase::Failed {
+                beacon_state = AI_STATE_ATTN;
+                headline = "FAILED / INTERRUPTED".into();
+            }
+            p
+        } else if any_working {
+            let work = cached_db.work.unwrap_or(TaskPhase::Running);
+            if hook.headline.is_none() && beacon_state == AI_STATE_WORKING {
+                if active_cnt > 1
+                    && (work != TaskPhase::Running || (codex > 0 && gemini > 0 && active_cnt > 2))
+                {
+                    headline = format!("CDX x{codex} + AGY x{gemini}");
+                } else if matches!(work, TaskPhase::Thinking | TaskPhase::Executing) {
+                    headline = format!(
+                        "{} {}",
+                        if codex > 0 { "CODEX" } else { "GEMINI" },
+                        if work == TaskPhase::Thinking {
+                            "THINKING"
+                        } else {
+                            "EXECUTING"
+                        }
+                    );
+                }
+            }
+            work
+        } else if !cached_db.valid && native.success.is_none() && hook.state.is_none() {
+            TaskPhase::Offline
+        } else {
+            TaskPhase::Idle
+        };
+        if !acked
+            && beacon_state == AI_STATE_ATTN
+            && hook.state.is_none()
+            && cached_db.pending_req_kind.is_none()
+            && agy_st != AI_STATE_ATTN
+            && cdx_st != AI_STATE_ATTN
+            && phase != TaskPhase::Quota
+            && phase != TaskPhase::Failed
+            && low_quota
+        {
+            let idx = if exhausted != 0 { exhausted } else { low }.trailing_zeros() as usize;
+            let q = &cached_quotas[idx];
+            headline = format!("{} {}% {}", QUOTA_NAMES[idx], q.rem_pct, q.reset_str);
+        }
+        if let Some(f) = &task_feed {
+            f.publish(monolith_bridge::Tasks {
+                phase,
+                codex,
+                gemini,
+                exhausted,
+                low,
+            });
+        }
         if any_working {
             if !prev_working {
                 fallback_work_since = Some(now_inst);
@@ -602,7 +771,13 @@ fn run_monitor(
             usage,
             cached_quotas
                 .iter()
-                .map(|q| format!("{} {}%", q.label, q.rem_pct))
+                .map(|q| {
+                    if q.rem_pct < 0 {
+                        format!("{} —", q.label)
+                    } else {
+                        format!("{} {}% {}", q.label, q.rem_pct, q.reset_str)
+                    }
+                })
                 .collect::<Vec<_>>()
                 .join("    "),
         ]
@@ -610,6 +785,8 @@ fn run_monitor(
         {
             let mut st = view.lock().unwrap_or_else(|e| e.into_inner());
             st.ai_running = any_working;
+            st.ai_seen = Some(now_inst);
+            st.ai_phase = phase;
             st.ai_rows = rows;
         }
         frames.push(wire::Command::AiBeacon {

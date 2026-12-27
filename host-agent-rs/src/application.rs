@@ -36,6 +36,10 @@ pub enum ControlCmd {
     DeviceAction(String),
     SetAutoPilot(bool),
     SetIdle(u16),
+    Profile(u8),
+    Hold(u16),
+    Pin(u16),
+    Night(bool),
     SetDemo(bool),
     ToggleTaskbar,
     SetTaskbarHideFullscreen(bool),
@@ -73,6 +77,14 @@ impl From<monolith_bridge::Choice> for ControlCmd {
             Rescan => Self::RescanUsb,
             Gallery(v) => Self::ShowGallerySlot(v),
             ReadGallery => Self::ReadGallery,
+            Profile(n) => Self::Profile(n),
+            Hold(n) => Self::Hold(n),
+            Pin(n) => Self::Pin(n),
+            Night(n) => Self::Night(n),
+            PixelToggle => Self::ToggleTaskbar,
+            PixelStyle(n) => Self::SetTaskbarStyle(n),
+            PixelHide(v) => Self::SetTaskbarHideFullscreen(v),
+            RefreshAi => Self::RefreshAi,
             Ack => Self::DeviceAction("AI_ACK".into()),
         }
     }
@@ -148,6 +160,10 @@ pub struct SharedState {
     pub taskbar_hide_fullscreen: bool,
     pub idle_timeout_sec: u16,
     pub ai_running: bool,
+    pub ai_phase: monolith_bridge::TaskPhase,
+    pub ai_seen: Option<Instant>,
+    pub glass_active: bool,
+    pub scene: monolith_bridge::SceneInfo,
     pub audio_visible: bool,
     pub ai_rows: Arc<[String]>,
     pub auto_pilot: bool,
@@ -203,6 +219,14 @@ impl Default for SharedState {
             taskbar_hide_fullscreen: true,
             idle_timeout_sec: 180,
             ai_running: false,
+            ai_phase: Default::default(),
+            ai_seen: None,
+            glass_active: false,
+            scene: monolith_bridge::SceneInfo {
+                profile: 1,
+                hold: 8,
+                ..Default::default()
+            },
             audio_visible: false,
             ai_rows: Default::default(),
             auto_pilot: false,
@@ -215,8 +239,19 @@ type Shared = Arc<Mutex<SharedState>>;
 
 pub fn context(state: &Shared, m: Metrics, idle: bool) -> Context {
     let s = state.lock().unwrap_or_else(|e| e.into_inner());
+    use monolith_bridge::TaskPhase::*;
+    let live = s.ai_seen.is_some_and(|at| at.elapsed().as_secs() < 4);
+    let mut time: windows_sys::Win32::Foundation::SYSTEMTIME = unsafe { std::mem::zeroed() };
+    unsafe {
+        windows_sys::Win32::System::SystemInformation::GetLocalTime(&mut time);
+    }
     Context {
-        ai_running: s.ai_running,
+        night: !(7..23).contains(&time.wHour),
+        ai_running: live && s.ai_running,
+        needs_input: live && matches!(s.ai_phase, Approval | Input | Alert),
+        finished: live && s.ai_phase == Finished,
+        quota: live && s.ai_phase == Quota,
+        failed: live && s.ai_phase == Failed,
         playing: s.audio.playing,
         hot: (m.fresh & metrics::CPU_TEMP != 0 && m.cpu_temp >= s.cpu_alert_c as f32)
             || (m.fresh & metrics::GPU_TEMP != 0 && m.gpu_temp >= s.gpu_alert_c as f32),

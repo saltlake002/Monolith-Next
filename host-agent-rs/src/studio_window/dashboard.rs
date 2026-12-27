@@ -58,6 +58,7 @@ fn actions(page: StudioPage, st: &SharedState) -> &'static [&'static str] {
         ],
         StudioPage::Gallery => &["上传素材", "刷新清单", "画廊时钟", "删除选中", "清空画廊"],
         StudioPage::AiHub => &["刷新数据", "打开 T3", "清除提醒", "切到 AI", "切到用量"],
+        StudioPage::Taskbar | StudioPage::Automation if st.glass_active => &["打开桌面副屏设置  ↗"],
         StudioPage::Automation if st.auto_pilot => &["自动场景：开启", "− 30 秒", "+ 30 秒"],
         StudioPage::Automation => &["自动场景：关闭", "− 30 秒", "+ 30 秒"],
         StudioPage::Taskbar => &["显示像素条", "全屏避让", "玻璃", "黑曜石", "矩阵"],
@@ -191,6 +192,9 @@ impl StudioRuntime {
         }
         if self.page != StudioPage::Gallery || matches!(i, 1 | 2) {
             self.confirm_danger = None;
+        }
+        if st.glass_active && matches!(self.page, StudioPage::Automation | StudioPage::Taskbar) {
+            return self.open_glass_settings();
         }
         match (self.page, i) {
             (StudioPage::Overview, 5) => self.action_rescan_usb(),
@@ -688,7 +692,37 @@ impl StudioRenderer {
             }
             StudioPage::Automation => {
                 row(0, "自动场景", on(st.auto_pilot));
-                row(1, "当前调度", &st.auto_pilot_scene);
+                let scene = st.scene;
+                let reason = match st.auto_pilot_scene.as_ref() {
+                    "MANUAL" => "手动模式",
+                    "PIN" => "临时锁页",
+                    "OVERRIDE" => "手动停留",
+                    "INPUT" => "等待处理",
+                    "QUOTA" => "额度已用尽",
+                    "DONE" => "任务完成",
+                    "FAILED" => "任务失败或中断",
+                    "THERMAL ALERT" => "温度预警",
+                    "GAMING · MON" => "游戏监控",
+                    "MUSIC · AUD" => "音乐播放",
+                    "AI · 04" => "AI 运行中",
+                    "IDLE · CLOCK" => "空闲时钟",
+                    "DESKTOP" => "默认页面",
+                    "ARMED" => "自动待命",
+                    other => other,
+                };
+                row(
+                    1,
+                    "当前调度",
+                    &if scene.remaining > 0 {
+                        format!(
+                            "{reason}    {:02}:{:02}",
+                            scene.remaining / 60,
+                            scene.remaining % 60
+                        )
+                    } else {
+                        reason.to_owned()
+                    },
+                );
                 row(2, "空闲延时", &format!("{} 秒", st.idle_timeout_sec));
                 row(3, "当前目标页", mode_cn(st.device_mode));
                 row(
@@ -703,13 +737,23 @@ impl StudioRenderer {
                     5,
                     "切换规则",
                     &format!(
-                        "手动选择保留 {} 秒，随后按 AI > 游戏 > 音乐 > 空闲 自动调度",
-                        monolith_core::MANUAL_HOLD_SECS
+                        "{}优先    /    手动停留 {} 秒    /    夜间降亮{}",
+                        ["AI", "游戏", "音乐"][scene.profile.min(2) as usize],
+                        scene.hold,
+                        if scene.dim { "中" } else { on(scene.night) }
                     ),
                 );
             }
             StudioPage::Taskbar => {
-                row(0, "像素条", on(st.taskbar_visible));
+                row(
+                    0,
+                    "像素条",
+                    if st.glass_active {
+                        "桌面任务栏运行中，像素条暂时隐藏"
+                    } else {
+                        on(st.taskbar_visible)
+                    },
+                );
                 row(1, "全屏自动隐藏", on(st.taskbar_hide_fullscreen));
                 row(
                     2,
@@ -727,6 +771,9 @@ impl StudioRenderer {
         for (i, base_label) in a.iter().enumerate() {
             let r = page_action_rect(v.page, i, a.len());
             let (label, kind, enabled) = match (v.page, i) {
+                (StudioPage::Taskbar | StudioPage::Automation, _) if st.glass_active => {
+                    (*base_label, ButtonKind::Primary, true)
+                }
                 (StudioPage::Overview, 5) => (*base_label, ButtonKind::Normal, true),
                 (StudioPage::Overview, _) => (
                     *base_label,

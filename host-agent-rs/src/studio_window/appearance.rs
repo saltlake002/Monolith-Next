@@ -221,158 +221,39 @@ impl StudioRenderer {
             fs_hint,
         );
 
-        // Left Panel: Taskbar Pixel Bar
+        // Daily controls have one home. Standalone Studio still owns the pixel bar.
         self.fill_rect(rt, b, CARD_TASKBAR, COL_SURFACE);
-        self.fill_rect(
-            rt,
-            b,
-            RectF::new(CARD_TASKBAR.x, CARD_TASKBAR.y, CARD_TASKBAR.w, 26.0),
-            COL_RAIL,
-        );
-        self.line(
-            rt,
-            b,
-            CARD_TASKBAR.x,
-            CARD_TASKBAR.y + 26.0,
-            CARD_TASKBAR.x + CARD_TASKBAR.w,
-            CARD_TASKBAR.y + 26.0,
-            COL_RULE_DIM,
-            1.0,
-        );
-        self.fill_rect(
-            rt,
-            b,
-            RectF::new(CARD_TASKBAR.x + 14.0, CARD_TASKBAR.y + 10.0, 5.0, 5.0),
-            if st.taskbar_visible {
-                COL_GREEN
-            } else {
-                COL_DIM
-            },
-        );
+        let (hint, label) = if st.glass_active {
+            (
+                "桌面任务栏已连接，像素条自动隐藏。场景、夜间亮度和像素条可在桌面统一设置。",
+                "打开桌面副屏设置  ↗",
+            )
+        } else {
+            (
+                "桌面未连接。可在像素条页面调整显示样式和全屏避让。",
+                "管理像素条",
+            )
+        };
         self.text(
             rt,
             b,
-            &self.fonts.mono_sm,
-            "TASKBAR PIXEL BAR · 任务栏像素条",
-            RectF::new(
-                CARD_TASKBAR.x + 26.0,
-                CARD_TASKBAR.y,
-                CARD_TASKBAR.w - 36.0,
-                26.0,
-            ),
+            &self.fonts.body_semi,
+            hint,
+            RectF::new(262., 490., 646., 44.),
             COL_SILVER,
             Align::Left,
             true,
         );
-
-        let tb_dim = !st.taskbar_visible;
-        self.draw_panel_row_toggle(
+        self.draw_button_styled(
             rt,
             b,
-            TOGGLE_TASKBAR,
-            "任务栏像素条",
-            "底部任务栏左侧常驻显示",
-            st.taskbar_visible,
-            hover
-                .map(|(x, y)| TOGGLE_TASKBAR.contains(x, y))
-                .unwrap_or(false),
-            false,
+            BTN_OPEN_GLASS,
+            label,
+            hover.is_some_and(|(x, y)| BTN_OPEN_GLASS.contains(x, y)),
+            true,
+            ButtonKind::Primary,
             accent,
         );
-        self.line(
-            rt,
-            b,
-            CARD_TASKBAR.x + 14.0,
-            540.0,
-            CARD_TASKBAR.x + CARD_TASKBAR.w - 14.0,
-            540.0,
-            COL_RULE_DIM,
-            1.0,
-        );
-        self.draw_panel_row_toggle(
-            rt,
-            b,
-            TOGGLE_TASKBAR_FS,
-            "全屏游戏保持显示",
-            "进入全屏自动防误触鼠标穿透",
-            !st.taskbar_hide_fullscreen,
-            hover
-                .map(|(x, y)| TOGGLE_TASKBAR_FS.contains(x, y))
-                .unwrap_or(false),
-            tb_dim,
-            accent,
-        );
-        self.line(
-            rt,
-            b,
-            CARD_TASKBAR.x + 14.0,
-            584.0,
-            CARD_TASKBAR.x + CARD_TASKBAR.w - 14.0,
-            584.0,
-            COL_RULE_DIM,
-            1.0,
-        );
-        {
-            let r = BTN_TASKBAR_STYLE;
-            let hov = hover.map(|(x, y)| r.contains(x, y)).unwrap_or(false);
-            let style_idx = (st.taskbar_style as usize).min(2);
-            if hov {
-                self.fill_rect(rt, b, r, COL_HOVER);
-            }
-            self.text(
-                rt,
-                b,
-                &self.fonts.body_semi,
-                "像素底衬风格",
-                RectF::new(r.x + 14.0, r.y + 6.0, r.w - 140.0, 17.0),
-                if tb_dim {
-                    if hov {
-                        COL_SILVER
-                    } else {
-                        COL_MUTED
-                    }
-                } else {
-                    COL_WHITE
-                },
-                Align::Left,
-                true,
-            );
-            self.text(
-                rt,
-                b,
-                &self.fonts.small,
-                "点击循环切换 3 种风格",
-                RectF::new(r.x + 14.0, r.y + 23.0, r.w - 140.0, 16.0),
-                if tb_dim { COL_DIM } else { COL_MUTED },
-                Align::Left,
-                true,
-            );
-            let pill = RectF::new(r.x + r.w - 118.0, r.y + 10.0, 104.0, 22.0);
-            self.fill_rect(rt, b, pill, if tb_dim { COL_RAIL } else { COL_ACTIVE });
-            self.stroke_rect(
-                rt,
-                b,
-                pill,
-                if hov {
-                    COL_SILVER
-                } else if tb_dim {
-                    COL_RULE_DIM
-                } else {
-                    COL_RULE
-                },
-                1.0,
-            );
-            self.text(
-                rt,
-                b,
-                &self.fonts.mono_sm,
-                &format!("{} ›", TASKBAR_STYLE_NAMES[style_idx]),
-                pill,
-                if tb_dim { COL_MUTED } else { COL_WHITE },
-                Align::Center,
-                true,
-            );
-        }
         self.stroke_rect(rt, b, CARD_TASKBAR, COL_RULE, 1.0);
 
         self.line(rt, b, 240.0, 638.0, 930.0, 638.0, COL_RULE_DIM, 1.0);

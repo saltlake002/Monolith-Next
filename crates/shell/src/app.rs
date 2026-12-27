@@ -541,9 +541,11 @@ impl App {
             }
             Tick::Device => {
                 if self.panel() == Some(&What::Settings(Page::Display)) {
-                    let next = monolith_bridge::DisplayState::latest();
+                    let pair = monolith_bridge::DisplayState::with_publisher();
+                    let next = pair.map(|(device, _)| device);
+                    let scene = pair.and_then(|(_, pid)| monolith_bridge::SceneInfo::latest(pid));
                     let present = next.is_some() || monolith_bridge::agent_running();
-                    if next != self.st.display || present != self.st.agent_present {
+                    if next != self.st.display || scene != self.st.scene || present != self.st.agent_present {
                         if next.is_none() || (self.st.display.is_some_and(|d| d.connected) && next.is_some_and(|d| !d.connected)) {
                             self.st.panel_light = None;
                             if matches!(self.grab, crate::input::Grab::Slide(Slide::PanelLight, ..)) {
@@ -555,6 +557,7 @@ impl App {
                         }
                         self.st.agent_present = present;
                         self.st.display = next;
+                        self.st.scene = scene;
                         self.dirty |= topic::VIEW;
                     }
                     self.after(Tick::Device, 500);
@@ -687,7 +690,7 @@ impl App {
                     let now = smooth_platform::agents::root().and_then(|r| smooth_platform::agents::stamp(&r));
                     // A writer can keep the WAL open without updating its timestamp.
                     // Coalesce reads and bound the delay even if the file size is stable.
-                    if !self.agents_pending && (now != self.agents_at || now.is_some() && Instant::now() >= self.agents_refresh) {
+                    if !self.agents_pending && (now != self.agents_at || now.is_some() && (Instant::now() >= self.agents_refresh || self.panel() == Some(&What::Widget(Island::Ai)))) {
                         self.agents_at = now;
                         self.agents_refresh = Instant::now() + Duration::from_secs(30);
                         self.agents_pending = true;
@@ -979,7 +982,7 @@ impl App {
                 while st.traffic.len() > 60 {
                     st.traffic.pop_front();
                 }
-                if st.stats.activity != s.activity {
+                if st.stats.activity != s.activity || st.stats.tasks != s.tasks {
                     self.dirty |= topic::LIMITS;
                 }
                 st.stats = s;
@@ -1672,6 +1675,10 @@ impl App {
             }
             What::Widget(Island::Wallpaper) => jobs::wallpapers(&self.link),
             What::Widget(Island::Ai) => {
+                if self.st.cfg.alerts.agents != Agents::Off {
+                    self.agents_refresh = Instant::now();
+                    self.after(Tick::Agents, 0);
+                }
                 self.after(Tick::Limits, 0);
                 self.later(Tick::Stats, 0);
             }
@@ -1685,7 +1692,9 @@ impl App {
             }
             What::Settings(page) => {
                 if page == &Page::Display {
-                    self.st.display = monolith_bridge::DisplayState::latest();
+                    let pair = monolith_bridge::DisplayState::with_publisher();
+                    self.st.display = pair.map(|(device, _)| device);
+                    self.st.scene = pair.and_then(|(_, pid)| monolith_bridge::SceneInfo::latest(pid));
                     self.st.agent_present = self.st.display.is_some() || monolith_bridge::agent_running();
                     if self.st.display.is_some_and(|d| d.connected) {
                         monolith_bridge::Choice::ReadGallery.send();
@@ -1933,6 +1942,9 @@ impl App {
     /// Agents have moved on. What matters most is told, unless the user is looking at T3 Code anyway.
     fn agents(&mut self, now: Option<Vec<Agent>>) {
         let was = std::mem::replace(&mut self.st.agents, now);
+        if self.panel() == Some(&What::Widget(Island::Ai)) {
+            self.dirty |= topic::LIMITS;
+        }
         self.dirty |= topic::APPS | topic::PILL;
         let (Some(was), Some(now)) = (was, &self.st.agents) else { return };
         let mut news = smooth_core::agents::news(&was, now);

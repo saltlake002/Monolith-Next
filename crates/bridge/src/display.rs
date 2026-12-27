@@ -94,6 +94,14 @@ pub enum Choice {
     Gallery(u8),
     Ack,
     ReadGallery,
+    Profile(u8),
+    Hold(u16),
+    Pin(u16),
+    Night(bool),
+    PixelToggle,
+    PixelStyle(u8),
+    PixelHide(bool),
+    RefreshAi,
     Appearance { light: bool, accent: u32 },
 }
 impl Choice {
@@ -113,6 +121,14 @@ impl Choice {
             Self::Gallery(n) => (12, n as _),
             Self::Ack => (13, 0),
             Self::ReadGallery => (14, 0),
+            Self::Profile(v) => (16, v as _),
+            Self::Hold(v) => (17, v as _),
+            Self::Pin(v) => (18, v as _),
+            Self::Night(v) => (19, v as _),
+            Self::PixelToggle => (20, 0),
+            Self::PixelStyle(v) => (21, v as _),
+            Self::PixelHide(v) => (22, v as _),
+            Self::RefreshAi => (23, 0),
             Self::Appearance { light, accent } => (15, (accent as isize) | ((light as isize) << 24)),
         }
     }
@@ -132,6 +148,14 @@ impl Choice {
             (12, 0..=9) => Self::Gallery(n as _),
             (13, 0) => Self::Ack,
             (14, 0) => Self::ReadGallery,
+            (16, 0..=2) => Self::Profile(n as _),
+            (17, 8 | 30 | 120 | 600) => Self::Hold(n as _),
+            (18, 0 | 5 | 15 | 60) => Self::Pin(n as _),
+            (19, 0..=1) => Self::Night(n == 1),
+            (20, 0) => Self::PixelToggle,
+            (21, 0..=2) => Self::PixelStyle(n as _),
+            (22, 0..=1) => Self::PixelHide(n == 1),
+            (23, 0) => Self::RefreshAi,
             (15, 0..=0x1ffffff) => Self::Appearance { light: n >> 24 != 0, accent: n as u32 & 0xffffff },
             _ => return None,
         })
@@ -201,6 +225,14 @@ mod tests {
             (13, 0, 0),
             (14, 0, 0),
             (15, 0, 0x1ffffff),
+            (16, 0, 2),
+            (17, 8, 600),
+            (18, 0, 60),
+            (19, 0, 1),
+            (20, 0, 0),
+            (21, 0, 2),
+            (22, 0, 1),
+            (23, 0, 0),
         ] {
             for n in [min, max] {
                 assert_eq!(Choice::decode(k, n).unwrap().words(), (k, n));
@@ -209,7 +241,9 @@ mod tests {
                 assert!(Choice::decode(k, n).is_none());
             }
         }
-        assert!(Choice::decode(16, 0).is_none());
+        assert!(Choice::decode(24, 0).is_none());
+        assert!(Choice::decode(17, 10).is_none());
+        assert!(Choice::decode(18, 30).is_none());
     }
     #[test]
     fn mirror_drops_invalid_or_disconnected_publishers() {

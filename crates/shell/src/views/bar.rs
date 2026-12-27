@@ -95,7 +95,10 @@ fn detail(st: &State, i: Island) -> String {
         Island::Ai => {
             let all: Vec<_> = on_bar(st).map(|(p, w)| format!("{} {}", p.name, percent(st.cfg.ai.shown(w.used / 100.0)))).collect();
             let what = if st.cfg.ai.count == Count::Left && !all.is_empty() { format!("{} ", tr("Left:")) } else { String::new() };
-            what + &all.join(", ")
+            let summary = what + &all.join(", ");
+            let quota = st.stats.tasks.map(quota_warning).unwrap_or_default();
+            let state = task_label(st).filter(|label| !quota.starts_with(label)).unwrap_or("");
+            [state, &quota, &summary].into_iter().filter(|s| !s.is_empty()).collect::<Vec<_>>().join(" · ")
         }
         Island::ScreenTime => span(st.screen.total(Date::of(st.now))),
         _ => String::new(),
@@ -145,6 +148,12 @@ fn on_bar(st: &State) -> impl Iterator<Item = (&smooth_core::usage::Plan, smooth
 }
 
 pub fn percent(v: f32) -> String {
+    if v > 0. && v < 0.005 {
+        return "<1%".into();
+    }
+    if (0.995..1.).contains(&v) {
+        return ">99%".into();
+    }
     format!("{}%", (v.clamp(0.0, 1.0) * 100.0).round() as u32)
 }
 pub fn load_color(c: &Palette, v: f32) -> Color {
@@ -254,12 +263,53 @@ fn tray(f: &mut Flow, st: &State, ctx: Ctx) {
     f.gap(5.0);
 }
 
-fn activity_mark(f: &mut Flow, b: monolith_bridge::Activity) {
+pub fn task_label(st: &State) -> Option<&'static str> {
+    use monolith_bridge::TaskPhase::*;
+    let t = st.stats.tasks?;
+    Some(match t.phase {
+        Idle if t.exhausted != 0 => tr("Quota exhausted"),
+        Idle => return None,
+        Running => tr("Running"),
+        Thinking => tr("Thinking"),
+        Executing => tr("Executing"),
+        Approval => tr("Awaiting approval"),
+        Input => tr("Awaiting input"),
+        Finished => tr("Finished"),
+        Failed => tr("Failed or interrupted"),
+        Quota => tr("Quota exhausted"),
+        Alert => tr("Needs attention"),
+        Offline => tr("Offline"),
+    })
+}
+
+pub fn quota_warning(t: monolith_bridge::Tasks) -> String {
+    let mask = if t.exhausted != 0 { t.exhausted } else { t.low };
+    let names = ["Codex 5h", "Codex 7d", "Gemini 5h", "Gemini 7d", "3P 5h", "3P 7d"];
+    let list: Vec<_> = names.iter().enumerate().filter_map(|(i, n)| (mask & (1 << i) != 0).then_some(*n)).collect();
+    if mask == 0 {
+        String::new()
+    } else {
+        format!("{} · {}", if t.exhausted != 0 { tr("Quota exhausted") } else { tr("Low quota") }, list.join(", "))
+    }
+}
+
+fn activity_mark(f: &mut Flow, st: &State, b: monolith_bridge::Activity) {
     f.gap(6.0);
-    let col = if b.attention { f.c.warn } else { f.c.good };
+    let warn = b.attention || st.stats.tasks.is_some_and(|t| t.exhausted != 0);
+    let col = if warn { f.c.warn } else { f.c.good };
     f.icon(g::BOLT, 13.0, col);
     f.gap(3.0);
-    f.sized(&if b.attention { "!".into() } else { b.active.to_string() }, "88", 12.5, 600, col);
+    use monolith_bridge::TaskPhase::*;
+    let mark = match st.stats.tasks.map(|t| t.phase) {
+        Some(Approval | Input) => "?".into(),
+        _ if b.attention => "!".into(),
+        Some(Finished) => "✓".into(),
+        Some(Thinking) if b.active == 1 => "…".into(),
+        Some(Executing) if b.active == 1 => "▶".into(),
+        _ if warn && b.active == 0 => "!".into(),
+        _ => b.active.to_string(),
+    };
+    f.sized(&mark, "88", 12.5, 600, col);
 }
 
 fn island(f: &mut Flow, st: &State, ctx: Ctx, i: Island) {
@@ -380,7 +430,7 @@ fn island(f: &mut Flow, st: &State, ctx: Ctx, i: Island) {
         }
         Island::Ai => {
             let mut any = false;
-            let live = st.stats.activity.filter(|b| b.active > 0 || b.attention);
+            let live = st.stats.activity.filter(|b| b.active > 0 || b.attention || st.stats.tasks.is_some_and(|t| t.exhausted != 0 || t.phase == monolith_bridge::TaskPhase::Finished));
             let cfg = &st.cfg.ai;
             if cfg.detail == Detail::Rings && on_bar(st).next().is_some() {
                 // One small thing, quiet until a limit is nearly used up. The rest is a click away.
@@ -393,7 +443,7 @@ fn island(f: &mut Flow, st: &State, ctx: Ctx, i: Island) {
                 });
                 f.x += (f.h - 24.0) / 2.0;
                 if let Some(b) = live {
-                    activity_mark(f, b);
+                    activity_mark(f, st, b);
                 }
                 return;
             }
@@ -411,7 +461,7 @@ fn island(f: &mut Flow, st: &State, ctx: Ctx, i: Island) {
                 f.sized(&percent(shown), "88%", 13.0, 600, c.text);
             }
             if let Some(b) = live {
-                activity_mark(f, b);
+                activity_mark(f, st, b);
             } else if !any {
                 f.icon(g::BOLT, 14.0, c.dim);
                 f.gap(7.0);

@@ -34,6 +34,7 @@ pub(super) fn t3_db_signature(home: &Path) -> (FileSig, FileSig) {
 
 #[derive(Default, Clone)]
 pub(super) struct T3Snapshot {
+    pub(super) work: Option<monolith_bridge::TaskPhase>,
     pub(super) valid: bool,
     // None means unavailable. A successful empty query means T3 is idle.
     pub(super) codex: Option<CodexTurns>,
@@ -182,7 +183,7 @@ fn scan_t3(db: &Db, now_epoch: i64) -> T3Snapshot {
              FROM orchestration_v2_projection_runs r
              LEFT JOIN orchestration_v2_projection_threads t ON t.thread_id = r.thread_id
              WHERE (r.provider LIKE 'antigravity%' OR r.provider LIKE 'gemini%')
-               AND r.status NOT IN ('running', 'inProgress')
+               AND r.status IN ('completed','failed','interrupted')
                AND r.completed_at IS NOT NULL
                AND t.archived_at IS NULL AND t.deleted_at IS NULL",
         |stmt| {
@@ -194,7 +195,8 @@ fn scan_t3(db: &Db, now_epoch: i64) -> T3Snapshot {
             }
             latest_done = Some(done);
             snap.agy_last_done_epoch = Some(done.0);
-            snap.agy_last_failed = stmt.text(1).as_deref() == Some("failed");
+            snap.agy_last_failed =
+                matches!(stmt.text(1).as_deref(), Some("failed" | "interrupted"));
             if snap.agy_running_cnt == 0 {
                 latest_payload = stmt.text(2);
             }
@@ -205,24 +207,30 @@ fn scan_t3(db: &Db, now_epoch: i64) -> T3Snapshot {
     }
 
     let mut latest_request = None;
+    let mut request = |stmt: &monolith_ai::sqlite::Row| {
+        let Some(created) = stmt.text(1).and_then(|s| parse_utc_instant(&s)) else {
+            return;
+        };
+        if created.0 > now_epoch + 120
+            || now_epoch - created.0 > 12 * 3600
+            || latest_request.is_some_and(|cur| created <= cur)
+        {
+            return;
+        }
+        latest_request = Some(created);
+        snap.pending_req_kind = stmt.text(0);
+        snap.pending_req_epoch = Some(created.0);
+    };
     let q3_ok = db.query(
-        "SELECT kind, created_at
-             FROM orchestration_v2_projection_runtime_requests
-             WHERE resolved_at IS NULL AND kind IS NOT NULL",
-        |stmt| {
-            let Some(created) = stmt.text(1).and_then(|s| parse_utc_instant(&s)) else {
-                return;
-            };
-            if created.0 > now_epoch + 120
-                || now_epoch - created.0 > 12 * 3600
-                || latest_request.is_some_and(|cur| created <= cur)
-            {
-                return;
-            }
-            latest_request = Some(created);
-            snap.pending_req_kind = stmt.text(0);
-            snap.pending_req_epoch = Some(created.0);
-        },
+        "SELECT q.kind,q.created_at FROM orchestration_v2_projection_runtime_requests q
+         JOIN orchestration_v2_projection_threads t ON t.thread_id=q.thread_id
+         WHERE q.status='pending' AND q.resolved_at IS NULL AND q.kind <> 'auth_refresh'
+           AND t.archived_at IS NULL AND t.deleted_at IS NULL",
+        &mut request,
+    ) || db.query(
+        "SELECT kind, created_at FROM orchestration_v2_projection_runtime_requests
+             WHERE resolved_at IS NULL AND kind <> 'auth_refresh'",
+        request,
     );
 
     // T3 owns the lifecycle of these runs, including failures before a
@@ -238,7 +246,7 @@ fn scan_t3(db: &Db, now_epoch: i64) -> T3Snapshot {
                                WHERE n.thread_id = t.thread_id AND n.status <> 'queued')
              WHERE t.archived_at IS NULL AND t.deleted_at IS NULL
                AND r.provider LIKE 'codex%'
-               AND r.status IN ('starting', 'preparing', 'running', 'waiting', 'inProgress', 'completed', 'failed')
+               AND r.status IN ('starting', 'preparing', 'running', 'waiting', 'inProgress', 'completed', 'failed', 'interrupted')
                AND json_extract(r.payload_json, '$.delegatedTaskId') IS NULL
              ORDER BY r.requested_at DESC",
             |stmt| {
@@ -259,6 +267,31 @@ fn scan_t3(db: &Db, now_epoch: i64) -> T3Snapshot {
                 );
             },
         );
+    // This table is optional on older T3 installations. Never read item contents.
+    if snap.agy_running_cnt > 0 || codex.running > 0 {
+        db.query("SELECT (SELECT i.type FROM orchestration_v2_projection_turn_items i
+                   WHERE i.thread_id=r.thread_id AND i.run_id=r.run_id
+                     AND i.status IN ('pending','running','waiting') AND i.status='running'
+                     AND i.type IN ('reasoning','command_execution','dynamic_tool','file_change','web_search','mcp_tool_call')
+                   ORDER BY i.ordinal DESC LIMIT 1), r.requested_at
+                  FROM orchestration_v2_projection_runs r
+                  JOIN orchestration_v2_projection_threads t ON r.thread_id=t.thread_id
+                  WHERE t.archived_at IS NULL AND t.deleted_at IS NULL AND r.completed_at IS NULL
+                    AND (r.provider LIKE 'codex%' OR r.provider LIKE 'gemini%' OR r.provider LIKE 'antigravity%')
+                    AND r.status IN ('running','inProgress','waiting')
+                    AND json_extract(r.payload_json,'$.delegatedTaskId') IS NULL
+                    AND r.ordinal=(SELECT MAX(n.ordinal) FROM orchestration_v2_projection_runs n
+                                   WHERE n.thread_id=r.thread_id AND n.status <> 'queued')",
+                  |s| {
+                    use monolith_bridge::TaskPhase::*;
+                    if !s.text(1).and_then(|v| parse_iso8601_utc(&v)).is_some_and(|at| (now_epoch-43200..=now_epoch+5).contains(&at)) {return;}
+                    match s.text(0).as_deref() {
+                        Some("reasoning") if snap.work.is_none() => snap.work=Some(Thinking),
+                        Some("command_execution" | "dynamic_tool" | "file_change" | "web_search" | "mcp_tool_call") => snap.work=Some(Executing),
+                        _=>{}
+                    }
+                  });
+    }
     snap.codex = codex_ok.then_some(codex);
     snap.valid = q1_ok && q2_ok && q3_ok;
     snap
@@ -351,12 +384,12 @@ impl CodexTurns {
                 self.running = self.running.saturating_add(1);
                 self.started = Some(self.started.map_or(start, |v| v.min(start)));
             }
-            "completed" | "failed" => {
+            "completed" | "failed" | "interrupted" => {
                 if let Some(ep) =
                     end.filter(|&v| v >= start && v <= now + 5 && v > self.last_result.unwrap_or(0))
                 {
                     self.last_result = Some(ep);
-                    self.failed = state == "failed";
+                    self.failed = state != "completed";
                     if self.running == 0 {
                         self.model = model;
                     }

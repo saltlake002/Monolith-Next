@@ -2,7 +2,8 @@
 use super::bar::*;
 use crate::state::*;
 use crate::ui::*;
-use smooth_core::config::{Count, Island, Seat};
+use smooth_core::agents::{Agent, Phase};
+use smooth_core::config::{Agents, Count, Island, Seat};
 use smooth_core::date::{span, Date, DAY};
 use smooth_core::i18n::{capital, plural, tr, weekday, weekday_short};
 use smooth_core::usage::{seats, Plan, Window};
@@ -33,7 +34,7 @@ pub fn size(st: &State, ctx: Ctx, w: &What) -> (f32, f32) {
             }
             Island::Network => (340.0, PAD * 2.0 + 30.0 + 150.0 + 66.0),
             Island::Disk => (330.0, PAD * 2.0 + 34.0 + st.stats.disks.len().max(1) as f32 * 72.0 + 40.0),
-            Island::Ai => (404.0, (PAD * 2.0 + 34.0 + activity_height(st) + if plans(st).next().is_none() { 210.0 } else { plans_height(st) - 10.0 }).min(max).min(620.0)),
+            Island::Ai => (404.0, (PAD * 2.0 + 34.0 + activity_height(st) + limits_height(st) - 10.0).min(max).min(620.0)),
             Island::Github => (400.0, 260.0),
             Island::ScreenTime => (350.0, PAD * 2.0 + 40.0 + 60.0 + 118.0 + 8.0 + 6.0 * 38.0),
             Island::Wallpaper => (440.0, 460.0f32.min(max)),
@@ -216,7 +217,7 @@ fn hardware(ui: &mut Ui, a: &mut Rect) {
 
 fn activity_height(st: &State) -> f32 {
     if st.stats.activity.is_some() {
-        64.0
+        64.0 + if st.stats.tasks.is_some_and(|t| t.exhausted | t.low != 0) { 22.0 } else { 0.0 }
     } else {
         0.0
     }
@@ -224,7 +225,7 @@ fn activity_height(st: &State) -> f32 {
 
 fn activity(ui: &mut Ui, a: &mut Rect) {
     let Some(b) = ui.st.stats.activity else { return };
-    let card = a.cut_top(54.0);
+    let card = a.cut_top(activity_height(ui.st) - 10.0);
     a.cut_top(10.0);
     ui.card(card);
     let mut r = card.inset(13.0, 6.0);
@@ -236,13 +237,23 @@ fn activity(ui: &mut Ui, a: &mut Rect) {
     } else {
         (tr("Idle"), ui.c.dim)
     };
-    ui.text(label, head.cut_left(150.0), 13.0, 600, color);
+    ui.text(task_label(ui.st).unwrap_or(label), head.cut_left(150.0), 13.0, 600, color);
     if b.active > 0 {
         ui.right(&format!("×{}    {:02}:{:02}:{:02}", b.active, b.seconds / 3600, b.seconds / 60 % 60, b.seconds % 60), head, 13.0, 600, ui.c.text);
     }
-    ui.text("Monolith", r.cut_left(88.0), 12.0, 400, ui.c.dim);
+    let mut detail = r.cut_top(20.0);
+    let sources = ui.st.stats.tasks.filter(|t| t.codex > 0 || t.gemini > 0).map_or_else(
+        || "Monolith".to_owned(),
+        |t| [("Codex", t.codex), ("Gemini", t.gemini)].into_iter().filter(|(_, count)| *count > 0).map(|(n, count)| format!("{n} ×{count}")).collect::<Vec<_>>().join("  "),
+    );
+    ui.text(&sources, detail.cut_left(160.0), 12.0, 400, ui.c.dim);
+    if let Some(t) = ui.st.stats.tasks.filter(|t| t.exhausted | t.low != 0) {
+        let warning = quota_warning(t);
+        ui.text(&warning, r, 12.0, 600, ui.c.warn);
+        ui.spot(r, &warning, 4., Act::None).tip = Some(warning.clone());
+    }
     if let Some(n) = b.tokens {
-        ui.right(&format!("{}  {n} tokens", tr("Today")), r, 12.0, 400, ui.c.dim);
+        ui.right(&format!("{}  {n} tokens", tr("Today")), detail, 12.0, 400, ui.c.dim);
     }
 }
 
@@ -343,8 +354,18 @@ fn plan_height(p: &Plan, now: i64) -> f32 {
     let lines = trouble(p, now).is_some() as u8 + (p.spare > 0) as u8;
     26.0 + HEAD + p.windows.len() as f32 * LIMIT + lines as f32 * LINE + 10.0
 }
-fn plans_height(st: &State) -> f32 {
-    plans(st).map(|p| plan_height(p, utc(st))).sum()
+const TASK_H: f32 = 50.;
+fn live_threads(st: &State) -> Vec<&Agent> {
+    if st.cfg.alerts.agents == Agents::Off {
+        return Vec::new();
+    }
+    let mut rows: Vec<_> = st.agents.iter().flatten().filter(|a| !a.id.is_empty() && (a.phase.waits() || a.phase == Phase::Working)).collect();
+    rows.sort_by_key(|a| !a.phase.waits());
+    rows
+}
+fn limits_height(st: &State) -> f32 {
+    let plans_h: f32 = plans(st).map(|p| plan_height(p, utc(st))).sum();
+    live_threads(st).len() as f32 * TASK_H + if plans_h == 0.0 { 220.0 } else { plans_h }
 }
 
 fn limits(ui: &mut Ui, mut a: Rect) {
@@ -357,13 +378,7 @@ fn limits(ui: &mut Ui, mut a: Rect) {
     ui.icon_button(gear, g::SETTINGS, tr("Settings"), Act::Open(What::Settings(Page::Ai)));
     a.cut_top(4.0);
     activity(ui, &mut a);
-    if plans(st).next().is_none() {
-        let foot = a.cut_bottom(36.0);
-        ui.empty(a, g::BOLT, tr("No numbers yet"), tr("Choose where they should come from"));
-        ui.button(foot, None, tr("Choose sources"), Kind::Normal, Act::Open(What::Settings(Page::Ai)));
-        return;
-    }
-    ui.out.body = Some((a, plans_height(st)));
+    ui.out.body = Some((a, limits_height(st)));
 }
 fn plan(ui: &mut Ui, r: Rect, p: &Plan) {
     let (st, c, now) = (ui.st, ui.c, utc(ui.st));
@@ -587,6 +602,25 @@ pub fn body(ui: &mut Ui, w: &What) {
     let st = ui.st;
     let mut a = ui.p.area();
     if *w == What::Widget(Island::Ai) {
+        for thread in live_threads(st) {
+            let line = a.cut_top(TASK_H).inset(0., 3.);
+            ui.card(line);
+            let mut row = line.inset(13., 2.);
+            let title = if thread.title.is_empty() { "T3 Code" } else { &thread.title };
+            let status = doing(thread.phase);
+            let color = if thread.phase.waits() { ui.c.warn } else { ui.c.good };
+            let width = ui.p.measure(status, 12., 600).min(row.w * 0.50) + 8.;
+            ui.right(status, row.cut_right(width), 12., 600, color);
+            ui.text(title, row.cut_top(22.), 13., 600, ui.c.text);
+            ui.text(&thread.project, row, 11.5, 400, ui.c.dim);
+            ui.spot(line, title, 12., Act::Agent(thread.id.clone())).detail = format!("{} · {status}", thread.project);
+        }
+        if plans(st).next().is_none() {
+            let mut empty = a.cut_top(210.);
+            let foot = empty.cut_bottom(36.);
+            ui.empty(empty, g::BOLT, tr("No numbers yet"), tr("Choose where they should come from"));
+            ui.button(foot, None, tr("Choose sources"), Kind::Normal, Act::Open(What::Settings(Page::Ai)));
+        }
         let all: Vec<_> = plans(st).cloned().collect();
         for p in &all {
             let r = a.cut_top(plan_height(p, utc(st)));
@@ -623,6 +657,23 @@ mod tests {
             st.players.push(Player { key, app: app.into(), playing: key == 1, can_play_pause: true, can_prev: false, can_next: false });
         }
         st
+    }
+
+    #[test]
+    fn task_list_prioritizes_requests_and_honors_privacy() {
+        let mut st = example();
+        st.cfg.alerts.agents = Agents::All;
+        st.agents = Some(
+            [Phase::Working, Phase::Idle, Phase::Done, Phase::Approval, Phase::Question]
+                .into_iter()
+                .enumerate()
+                .map(|(i, phase)| Agent { id: i.to_string(), title: String::new(), project: String::new(), run: String::new(), phase })
+                .collect(),
+        );
+        assert_eq!(live_threads(&st).iter().map(|a| a.id.as_str()).collect::<Vec<_>>(), ["3", "4", "0"]);
+        st.cfg.alerts.agents = Agents::Off;
+        assert!(live_threads(&st).is_empty());
+        assert!(quota_warning(monolith_bridge::Tasks { exhausted: 8, ..Default::default() }).contains("Gemini 7d"));
     }
 
     #[test]

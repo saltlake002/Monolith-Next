@@ -347,6 +347,7 @@ pub struct State {
     pub in_use: os::privacy::InUse,
 
     pub display: Option<monolith_bridge::DisplayState>,
+    pub scene: Option<monolith_bridge::SceneInfo>,
     pub panel_light: Option<u8>,
     pub agent_present: bool,
     pub allow_display_sync: bool,
@@ -449,6 +450,7 @@ impl State {
             plans: vec![],
             in_use: Default::default(),
             display: None,
+            scene: None,
             panel_light: None,
             agent_present: false,
             allow_display_sync: true,

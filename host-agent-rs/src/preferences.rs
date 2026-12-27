@@ -112,6 +112,9 @@ pub struct AgentPrefs {
     pub taskbar_locked: bool,
     pub taskbar_hide_fullscreen: bool,
     pub auto_pilot: bool,
+    pub scene_profile: u8,
+    pub manual_hold: u16,
+    pub night_dim: bool,
     pub idle_timeout_sec: u16,
     pub game_dirs: Vec<String>,
 }
@@ -134,6 +137,9 @@ impl Default for AgentPrefs {
             taskbar_locked: false,
             taskbar_hide_fullscreen: true,
             auto_pilot: false,
+            scene_profile: 1,
+            manual_hold: 8,
+            night_dim: false,
             idle_timeout_sec: 180,
             game_dirs: vec![r"D:\Game".to_string()],
         }
@@ -190,6 +196,17 @@ impl AgentPrefs {
             let k = k.trim();
             let v = v.trim();
             match k {
+                "scene_profile" => {
+                    prefs.scene_profile = v.parse().ok().filter(|&x| x <= 2).unwrap_or(1)
+                }
+                "manual_hold" => {
+                    prefs.manual_hold = v
+                        .parse()
+                        .ok()
+                        .filter(|x| matches!(x, 8 | 30 | 120 | 600))
+                        .unwrap_or(8)
+                }
+                "night_dim" => prefs.night_dim = v == "1",
                 "active_face" => {
                     if let Ok(n) = v.parse::<u8>() {
                         prefs.active_face = n.min(3);
@@ -280,7 +297,7 @@ impl AgentPrefs {
             self.game_dirs.join(";")
         };
         let body = format!(
-            "active_face={}\nmode={}\nbrightness={}\naccent_rgb={:06X}\nlight_theme={}\nrot180={}\ncpu_alert_c={}\ngpu_alert_c={}\ntaskbar_enabled={}\ntaskbar_x={}\ntaskbar_style={}\ntaskbar_compact={}\ntaskbar_locked={}\ntaskbar_hide_fullscreen={}\nauto_pilot={}\nidle_timeout_sec={}\ngame_dirs={}\n",
+            "active_face={}\nmode={}\nbrightness={}\naccent_rgb={:06X}\nlight_theme={}\nrot180={}\ncpu_alert_c={}\ngpu_alert_c={}\ntaskbar_enabled={}\ntaskbar_x={}\ntaskbar_style={}\ntaskbar_compact={}\ntaskbar_locked={}\ntaskbar_hide_fullscreen={}\nauto_pilot={}\nidle_timeout_sec={}\ngame_dirs={}\nscene_profile={}\nmanual_hold={}\nnight_dim={}\n",
             self.active_face.min(3),
             self.mode.min(4),
             self.brightness.clamp(15, 100),
@@ -297,7 +314,7 @@ impl AgentPrefs {
             if self.taskbar_hide_fullscreen { 1 } else { 0 },
             if self.auto_pilot { 1 } else { 0 },
             self.idle_timeout_sec.clamp(30, 3600),
-            game_dirs,
+            game_dirs,self.scene_profile,self.manual_hold,u8::from(self.night_dim),
         );
         // Atomic write via sibling temp file so concurrent/crash writes never truncate widget.ini.
         let tmp = path.with_extension(format!("ini.{}.tmp", std::process::id()));

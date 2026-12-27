@@ -24,6 +24,7 @@ pub struct Disk {
 pub struct Stats {
     pub hardware: Option<monolith_bridge::Hardware>,
     pub activity: Option<monolith_bridge::Activity>,
+    pub tasks: Option<monolith_bridge::Tasks>,
     /// 0–1.
     pub cpu: f32,
     pub mem_used: u64,
@@ -77,6 +78,7 @@ impl Sampler {
     pub fn sample(&mut self, mask: SampleMask) -> Stats {
         let hardware = (mask.cpu || mask.mem).then(monolith_bridge::Hardware::latest).flatten();
         let activity = mask.ai.then(monolith_bridge::Activity::latest).flatten();
+        self.last.tasks = activity.and_then(|_| monolith_bridge::Tasks::latest());
         self.sample_with(mask, hardware, activity)
     }
     fn sample_with(&mut self, mask: SampleMask, hardware: Option<monolith_bridge::Hardware>, activity: Option<monolith_bridge::Activity>) -> Stats {

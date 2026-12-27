@@ -28,7 +28,9 @@ fn overview_readings(st: &State) -> [(String, String); 4] {
     let (ai_val, ai_sub) = match s.activity {
         None => ("—".into(), "—".into()),
         Some(a) => {
-            let state = if a.attention {
+            let state = if let Some(label) = crate::views::bar::task_label(st) {
+                label
+            } else if a.attention {
                 tr("Needs attention")
             } else if a.active > 0 {
                 tr("Running")
@@ -77,7 +79,13 @@ pub(super) fn draw(l: &mut List) {
         }
     }
 
-    l.switch(tr("Auto scene"), tr("Manual choices hold for 8 seconds"), d.auto, Act::Device(C::Auto(!d.auto)));
+    let hint = match st.scene {
+        Some(s) if d.auto && s.remaining > 0 => format!("{} · {:02}:{:02}", if s.pinned { tr("Pinned") } else { tr("Manual hold") }, s.remaining / 60, s.remaining % 60),
+        Some(_) if !d.auto => tr("Stay on the selected page").to_owned(),
+        Some(s) => format!("{} · {} s", tr("Manual hold"), s.hold),
+        None => tr("Manual choices hold for 8 seconds").to_owned(),
+    };
+    l.switch(tr("Auto scene"), &hint, d.auto, Act::Device(C::Auto(!d.auto)));
 
     mode_options(l, d);
 
@@ -88,6 +96,21 @@ pub(super) fn draw(l: &mut List) {
         l.note(tr("Demo mode is active; manage or exit in Studio"));
     }
 
+    if let Some(s) = st.scene {
+        l.section(tr("Scenes"));
+        if d.auto {
+            choices(l, tr("Priority"), &["AI", tr("Gaming"), tr("Music")].map(str::to_owned), s.profile.into(), |i| C::Profile(i as u8));
+            let holds = [8, 30, 120, 600];
+            choices(l, tr("Manual hold"), &["8s", "30s", "2m", "10m"].map(str::to_owned), holds.iter().position(|&v| v == s.hold).unwrap_or(0), |i| C::Hold(holds[i]));
+            if s.pinned {
+                l.button(tr("Pinned"), &format!("{:02}:{:02}", s.remaining / 60, s.remaining % 60), tr("Unpin"), Act::Device(C::Pin(0)));
+            } else {
+                choices(l, tr("Pin this page"), &["5m", "15m", "60m"].map(str::to_owned), usize::MAX, |i| C::Pin([5, 15, 60][i]));
+            }
+        }
+        let night = if s.dim { tr("Brightness capped at 35%") } else { tr("23:00–07:00 · up to 35%") };
+        l.switch(tr("Night dimming"), night, s.night, Act::Device(C::Night(!s.night)));
+    }
     if d.auto {
         let delays = [30, 60, 120, 300, 600];
         choices(l, &format!("{} · {} s", tr("Idle delay"), d.idle), &delays.map(|s| format!("{s}s")), delays.iter().position(|v| *v == d.idle).unwrap_or(usize::MAX), |i| C::Idle(delays[i]));
@@ -118,6 +141,14 @@ pub(super) fn draw(l: &mut List) {
         }
     }
 
+    if let Some(s) = st.scene {
+        l.section(tr("Pixel bar"));
+        l.switch(tr("Show pixel bar"), tr("Hidden while the glass bar is active"), s.pixel, Act::Device(C::PixelToggle));
+        if s.pixel {
+            l.switch(tr("Hide in full screen"), "", s.hide, Act::Device(C::PixelHide(!s.hide)));
+            choices(l, tr("Style"), &[tr("Glass"), tr("Obsidian"), "Matrix"].map(str::to_owned), s.style.into(), |i| C::PixelStyle(i as u8));
+        }
+    }
     l.section(tr("Device"));
     if d.connected {
         l.button("USB", tr("Look for the display again"), tr("Rescan"), Act::Device(C::Rescan));
@@ -152,13 +183,19 @@ fn mode_options(l: &mut List, d: DisplayState) {
             let secs = ai.seconds % 60;
             let sub = if ai.active > 0 {
                 format!("{} {}  ·  {mins:02}:{secs:02}", tr("Active tasks"), ai.active)
+            } else if let Some(t) = st.stats.tasks.filter(|t| t.exhausted | t.low != 0) {
+                crate::views::bar::quota_warning(t)
             } else if ai.attention {
-                tr("AI details").to_owned()
+                tr("AI activity").to_owned()
             } else {
                 tr("Idle").to_owned()
             };
+            let state = crate::views::bar::task_label(st).unwrap_or(if ai.attention { tr("Needs attention") } else { tr("AI activity") });
+            let open = (tr("AI details"), Act::Open(What::Widget(Island::Ai)));
             if ai.attention {
-                l.button(tr("Needs attention"), &sub, tr("Dismiss alert"), Act::Device(C::Ack));
+                dual_buttons(l, state, &sub, (tr("Dismiss alert"), Act::Device(C::Ack)), open);
+            } else if st.scene.is_some() {
+                dual_buttons(l, state, &sub, (tr("Refresh"), Act::Device(C::RefreshAi)), open);
             } else {
                 l.button("AI", &sub, tr("AI details"), Act::Open(What::Widget(Island::Ai)));
             }
@@ -397,6 +434,7 @@ mod tests {
                         st.stats.mem_total = 32 * 1024 * 1024 * 1024;
                         st.stats.activity = Some(monolith_bridge::Activity { active: 1, seconds: 42, attention: false, tokens: Some(12_800) });
 
+                        st.scene = Some(monolith_bridge::SceneInfo { hold: 30, profile: 1, night: true, pixel: true, ..Default::default() });
                         let mut first_four_anchor: Option<Vec<Rect>> = None;
                         for mode in 0..=4 {
                             st.display = Some(DisplayState { mode, light: !dark, ..sample_display() });
@@ -531,6 +569,11 @@ mod tests {
         st.stats.activity = Some(monolith_bridge::Activity { active: 2, seconds: 30, attention: true, tokens: Some(0) });
         assert_eq!(overview_readings(&st)[3], ("2".into(), "需要处理".into()));
 
+        st.scene = Some(monolith_bridge::SceneInfo { profile: 1, hold: 30, remaining: 65, pinned: true, pixel: true, ..Default::default() });
+        let panel = measure_and_paint(&gfx, &st, 1.0)?;
+        for action in [C::Pin(0), C::Night(true), C::Profile(2), C::Hold(600), C::PixelStyle(2)] {
+            assert!(panel.spots.iter().any(|s| matches!(s.act,Act::Device(a) if a==action)), "missing {action:?}");
+        }
         if let Ok(dir) = std::env::var("MONOLITH_EXPORT_DISPLAY") {
             export_display_previews(std::path::Path::new(&dir), &gfx)?;
         }
@@ -558,6 +601,8 @@ mod tests {
         };
         let cases = [
             ("dark-connected.png", Locale::Zh, true, true, Some(base_display)),
+            ("dark-scenes.png", Locale::Zh, true, true, Some(base_display)),
+            ("dark-tasks.png", Locale::Zh, true, true, Some(DisplayState { mode: 3, ..base_display })),
             ("light-awaiting.png", Locale::Zh, false, true, Some(DisplayState { light: true, mode: 3, applied: false, ..base_display })),
             ("usb-disconnected.png", Locale::Zh, true, true, Some(DisplayState { connected: false, applied: false, gallery: None, ..base_display })),
             ("no-service.png", Locale::Zh, true, false, None),
@@ -571,6 +616,7 @@ mod tests {
             st.agent_present = agent_present;
             st.allow_display_sync = true;
             st.display = disp;
+            st.scene = disp.map(|_| monolith_bridge::SceneInfo { hold: 30, profile: 1, night: true, pixel: true, ..Default::default() });
             st.cpu.push_back(0.28);
             st.stats.cpu = 0.28;
             st.stats.mem_used = 17_609_365_914;
@@ -582,6 +628,60 @@ mod tests {
                 attention: disp.is_some_and(|d| d.mode == 3 && !d.applied),
                 tokens: Some(142_000),
             });
+            if disp.is_some_and(|d| d.mode == 3) {
+                st.stats.tasks = Some(monolith_bridge::Tasks { phase: monolith_bridge::TaskPhase::Approval, codex: 1, ..Default::default() });
+            }
+            if name == "dark-tasks.png" {
+                use crate::views::widgets;
+                use smooth_core::{
+                    agents::{Agent, Phase},
+                    config::{Agents, Count},
+                    usage::{Plan, Window},
+                };
+                st.cfg.alerts.agents = Agents::All;
+                st.cfg.ai.count = Count::Left;
+                st.stats.activity.as_mut().unwrap().active = 2;
+                st.stats.activity.as_mut().unwrap().attention = true;
+                st.stats.tasks.as_mut().unwrap().gemini = 1;
+                st.stats.tasks.as_mut().unwrap().exhausted = 8;
+                st.agents = Some(
+                    [(Phase::Working, "检查硬件采样"), (Phase::Approval, "运行发布测试")]
+                        .into_iter()
+                        .enumerate()
+                        .map(|(i, (phase, title))| Agent { id: i.to_string(), title: title.into(), project: "Monolith".into(), run: String::new(), phase })
+                        .collect(),
+                );
+                let now = crate::views::bar::utc(&st);
+                st.accounts = ["Codex", "Gemini"]
+                    .into_iter()
+                    .enumerate()
+                    .map(|(i, n)| Plan {
+                        maker: n.into(),
+                        name: n.into(),
+                        id: n.into(),
+                        seen: now,
+                        windows: vec![Window { label: String::new(), used: if i == 1 { 100. } else { 32. }, length: if i == 1 { 604800 } else { 18000 }, resets_at: now + 3800 }],
+                        ..Default::default()
+                    })
+                    .collect();
+                let what = What::Widget(Island::Ai);
+                let (w, h) = widgets::size(&st, ctx, &what);
+                let px = gfx.offscreen(w as u32, h as u32, 1., |p| {
+                    p.fill(p.area(), 22., st.pal.solid);
+                    let mut ui = Ui::new(p, &st, ctx);
+                    widgets::draw(&mut ui, &what);
+                    let (area, total) = ui.out.body.unwrap();
+                    p.clip(area);
+                    p.inner(rect(area.x, area.y, area.w, total), |p| {
+                        let mut ui = Ui::new(p, &st, ctx);
+                        widgets::body(&mut ui, &what);
+                        assert!(matches!(&ui.out.spots[0].act,Act::Agent(id) if id=="1"));
+                    });
+                    p.unclip();
+                })?;
+                smooth_platform::image::save_png(&dir.join(name), &smooth_platform::image::Pixels { w: w as u32, h: h as u32, bgra: px })?;
+                continue;
+            }
             let px = gfx.offscreen(W as u32, H as u32, 1.0, |p| {
                 let whole = p.area();
                 p.fill(whole, 22.0, st.pal.solid);
@@ -592,7 +692,7 @@ mod tests {
                 let body = ui.out.body;
                 if let Some((area, total)) = body {
                     p.clip(area);
-                    p.inner(rect(area.x, area.y, area.w, total.max(area.h)), |p| {
+                    p.inner(rect(area.x, area.y - if name == "dark-scenes.png" { 350. } else { 0. }, area.w, total.max(area.h)), |p| {
                         let mut ui = Ui::new(p, &st, ctx);
                         super::super::body(&mut ui, Page::Display);
                     });

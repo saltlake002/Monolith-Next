@@ -408,12 +408,17 @@ pub fn run() {
         let mut idle_sec = init_idle_sec;
         let mut director =
             monolith_core::Director::new(init_prefs.mode, init_prefs.active_face, init_auto_pilot);
+        director.profile = init_prefs.scene_profile;
+        director.hold = init_prefs.manual_hold.into();
+        director.night_enabled = init_prefs.night_dim;
+        let scene_feed = monolith_bridge::SceneFeed::start();
         use monolith_core::Event;
 
         let mut demo = cfg.demo;
         let mut session_locked = false;
         let start = Instant::now();
         let mut next = start;
+        let mut check_desktop = start;
         let display = monolith_bridge::DisplayFeed::start();
         let feed = monolith_bridge::HardwareFeed::start();
         let mut engine: Option<collector::AsyncClient> = None;
@@ -480,7 +485,7 @@ pub fn run() {
                 }
                 link.publish(sampled_at, m);
 
-                if director.enabled() && !session_locked {
+                if !session_locked {
                     let idle = query_idle_seconds() >= u32::from(idle_sec);
                     let ctx = application::context(&worker_state, m, idle);
                     application::dispatch(&mut director, Event::Sample(ctx), &worker_state, &link);
@@ -494,6 +499,32 @@ pub fn run() {
                     next += active_interval * skipped;
                     let mut st = worker_state.lock().unwrap_or_else(|e| e.into_inner());
                     st.missed_ticks = st.missed_ticks.saturating_add(skipped as u64);
+                }
+            }
+            {
+                let desktop = (Instant::now() >= check_desktop).then(|| {
+                    check_desktop = Instant::now() + Duration::from_secs(1);
+                    monolith_bridge::BarLease::active()
+                });
+                let mut st = worker_state.lock().unwrap_or_else(|e| e.into_inner());
+                let info = monolith_bridge::SceneInfo {
+                    profile: director.profile,
+                    hold: director.hold as u16,
+                    night: director.night_enabled,
+                    dim: director.desired.dim,
+                    remaining: director.remaining(Instant::now()),
+                    pinned: director.label == "PIN",
+                    pixel: st.taskbar_visible,
+                    style: st.taskbar_style,
+                    hide: st.taskbar_hide_fullscreen,
+                };
+                st.scene = info;
+                if let Some(active) = desktop {
+                    st.glass_active = active;
+                }
+                drop(st);
+                if let Some(feed) = &scene_feed {
+                    feed.publish(info);
                 }
             }
             if let Some(feed) = &display {
@@ -574,6 +605,22 @@ pub fn run() {
                     } else {
                         audio_engine.send_action(act);
                     }
+                }
+                Ok(ControlCmd::Pin(minutes)) => {
+                    application::dispatch(&mut director, Event::Pin(minutes), &worker_state, &link);
+                    next = Instant::now();
+                }
+                Ok(cmd @ (ControlCmd::Profile(_) | ControlCmd::Hold(_) | ControlCmd::Night(_))) => {
+                    let p = preferences::AgentPrefs::update(|p| match cmd {
+                        ControlCmd::Profile(n) => p.scene_profile = n,
+                        ControlCmd::Hold(n) => p.manual_hold = n,
+                        ControlCmd::Night(on) => p.night_dim = on,
+                        _ => unreachable!(),
+                    });
+                    director.profile = p.scene_profile;
+                    director.hold = p.manual_hold.into();
+                    director.night_enabled = p.night_dim;
+                    next = Instant::now();
                 }
                 Ok(ControlCmd::SetIdle(seconds)) => {
                     idle_sec = seconds.clamp(30, 3600);

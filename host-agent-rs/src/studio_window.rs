@@ -355,10 +355,8 @@ const SLIDER_CPU_ALERT: RectF = RectF::new(240.0, 334.0, 336.0, 24.0);
 const SLIDER_GPU_ALERT: RectF = RectF::new(240.0, 392.0, 336.0, 24.0);
 const SLIDER_BRIGHTNESS: RectF = RectF::new(594.0, 334.0, 336.0, 24.0);
 // Taskbar and HUD settings (y = 470..628)
+const BTN_OPEN_GLASS: RectF = RectF::new(262., 553., 646., 48.);
 const CARD_TASKBAR: RectF = RectF::new(240.0, 470.0, 690.0, 158.0);
-const TOGGLE_TASKBAR: RectF = RectF::new(241.0, 496.0, 688.0, 44.0);
-const TOGGLE_TASKBAR_FS: RectF = RectF::new(241.0, 540.0, 688.0, 44.0);
-const BTN_TASKBAR_STYLE: RectF = RectF::new(241.0, 584.0, 688.0, 43.0);
 const TOGGLE_AUTO_PILOT: RectF = RectF::new(240.0, 646.0, 360.0, 28.0);
 const TOGGLE_LIGHT_THEME: RectF = RectF::new(608.0, 646.0, 164.0, 28.0);
 const TOGGLE_DEMO: RectF = RectF::new(780.0, 646.0, 150.0, 28.0);
@@ -1132,64 +1130,6 @@ impl StudioRenderer {
             COL_MUTED
         };
         self.fill_rect(rt, b, RectF::new(thumb_x, y + 3.0, 12.0, 12.0), thumb_col);
-    }
-
-    fn draw_panel_row_toggle(
-        &self,
-        rt: &ID2D1RenderTarget,
-        b: &ID2D1SolidColorBrush,
-        r: RectF,
-        title: &str,
-        sub: &str,
-        on: bool,
-        hov: bool,
-        dimmed: bool,
-        accent: D2D1_COLOR_F,
-    ) {
-        if hov {
-            self.fill_rect(rt, b, r, COL_HOVER);
-        }
-        let title_col = if dimmed {
-            if hov {
-                COL_SILVER
-            } else {
-                COL_MUTED
-            }
-        } else if on || hov {
-            COL_WHITE
-        } else {
-            COL_SILVER
-        };
-        let sub_col = if dimmed { COL_DIM } else { COL_MUTED };
-        self.text(
-            rt,
-            b,
-            &self.fonts.body_semi,
-            title,
-            RectF::new(r.x + 14.0, r.y + 6.0, r.w - 72.0, 17.0),
-            title_col,
-            Align::Left,
-            true,
-        );
-        self.text(
-            rt,
-            b,
-            &self.fonts.small,
-            sub,
-            RectF::new(r.x + 14.0, r.y + 23.0, r.w - 72.0, 16.0),
-            sub_col,
-            Align::Left,
-            true,
-        );
-        self.draw_rocker(
-            rt,
-            b,
-            r.x + r.w - 50.0,
-            r.y + (r.h - 18.0) * 0.5,
-            on,
-            dimmed,
-            accent,
-        );
     }
 
     fn draw_button_styled(
@@ -1971,6 +1911,16 @@ impl StudioRuntime {
         st.gallery_visible = want_gallery;
     }
 
+    fn open_glass_settings(&mut self) -> bool {
+        self.status_msg = if monolith_bridge::show_display() {
+            "已请求打开桌面副屏设置"
+        } else {
+            "桌面暂时不可用，请稍后重试"
+        }
+        .into();
+        true
+    }
+
     fn select_page(&mut self, page: StudioPage) -> bool {
         if self.page == page {
             return false;
@@ -2245,17 +2195,12 @@ impl StudioRuntime {
                     act.invalidate = true;
                     return act;
                 }
-                // Taskbar Pixel Bar controls (unified command path, reflected by actual state)
-                if TOGGLE_TASKBAR.contains(lx, ly) {
-                    act.invalidate = self.action_toggle_taskbar();
-                    return act;
-                }
-                if TOGGLE_TASKBAR_FS.contains(lx, ly) {
-                    act.invalidate = self.action_set_taskbar_hide_fs(!st.taskbar_hide_fullscreen);
-                    return act;
-                }
-                if BTN_TASKBAR_STYLE.contains(lx, ly) {
-                    act.invalidate = self.action_set_taskbar_style((st.taskbar_style + 1) % 3);
+                if BTN_OPEN_GLASS.contains(lx, ly) {
+                    if st.glass_active {
+                        act.invalidate = self.open_glass_settings();
+                    } else {
+                        act.invalidate = self.select_page(StudioPage::Taskbar);
+                    }
                     return act;
                 }
                 // Toggles
@@ -3241,6 +3186,11 @@ mod deploy_tests {
         st.metrics.ram_total_gb = 32.0;
         st.metrics.vram_used_gb = 4.2;
         st.metrics.vram_total_gb = 16.0;
+        st.glass_active = true;
+        st.auto_pilot = true;
+        st.scene.hold = 30;
+        st.scene.night = true;
+        st.auto_pilot_scene = Arc::from("GAMING · MON");
         st.tx_packets = 1280;
         st.sample_count = 1280;
         st.brightness = 75;

@@ -92,7 +92,11 @@ pub(super) fn scan_quotas(home: &Path, now_epoch: i64) -> [QuotaRow; 6] {
                 continue;
             }
             let r = &mut out[i];
-            r.rem_pct = (100. - w.used).round() as i8;
+            r.rem_pct = if w.used >= 100. {
+                0
+            } else {
+                (100. - w.used).round().clamp(1., 100.) as i8
+            };
             if let Some(reset) = w.reset {
                 let left = reset - now_epoch;
                 r.reset_str = fmt_reset_short(left);
