@@ -37,4 +37,13 @@ node docs/next/design/verify.mjs
 
 1. 核心维护者继续验证双屏交互、全屏和锁屏抢占、应用到屏幕的延迟与空闲功耗。硬件交换链已能接入本机合成器，默认软件路径保留。硬件光学须通过同机性能及画质对照。
 2. 核心维护者负责原生截图冻结、选区、复制、入岛、拖拽和贴图。现有截图预览仍由外部截图触发。桥接、权限和发布也归核心维护者。
-3. [DeepSeek 任务单](deepseek.md) 只处理缺失硬件值的显示及测试。[Gemini 任务单](gemini.md) 只交离线截图工具条样稿。由项目所有者协调这两项任务。独立提交、按文件审查、检查通过后再由核心维护者合入。
+3. [DeepSeek 任务单](deepseek.md) 覆盖硬件卡片、剪贴板预览和兼容性回归，按三批执行。[Gemini 任务单](gemini.md) 覆盖六个离线交互页面和总体验收。两份工作单均直接使用 Monolith-Next 的 next 分支，脚本按各自的文件清单导出补丁。核心维护者单独审查并提交。
+
+## 协作检查
+
+在仓库根目录用 PowerShell 运行。Status 显示允许提交的文件范围，Check 检查交付内容，Export 导出相对当前 HEAD 的补丁并验证可应用性。补丁保存在 target/handoff。导出不会更改共享暂存区，不会自动应用或提交。名单限制导出的路径，无法阻止编辑器直接修改其他文件，审查时仍需检查实际差异。
+
+~~~powershell
+powershell.exe -NoProfile -ExecutionPolicy Bypass -File .\scripts\next-handoff.ps1 -Owner ds -Mode Status
+powershell.exe -NoProfile -ExecutionPolicy Bypass -File .\scripts\next-handoff.ps1 -Owner gemini -Mode Status
+~~~
