@@ -3,9 +3,14 @@
 //! into progressive multi-scale optical blur and crystal-clear 3D Snell refractive Liquid Glass
 //! crowned by a bottom U-shaped wet crystal meniscus rim.
 use crate::{Gfx, Layer, Shape};
-use std::{rc::Rc, sync::Arc};
-#[cfg(test)]
-mod gpu_probe;
+use std::{
+    rc::Rc,
+    sync::{
+        atomic::{AtomicBool, Ordering},
+        Arc,
+    },
+};
+mod gpu;
 mod worker;
 use windows::core::*;
 use windows::Win32::Graphics::Gdi::*;
@@ -728,6 +733,7 @@ fn blur_radii(h: i32, k: f32) -> (usize, usize, usize) {
     (crisp, mid, deep)
 }
 
+#[derive(Clone)]
 struct Recipe {
     frame: FullFrame,
     radius: f32,
@@ -737,7 +743,17 @@ struct Recipe {
 }
 
 impl Recipe {
-    fn bytes(&self) -> usize {
+    fn use_gpu(&self, enabled: bool) -> bool {
+        // Keep the small capsule on the low-cost path, even in hardware trials.
+        enabled && self.frame.h as f32 > 64. * self.scale && self.frame.w * self.frame.h >= 65536
+    }
+
+    fn bytes(&self, enabled: bool) -> usize {
+        if self.use_gpu(enabled) {
+            // DIB + comparison copy + upload + scratch pair + three levels,
+            // plus tap texture, output and double buffered composition surface.
+            return self.frame.len() * 10 + (self.frame.w * self.frame.h) as usize * 28;
+        }
         // DIB, previous raw sample, three blur levels, two u16 work buffers,
         // lens map and two output buffers (including a frame held by the UI).
         self.frame.len() * 9 + self.frame.stride() as usize * 16 + (self.frame.w * self.frame.h) as usize * (size_of::<LensTap>() + 8)
@@ -798,21 +814,50 @@ impl Lens {
     }
 }
 
+enum Pipeline {
+    Software(Lens),
+    Hardware { gpu: Box<gpu::Gpu>, recipe: Recipe, enabled: Arc<AtomicBool> },
+}
+
 struct Renderer {
     dib: ScratchDib,
-    lens: Lens,
+    frame: FullFrame,
+    pipeline: Pipeline,
 }
 
 impl Renderer {
-    fn open(recipe: &Recipe) -> std::result::Result<Self, ()> {
-        Ok(Self { dib: ScratchDib::new(recipe.frame).map_err(|_| ())?, lens: Lens::new(recipe) })
+    fn open(recipe: &Recipe, enabled: &Arc<AtomicBool>) -> std::result::Result<Self, ()> {
+        let dib = ScratchDib::new(recipe.frame).map_err(|_| ())?;
+        let pipeline = if recipe.use_gpu(enabled.load(Ordering::Acquire)) {
+            match gpu::Gpu::new(recipe) {
+                Ok(gpu) => Pipeline::Hardware { gpu: Box::new(gpu), recipe: recipe.clone(), enabled: enabled.clone() },
+                Err(_) => {
+                    enabled.store(false, Ordering::Release);
+                    Pipeline::Software(Lens::new(recipe))
+                }
+            }
+        } else {
+            Pipeline::Software(Lens::new(recipe))
+        };
+        Ok(Self { dib, frame: recipe.frame, pipeline })
     }
 }
 
 impl worker::Backend for Renderer {
-    fn render(&mut self, view: View, revision: u64) -> std::result::Result<Option<Arc<Vec<u8>>>, ()> {
-        let raw = self.dib.capture(self.lens.frame, view).map_err(|_| ())?;
-        Ok(self.lens.render(raw, revision))
+    fn render(&mut self, view: View, revision: u64, current: &dyn Fn() -> bool) -> std::result::Result<Option<worker::Frame>, ()> {
+        let raw = self.dib.capture(self.frame, view).map_err(|_| ())?;
+        if let Pipeline::Hardware { gpu, recipe, enabled } = &mut self.pipeline {
+            if enabled.load(Ordering::Acquire) {
+                if let Ok(frame) = gpu.render(raw, revision, current) {
+                    return Ok(frame.map(worker::Frame::Hardware));
+                }
+                enabled.store(false, Ordering::Release);
+            }
+            // Device loss or composition rejection: use this same capture for recovery.
+            self.pipeline = Pipeline::Software(Lens::new(recipe));
+        }
+        let Pipeline::Software(lens) = &mut self.pipeline else { unreachable!() };
+        Ok(lens.render(raw, revision).map(worker::Frame::Software))
     }
 }
 
@@ -870,14 +915,20 @@ impl Refraction {
             self.view = Some(view);
         }
         let Some(result) = self.ticket.take() else { return Ok(false) };
-        let pixels = result.map_err(|_| Error::empty())?;
         let (w, h) = (self.frame.w, self.frame.h);
-        let mut uploaded = false;
-        self.surface.paint(w as f32, h as f32, 1.0, |p| uploaded = p.draw_bgra(w as u32, h as u32, &pixels))?;
-        if !uploaded {
-            return Err(Error::empty());
+        match result.map_err(|_| Error::empty())? {
+            worker::Frame::Software(pixels) => {
+                let mut uploaded = false;
+                self.surface.paint(w as f32, h as f32, 1.0, |p| uploaded = p.draw_bgra(w as u32, h as u32, &pixels))?;
+                if !uploaded {
+                    return Err(Error::empty());
+                }
+                self.surface.stretch()?;
+            }
+            worker::Frame::Hardware(chain) => {
+                self.surface.bind_chain(&chain, w, h).inspect_err(|_| self.ticket.disable_gpu())?;
+            }
         }
-        self.surface.stretch()?;
         Ok(!std::mem::replace(&mut self.painted, true))
     }
 }

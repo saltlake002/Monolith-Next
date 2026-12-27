@@ -196,6 +196,19 @@ impl Layer {
             Ok(())
         }
     }
+    /// Only the compositor binding lives on the UI thread. The D3D context stays
+    /// on the renderer, including every subsequent Present on this chain.
+    pub(crate) fn bind_chain(&self, chain: &IDXGISwapChain1, w: i32, h: i32) -> Result<()> {
+        let interop = self.gfx.compositor.cast::<ICompositorInterop>()?;
+        let surface = unsafe { interop.CreateCompositionSurfaceForSwapChain(chain)? };
+        self.brush.SetSurface(&surface)?;
+        self.brush.SetStretch(CompositionStretch::Fill)?;
+        self.visual.SetSize(Vector2 { X: w as f32, Y: h as f32 })?;
+        self.visual.SetBrush(&self.brush)?;
+        self.painted.set(self.gfx.generation());
+        Ok(())
+    }
+
     /// Pixels that scale with the visual, for things that get magnified.
     pub fn stretch(&self) -> Result<()> {
         self.brush.SetStretch(CompositionStretch::Fill)

@@ -1,5 +1,5 @@
-//! One software renderer for the desktop. Only immutable geometry and finished BGRA
-//! buffers cross threads. The queue lock never covers GDI, rendering, uploads or wakeups.
+//! One renderer for the desktop. Only immutable geometry, BGRA buffers and handles
+//! to composition swap chains cross threads. The queue lock never covers GDI, rendering, uploads or wakeups.
 use super::{Recipe, Renderer, View};
 use std::{
     collections::{HashMap, VecDeque},
@@ -11,8 +11,12 @@ use std::{
     time::Instant,
 };
 
-type Pixels = Arc<Vec<u8>>;
-type Output = Result<Pixels, ()>;
+pub(super) enum Frame {
+    Software(Arc<Vec<u8>>),
+    Hardware(windows::Win32::Graphics::Dxgi::IDXGISwapChain1),
+}
+
+type Output = Result<Frame, ()>;
 const MAX_BYTES: usize = 192 * 1024 * 1024;
 
 #[derive(Clone, Copy, Default, Debug)]
@@ -22,6 +26,8 @@ pub struct Stats {
     pub unchanged: u64,
     pub discarded: u64,
     pub rendered: u64,
+    pub gpu_frames: u64,
+    pub gpu_enabled: bool,
     pub failed: u64,
     pub worker_micros: u64,
     pub reserved_bytes: usize,
@@ -36,6 +42,7 @@ struct Signals {
 #[derive(Default)]
 struct Slot {
     repeats: u8,
+    bound: bool,
     ready: Option<Output>,
     signal: Arc<Signals>,
     view: Option<View>,
@@ -66,6 +73,7 @@ impl Queue {
         if slot.view != Some(view) {
             slot.view = Some(view);
             slot.repeats = 0;
+            slot.bound = false;
             slot.signal.quiet.store(false, Ordering::Release);
             slot.revision += 1;
             slot.ready = None;
@@ -103,6 +111,13 @@ impl Queue {
         } else {
             self.stats.failed += 1;
         }
+        if matches!(output, Ok(Frame::Hardware(_))) {
+            self.stats.gpu_frames += 1;
+            // Composition consumes subsequent presents directly, without a UI wake per frame.
+            if slot.bound {
+                return false;
+            }
+        }
         // A newer pending request for this same view must not starve the current result.
         let wake = slot.ready.replace(output).is_none();
         slot.signal.ready.store(true, Ordering::Release);
@@ -112,6 +127,7 @@ impl Queue {
 
 #[derive(Default)]
 struct Bus {
+    gpu: Arc<AtomicBool>,
     queue: Mutex<Queue>,
     changed: Condvar,
 }
@@ -120,22 +136,29 @@ pub(crate) struct Worker(Arc<Bus>);
 
 impl Worker {
     pub(crate) fn start(wake: impl Fn() + Send + 'static) -> std::io::Result<Self> {
-        Self::spawn(wake, Renderer::open)
+        let requested = std::env::var_os("MONOLITH_GPU_GLASS").is_some_and(|s| s == "1");
+        Self::configured(wake, requested)
     }
 
-    fn spawn<R: Backend>(wake: impl Fn() + Send + 'static, open: impl Fn(&Recipe) -> Result<R, ()> + Send + 'static) -> std::io::Result<Self> {
+    pub(super) fn configured(wake: impl Fn() + Send + 'static, gpu: bool) -> std::io::Result<Self> {
+        let worker = Self::spawn(wake, Renderer::open)?;
+        worker.0.gpu.store(gpu, Ordering::Release);
+        Ok(worker)
+    }
+
+    fn spawn<R: Backend>(wake: impl Fn() + Send + 'static, open: impl Fn(&Recipe, &Arc<AtomicBool>) -> Result<R, ()> + Send + 'static) -> std::io::Result<Self> {
         let bus = Arc::<Bus>::default();
         let thread_bus = bus.clone();
-        thread::Builder::new().name("glass optics".into()).spawn(move || run(&thread_bus, wake, open))?;
+        thread::Builder::new().name("glass optics".into()).spawn(move || run(&thread_bus, wake, |r| open(r, &thread_bus.gpu)))?;
         Ok(Self(bus))
     }
 
     pub(crate) fn stats(&self) -> Stats {
-        self.0.queue.lock().unwrap().stats
+        Stats { gpu_enabled: self.0.gpu.load(Ordering::Acquire), ..self.0.queue.lock().unwrap().stats }
     }
 
     pub(super) fn attach(&self, recipe: Recipe) -> Option<Ticket> {
-        let bytes = recipe.bytes();
+        let bytes = recipe.bytes(self.0.gpu.load(Ordering::Acquire));
         let mut q = self.0.queue.lock().unwrap();
         if q.stop || bytes > MAX_BYTES - q.stats.reserved_bytes {
             return None;
@@ -181,7 +204,14 @@ impl Ticket {
         }
         let mut q = self.bus.queue.lock().unwrap();
         self.signal.ready.store(false, Ordering::Release);
-        q.slots.get_mut(&self.id)?.ready.take()
+        let slot = q.slots.get_mut(&self.id)?;
+        let result = slot.ready.take();
+        slot.bound = matches!(result, Some(Ok(Frame::Hardware(_))));
+        result
+    }
+
+    pub(super) fn disable_gpu(&self) {
+        self.bus.gpu.store(false, Ordering::Release);
     }
 
     pub(super) fn cancel(&self) {
@@ -203,7 +233,7 @@ impl Drop for Ticket {
 
 // A backend is constructed, used and dropped on this thread. It need not be Send.
 pub(super) trait Backend: Sized {
-    fn render(&mut self, view: View, revision: u64) -> Result<Option<Pixels>, ()>;
+    fn render(&mut self, view: View, revision: u64, current: &dyn Fn() -> bool) -> Result<Option<Frame>, ()>;
 }
 
 fn run<R: Backend>(bus: &Bus, wake: impl Fn(), open: impl Fn(&Recipe) -> Result<R, ()>) {
@@ -232,7 +262,7 @@ fn run<R: Backend>(bus: &Bus, wake: impl Fn(), open: impl Fn(&Recipe) -> Result<
             if !bus.queue.lock().unwrap().current(&job) {
                 return Ok(None);
             }
-            renderer.render(job.view, job.revision)
+            renderer.render(job.view, job.revision, &|| bus.queue.lock().unwrap().current(&job))
         })();
         if result.is_err() {
             cache.remove(&job.id);
@@ -255,6 +285,15 @@ mod tests {
     use crate::optics::{FullFrame, OutputBounds, Tone};
     use std::{sync::mpsc, time::Duration};
 
+    fn pixel(n: u8) -> Frame {
+        Frame::Software(Arc::new(vec![n]))
+    }
+
+    fn read_pixel(ticket: &Ticket) -> u8 {
+        let Frame::Software(bytes) = ticket.take().unwrap().unwrap() else { panic!("expected software sample") };
+        bytes[0]
+    }
+
     fn recipe() -> Recipe {
         Recipe { frame: FullFrame { w: 32, h: 16, pad: 16 }, radius: 8., subs: vec![], scale: 1., tone: Tone::new(true, 0.5) }
     }
@@ -268,7 +307,7 @@ mod tests {
         worker.0.queue.lock().unwrap().pending.pop_front().unwrap()
     }
     fn finish(worker: &Worker, job: &Job, value: Option<u8>) -> bool {
-        worker.0.queue.lock().unwrap().finish(job, value.map(|n| Ok(Arc::new(vec![n]))))
+        worker.0.queue.lock().unwrap().finish(job, value.map(|n| Ok(pixel(n))))
     }
 
     #[test]
@@ -289,7 +328,7 @@ mod tests {
         let second = next(&worker);
         assert_eq!(second.id, a.id);
         assert!(!finish(&worker, &second, Some(2)));
-        assert_eq!(a.take().unwrap().unwrap()[0], 2);
+        assert_eq!(read_pixel(&a), 2);
         assert!(a.take().is_none());
         assert_eq!(next(&worker).id, b.id);
     }
@@ -351,14 +390,14 @@ mod tests {
         let failed = AtomicBool::new(false);
         let worker = Worker::spawn(
             move || tx.send(()).unwrap(),
-            move |_| {
+            move |_, _| {
                 if !failed.swap(true, Ordering::Relaxed) {
                     return Err(());
                 }
                 struct Solid;
                 impl Backend for Solid {
-                    fn render(&mut self, _: View, _: u64) -> Result<Option<Pixels>, ()> {
-                        Ok(Some(Arc::new(vec![7])))
+                    fn render(&mut self, _: View, _: u64, _: &dyn Fn() -> bool) -> Result<Option<Frame>, ()> {
+                        Ok(Some(pixel(7)))
                     }
                 }
                 Ok(Solid)
@@ -374,7 +413,7 @@ mod tests {
         let b = worker.attach(recipe()).unwrap();
         b.request(view(0));
         rx.recv_timeout(LIMIT).unwrap();
-        assert_eq!(b.take().unwrap().unwrap()[0], 7);
+        assert_eq!(read_pixel(&b), 7);
         assert_eq!(worker.stats().failed, 1);
     }
 
@@ -389,11 +428,11 @@ mod tests {
         }
     }
     impl Backend for Blocked {
-        fn render(&mut self, view: View, _: u64) -> Result<Option<Pixels>, ()> {
+        fn render(&mut self, view: View, _: u64, _: &dyn Fn() -> bool) -> Result<Option<Frame>, ()> {
             let (tx, rx) = mpsc::channel();
             self.entered.send((view.x, tx)).unwrap();
             rx.recv_timeout(LIMIT).unwrap();
-            Ok(Some(Arc::new(vec![view.x as u8])))
+            Ok(Some(pixel(view.x as u8)))
         }
     }
 
@@ -402,7 +441,7 @@ mod tests {
         let (tx, rx) = mpsc::channel();
         let (wake, woken) = mpsc::channel();
         let (drop_tx, drop_rx) = mpsc::channel();
-        let worker = Worker::spawn(move || wake.send(()).unwrap(), move |_| Ok(Blocked { entered: tx.clone(), dropped: drop_tx.clone() })).unwrap();
+        let worker = Worker::spawn(move || wake.send(()).unwrap(), move |_, _| Ok(Blocked { entered: tx.clone(), dropped: drop_tx.clone() })).unwrap();
         let old = worker.attach(recipe()).unwrap();
         old.request(view(1));
         let (_, resume) = rx.recv_timeout(LIMIT).unwrap();
@@ -419,7 +458,7 @@ mod tests {
         assert!(woken.try_recv().is_err());
         resume.send(()).unwrap();
         woken.recv_timeout(LIMIT).unwrap();
-        assert_eq!(active.take().unwrap().unwrap()[0], 3);
+        assert_eq!(read_pixel(&active), 3);
         drop(active);
         drop_rx.recv_timeout(LIMIT).unwrap();
         let stats = worker.stats();
