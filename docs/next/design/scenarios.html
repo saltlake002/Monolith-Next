@@ -1,0 +1,225 @@
+<!doctype html>
+<html lang="zh-CN"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
+<title>Monolith · 架构场景推演</title>
+<style>
+:root{color-scheme:light dark;--ink:var(--foreground,light-dark(#142433,#ebf4fe));--dim:var(--muted-foreground,light-dark(#526476,#abbaCE));--line:var(--border,light-dark(#d1dce6,#3b4856));--live:var(--chart-2,light-dark(#037363,#65ddbc));--plate:var(--secondary,light-dark(#eff4f7,#202d38));--selected:color-mix(in srgb,var(--live) 12%,transparent);--round:var(--radius,13px)}
+*{box-sizing:border-box}body,html{margin:0;padding:0;color:var(--ink);font:14px/1.55 var(--font-sans,system-ui),"Microsoft YaHei",sans-serif}
+main{max-width:860px;margin:auto}
+button{font:inherit;cursor:pointer;padding:7px 12px;color:inherit;background:transparent;border:1px solid var(--line);border-radius:9px}
+button:hover{background:var(--plate)}button:disabled{opacity:.42;cursor:default}button:focus-visible{outline:2px solid var(--live);outline-offset:2px}
+nav{display:flex;gap:6px;flex-wrap:wrap;padding:6px 0 13px}
+nav button{border-radius:28px;font-size:13px;font-weight:530;padding:6px 11px}
+button[aria-pressed=true]{background:var(--selected);color:var(--live);border-color:color-mix(in srgb,var(--live) 50%,transparent)}
+.hero{padding:16px;border-radius:var(--round);background:var(--plate)}
+.flow{display:flex;gap:8px;align-items:center;font:600 11px/1.3 var(--font-mono,monospace);letter-spacing:.08em;color:var(--dim)}
+.track{flex:1;height:4px;background:var(--line);border-radius:4px;overflow:hidden}
+#progress{height:100%;background:var(--live)}
+h2{font-size:19px;line-height:1.35;margin:10px 0 6px;letter-spacing:-.024em}
+p{margin:0;color:var(--dim);min-height:3.1em}
+.row{display:flex;align-items:center;justify-content:space-between;gap:6px;margin-top:12px}
+#next{font-weight:600;background:var(--ink);border-color:var(--ink);color:var(--background,light-dark(#fff,#142433))}
+#reset{border:0;color:var(--dim);margin-right:auto}
+.grid{display:grid;grid-template-columns:repeat(3,1fr);gap:10px}
+.node{padding:12px 13px;border-radius:var(--round);border:1px solid var(--line)}
+.tag{font-size:12px;color:var(--dim);margin-bottom:4px;display:flex;align-items:center;gap:6px}
+.tag:before{content:"";width:7px;height:7px;border-radius:100%;background:var(--live)}
+.off .tag:before{background:var(--dim);opacity:.55}
+strong{font-size:15px;font-weight:620}
+.bus{display:flex;align-items:center;gap:12px;color:var(--dim);font-size:12px;min-height:38px}
+.bus:before,.bus:after{content:"";height:1px;flex:1;background:var(--line)}
+#metrics{display:flex;justify-content:space-between;flex-wrap:wrap;gap:6px 12px;font-size:12px;margin-top:13px;padding:10px 0;border-block:1px solid var(--line)}
+#metrics span{color:var(--dim)}
+b{margin-left:6px;color:var(--ink);font-variant-numeric:tabular-nums;font-weight:600}
+footer{padding:9px 0;color:var(--dim);font-size:12px}
+@media(max-width:520px){.grid{grid-template-columns:repeat(2,1fr);gap:7px}nav{gap:5px}nav button{padding:5px 9px;font-size:12px}.hero{padding:13px}.node{padding:8px 10px}.row button{padding:6px 10px}p{font-size:13px;min-height:4.65em}h2{font-size:17px}.flow{letter-spacing:0}.bus{min-height:32px}strong{font-size:14px}#metrics{justify-content:flex-start}}
+</style></head>
+<body><main>
+<nav aria-label="选择推演场景" id="choices"></nav>
+<section class="hero">
+<div class="flow"><span>MONOLITH ／ 01</span><div class="track"><div id="progress"></div></div><span id="number"></span></div>
+<div aria-live="polite"><h2 id="heading"></h2><p id="explain"></p></div>
+<div class="row"><button id="reset">重置</button><button id="prev">上一步</button><button id="next">下一步 →</button></div>
+</section>
+<div class="bus">本次状态提交 · 各模块只处理自己的任务</div>
+<section class="grid" id="output"></section>
+<div id="metrics"></div><footer>可交互的设计推演 · 使用模拟事件，不读取真实屏幕、剪贴板或设备</footer>
+</main>
+<script id="engine">function initial(){
+ return {g:1,sid:0,stage:'idle',focus:'work',island:'pill',ai:'run',historyOn:true,
+    tray:[],clip:'原有内容',seq:0,preview:null,pins:[],provisional:null,game:false,video:false,locked:false,device:true,busy:0,queued:0,merged:0,frame:0,stale:0,freeze:0,writes:0}
+}
+function step(prev,event){
+ const s={...prev}
+ const [op,arg]=event.split(' ')
+ const drop=()=>{s.stale++}
+ const release=()=>{s.stage='idle';s.provisional=null;s.focus=s.locked?'lock':s.game?'game':'work'}
+ if(s.locked&&op!=='unlock'){drop();return s}
+ switch(op){
+  case 'edge':if(!s.game&&s.stage==='idle')s.island='peek';break
+  case 'slide':if(s.island==='peek')s.island='open';break
+  case 'leave':if(s.island==='peek')s.island='pill';break
+  case 'close':s.island='pill';s.preview=null;break
+  case 'historyOff':s.historyOn=false;break
+  case 'capture':
+    if(!s.game&&s.stage==='idle'){
+      s.sid++;s.g++;s.frame=0;s.stage='select';s.focus='edit';s.freeze++;s.island='pill';s.preview=null
+    }
+    break
+  case 'edit':if(s.stage==='select')s.stage='edit';break
+  case 'commit':
+    if(s.stage==='edit'||s.stage==='select'){
+      s.provisional={seq:s.seq,id:s.sid,g:s.g};s.stage='send'
+    }
+    break
+  case 'ready':{
+    const p=s.provisional
+    if(!p||p.id!==Number(arg)||p.g!==s.g){drop();break}
+    if(p.seq!==s.seq){drop();release();break}
+    s.clip='截图 '+p.id;s.seq++;s.writes++;s.preview=s.clip
+    if(s.historyOn)s.tray=[...s.tray,s.clip]
+    release();break
+  }
+  case 'cancel':release();break
+  case 'external':s.seq++;s.clip='外部内容 B';break
+  case 'pin':if(s.preview)s.pins=[...s.pins,s.preview];break
+  case 'expire':s.preview=null;break
+  case 'aiDone':s.ai='done';break
+  case 'game':s.game=true;s.preview=null;s.island='pill';s.g++;s.frame=0;release();break
+  case 'back':s.game=false;s.g++;s.focus='work';break
+  case 'video':s.video=true;break
+  case 'disconnect':s.device=false;break
+  case 'attach':s.device=true;break
+  case 'reset':case 'lock':
+    s.locked=op==='lock';s.g++;s.frame=0;s.preview=null;s.island='pill';release();break
+  case 'unlock':s.locked=false;s.g++;release();break
+  case 'offer':{
+    const [generation,id]=arg.split('/').map(Number)
+    if(generation!==s.g||id<=Math.max(s.frame,s.queued,s.busy)||s.stage!=='idle'||s.game){drop();break}
+    if(s.busy){if(s.queued)s.merged++;s.queued=id}
+    else s.busy=id
+    break
+  }
+  case 'finish':{
+    const [generation,id]=arg.split('/').map(Number)
+    if(generation!==s.g||!s.busy||id!==s.busy||s.stage!=='idle'||s.game){drop();break}
+    if(id>s.frame)s.frame=id
+    s.busy=s.queued;s.queued=0
+    break
+  }
+  case 'frame':{
+    const [generation,id]=arg.split('/').map(Number)
+    if(generation!==s.g||id<=s.frame||s.stage!=='idle'||s.game)drop()
+    else s.frame=id
+    break
+  }
+ }
+ if(s.g!==prev.g||s.stage!=='idle'||s.game){s.busy=0;s.queued=0}
+ return s
+}
+function status(s){
+ const quiet=s.locked||s.game||s.stage!=='idle'
+ const preview=s.preview?'截图预览':s.island==='open'?'固定展开':s.island==='peek'?'悬停预览':s.ai==='run'?'AI 计时':'任务完成'
+ return {
+  primary:quiet?'已让位':preview,
+  capture:({idle:'待命',select:'选区冻结',edit:'标注编辑',send:'等待交付'})[s.stage],
+  glass:quiet?'已停止':s.island==='pill'&&!s.preview?'按需探测':'按需渲染',
+  second:s.locked||s.video||s.stage!=='idle'?'已让位':'独立可用',
+  focus:({work:'原应用',edit:'截图工具',game:'游戏',lock:'锁屏'})[s.focus],
+  casePanel:!s.device?'USB 离线':s.locked?'隐藏私密信息':'独立运行'
+ }
+}
+function run(events){return events.reduce(step,initial())}
+const cases=[
+ ['截图与贴图',[
+ ['','AI 任务正在运行','日常计时只更新文字。画面不动，玻璃无需逐帧重算。'],
+ ['historyOff','关闭剪贴板历史','截图、预览和贴图仍然可以独立使用。'],
+ ['capture','快捷键触发截图','只冻结一次。暂停自动取景，灵动岛和工具栏不进入原图。'],
+ ['edit','框选并遮盖信息','编辑使用同一份原图。只有已合并遮盖的成品可以送出。'],
+ ['commit','确认复制','提交和实际交付分开，写入成功以前不提示已复制。'],
+ ['ready 1','剪贴板写入成功','焦点回到原应用，截图飞入灵动岛。没有历史写入。'],
+ ['pin','按 F3 贴到桌面','贴图持有独立引用。预览消失后，贴图依然存在。'],
+ ['aiDone','AI 在后台完成','短暂保留截图预览，同时记录新的任务状态。'],
+ ['expire','预览收起','灵动岛展示任务完成。贴图仍在，历史仍为空。']
+ ]],
+ ['贴边与焦点',[
+ ['','工作窗口正在输入','用户的键盘焦点属于原应用。'],
+ ['edge','顶部中央停留','控制中心展开预览，键盘仍能继续输入。'],
+ ['leave','指针移开','预览折回胶囊，动画结束后才允许进入隐藏。'],
+ ['edge','再次贴边','同一个控制中心恢复预览。'],
+ ['slide','拖动音量滑杆','这次是明确操作，面板转为固定展开，不申请键盘焦点。'],
+ ['leave','拖动后移出面板','固定展开状态保持，防止操作被提前打断。'],
+ ['close','显式收起','回到原胶囊，按当前 AI 状态展示。']
+ ]],
+ ['全屏与副屏',[
+ ['','两台显示器与机箱副屏在线','Windows 的第二台显示器和 USB 机箱副屏分别管理。'],
+ ['video','第二台显示器全屏播放','只让出播放所在屏幕，主屏仍允许贴边操作。'],
+ ['edge','主屏贴边','主屏预览可用，第二台显示器不弹窗。'],
+ ['game','主屏进入游戏','立即撤掉主屏热区和取景，释放游戏冲突键。USB 采集不依赖桌面。'],
+ ['edge','游戏内误碰上沿','没有弹窗，游戏继续持有焦点。'],
+ ['disconnect','拔掉机箱 USB','只有设备状态变为离线，桌面和游戏都不需要重启。'],
+ ['attach','USB 重新接入','本步模拟完成握手并读回状态。'],
+ ['back','退出主屏游戏','主屏恢复按需取景，第二台显示器依然在播放。']
+ ]],
+ ['复制冲突',[
+ ['','现有剪贴板有内容','当前内容不会因进入选区而改变。'],
+ ['capture','第一次截图','建立会话 1。'],
+ ['cancel','按 Esc 取消','释放原图，保留系统剪贴板。'],
+ ['capture','第二次截图','建立会话 2。'],
+ ['commit','准备发布截图 2','记下确认时的剪贴板版本。'],
+ ['ready 1','会话 1 的结果晚到','旧会话不再有效，不得撤销或覆盖会话 2。'],
+ ['external','其他程序复制了 B','外部复制更新了剪贴板版本。'],
+ ['ready 2','截图 2 的写入任务返回','版本已经变化，拒绝覆盖 B。实际产品须保留成品并提供手动重试。']
+ ]],
+ ['设备与锁屏',[
+ ['frame 1/1','材质帧正常提交','每一帧都带显示设备代次和帧序号。'],
+ ['reset','切换分辨率','设备代次前进，清空旧背景并先显示基础材质。'],
+ ['frame 1/2','旧设备返回一帧','即使帧序号更大，代次不同也不能显示。'],
+ ['frame 2/3','新设备收到有效帧','只有新几何和当前输出的画面能被提交。'],
+ ['frame 2/2','较早一帧乱序到达','保留已提交的新帧，拒绝倒退。'],
+ ['capture','用户进入截图','显示会话与截图会话分别编号。'],
+ ['commit','准备复制','点击确认后等待交付。'],
+ ['lock','系统锁屏','撤销尚未交付的请求，清空桌面图像。'],
+ ['unlock','解锁','重新建立设备会话。'],
+ ['ready 1','锁屏前的结果返回','不回放旧截图，不写入剪贴板。']
+ ]]
+, ['渲染拥堵',[
+ ['offer 1/1','第 1 帧开始渲染','每个表面最多保留一帧计算中的画面和一帧等待中的画面。'],
+ ['offer 1/2','第 2 帧进入等待槽','控制中心仍响应输入，UI 不等待玻璃材质。'],
+ ['offer 1/3','第 3 帧替换第 2 帧','还没开始计算的旧画面已经失效，无需把它送去渲染。'],
+ ['offer 1/4','第 4 帧替换第 3 帧','即使输入帧率远快于处理速度，等待队列也不会增长。'],
+ ['finish 1/1','首帧呈现，接着算第 4 帧','有效的中间画面允许显示，防止连续输入时没有任何输出。'],
+ ['capture','截图抢占材质任务','冻结一次。撤回旧材质的提交资格，后台已发出的运算可以自行结束。'],
+ ['commit','用户确认复制','复制指令走单独的可靠队列，不能被新画面挤掉。'],
+ ['finish 1/4','旧材质结果晚到','旧帧与当前会话无关，直接丢弃，复制仍在等待交付。'],
+ ['ready 1','确认成品交付','系统剪贴板写入一次。玻璃恢复后从最新背景重新开始。']
+ ]] ]</script>
+<script>
+const by=id=>document.getElementById(id)
+let current=0,index=0
+const fields=[['primary','主屏灵动岛'],['glass','主屏玻璃取景'],['focus','键盘焦点'],['second','第二台显示器'],['capture','截图会话'],['casePanel','USB 机箱副屏']]
+for(let j=0;j<cases.length;j++){
+ const choice=document.createElement('button');choice.textContent=cases[j][0]
+ choice.onclick=()=>{current=j;index=0;paint()}
+ by('choices').appendChild(choice)
+}
+function paint(){
+ const steps=cases[current][1]
+ const state=run(steps.slice(0,index+1).map(it=>it[0]))
+ const snap=status(state)
+ Array.from(by('choices').children).forEach((el,i)=>el.setAttribute('aria-pressed',i===current))
+ by('heading').textContent=steps[index][1];by('explain').textContent=steps[index][2]
+ by('number').textContent=(index+1)+' / '+steps.length
+ by('progress').style.width=((index+1)*100/steps.length)+'%'
+ document.querySelector('.flow span').textContent='MONOLITH ／ 0'+(current+1)
+ by('prev').disabled=index===0;by('next').textContent=index===steps.length-1?'下一场景 →':'下一步 →'
+ by('output').innerHTML=fields.map(([key,label])=>'<div class="node '+(/停止|让位|待命|离线/.test(snap[key])?'off':'')+'"><div class="tag">'+label+'</div><strong>'+snap[key]+'</strong></div>').join('')
+ const metrics=[['剪贴板',state.clip],['冻结',state.freeze+' 次'],['历史',state.historyOn?state.tray.length+' 条':'已关闭'],['贴图',state.pins.length+' 张'],['过期结果',state.stale+' 条']]
+ if(current===5)metrics.splice(0,5,["在算",state.busy||"无"],["待算",state.queued||"无"],["合并",state.merged+" 帧"],["显示",state.frame||"无"],["复制",state.writes+" 次"])
+ if(current===4)metrics.splice(1,2,['设备代次',state.g],['当前帧',state.frame||'无'])
+ by('metrics').innerHTML=metrics.map(m=>'<span>'+m[0]+'<b>'+m[1]+'</b></span>').join('')
+}
+by('reset').onclick=()=>{index=0;paint()}
+by('prev').onclick=()=>{if(index>0)index--;paint()}
+by('next').onclick=()=>{if(++index>=cases[current][1].length){current=(current+1)%cases.length;index=0}paint()}
+paint()
+</script></body></html>
