@@ -1,6 +1,9 @@
 //! iOS 27 / macOS 27 "Obsidian-to-Liquid-Glass" compact desktop:
 //! Top-anchored deep OLED black smoothly melting downward into progressive optical blur
 //! and crystal-clear refractive Liquid Glass with floating frosted-crystal controls.
+
+mod telemetry;
+
 use super::bar;
 use crate::{state::*, ui::*};
 use smooth_compose::painter::Shared;
@@ -110,10 +113,6 @@ fn elapsed(st: &State) -> String {
     } else {
         format!("{}:{:02}:{:02}", s / 3600, s / 60 % 60, s % 60)
     }
-}
-
-fn temp(v: Option<f32>) -> String {
-    v.map_or_else(|| "—".into(), |t| format!("{t:.0}°"))
 }
 
 /// Optical floating white typography: crisp micro-elevation shadow ensures effortless legibility
@@ -311,16 +310,7 @@ pub fn pill(ui: &mut Ui) {
         let sep = a.cut_right(14.0);
         ui.p.fill(rect(sep.cx(), sep.cy() - 5.5, 1.0, 11.0), 0.5, Color::WHITE.alpha(0.20));
         let h = st.stats.hardware.unwrap_or_default();
-        let cpu = h.cpu_temp.map_or_else(
-            || {
-                if st.cpu.is_empty() {
-                    "—".into()
-                } else {
-                    format!("{:.0}%", st.stats.cpu * 100.0)
-                }
-            },
-            |t| temp(Some(t)),
-        );
+        let cpu = telemetry::compact(h.cpu_temp, h.cpu, (!st.cpu.is_empty()).then_some(st.stats.cpu));
         ltext(ui, "CPU", a.cut_left(30.0), 12.0, 600, dim_txt);
         ltext(ui, &cpu, a, 13.5, 600, INK_PRIMARY);
     }
@@ -329,27 +319,23 @@ pub fn pill(ui: &mut Ui) {
 fn sensors(ui: &mut Ui, cpu_cell: Rect, gpu_cell: Rect) {
     let st = ui.st;
     let h = st.stats.hardware.unwrap_or_default();
-    let cpu = h.cpu.or_else(|| (!st.cpu.is_empty()).then_some(st.stats.cpu * 100.0));
     let line_col = Color::WHITE.alpha(0.90);
     let dim_txt = ink_secondary();
-    let data = [(cpu_cell, "CPU", cpu, h.cpu_temp, h.cpu_watts, &st.cpu), (gpu_cell, "GPU", h.gpu, h.gpu_temp, h.gpu_watts, &st.gpu)];
-    for (cell, name, load, deg, power, history) in data {
+    let data = [(cpu_cell, "CPU", h.cpu, (!st.cpu.is_empty()).then_some(st.stats.cpu), h.cpu_temp, h.cpu_watts, &st.cpu), (gpu_cell, "GPU", h.gpu, None, h.gpu_temp, h.gpu_watts, &st.gpu)];
+    for (cell, name, load, fallback, deg, power, history) in data {
         platter(ui, cell, R_PLATTER);
         let mut a = cell.inset(14.0, 11.0);
         let head = a.cut_top(20.0);
         ltext(ui, name, head, 12.5, 600, dim_txt);
-        let label = power.map_or_else(|| temp(deg), |w| format!("{} · {w:.0}W", temp(deg)));
+        let label = telemetry::label(deg, power);
         lright(ui, &label, head, 12.0, 600, dim_txt);
-        let value = load.map_or_else(|| "—".into(), |v| format!("{v:.0}%"));
+        let value = telemetry::load_label(load, fallback);
         ltext(ui, &value, a.cut_left(72.0), 25.0, 600, INK_PRIMARY);
-        let mut v: Vec<_> = history.iter().skip(history.len().saturating_sub(24)).copied().collect();
+        let mut samples = [0.0_f32; 24];
+        let v = telemetry::sparkline(history, &mut samples);
         if v.len() > 1 {
-            let peak = v.iter().copied().fold(0.12_f32, f32::max) * 1.15;
-            for x in &mut v {
-                *x /= peak;
-            }
             let chart = a.inset(2.0, 8.0);
-            ui.p.chart(chart, &v, 1.7, line_col, true);
+            ui.p.chart(chart, v, 1.7, line_col, true);
             ui.p.circle(chart.right(), chart.bottom() - chart.h * v[v.len() - 1], 2.3, line_col);
         }
         ui.spot(cell, name, R_PLATTER, Act::Open(What::Widget(Island::Cpu)));

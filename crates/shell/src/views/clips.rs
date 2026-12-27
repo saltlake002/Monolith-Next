@@ -1,5 +1,8 @@
 //! What was copied: the list under Win+V with a closer look at what is selected, and the card of a
 //! screenshot that was just taken.
+
+mod preview;
+
 use super::home::ago;
 use crate::icons::BIG;
 use crate::state::*;
@@ -269,8 +272,7 @@ fn closer(ui: &mut Ui, i: &StashItem, a: Rect) {
 
     if let Some(p) = i.face() {
         // The small one stands in until the large one is there.
-        let large = st.icon(&format!("{BIG}{p}"));
-        match large.or_else(|| st.icon(&format!("preview:{p}"))) {
+        match preview::select_image(p, |key| st.icon(key), |b| (b.w, b.h)) {
             Some(b) => framed(ui, &b, a),
             None => ui.p.icon(g::PICTURE, a, 34.0, c.faint),
         }
@@ -297,14 +299,14 @@ fn closer(ui: &mut Ui, i: &StashItem, a: Rect) {
                 ui.p.unclip();
             }
             // A few words get the whole place.
-            None if t.trim().chars().count() <= 90 && t.trim().lines().count() <= 3 => {
+            None if preview::short_text(t) => {
                 let (t, w) = (t.trim(), a.w - 24.0);
                 let h = ui.p.height(t, 19.0, 400, w).min(a.h);
                 ui.p.text(t, a.center(w, h + 2.0), TextStyle { size: 19.0, weight: 400, align: Align::Center, color: c.text, wrap: true });
             }
             None => {
                 let a = a.inset(3.0, 2.0);
-                let t: String = t.trim_matches(['\r', '\n']).replace('\t', "    ").chars().take(1600).collect();
+                let t = preview::text_excerpt(t);
                 ui.p.clip(a);
                 ui.p.text(&t, a, TextStyle { size: 13.0, weight: 400, align: Align::Left, color: c.text, wrap: true });
                 ui.p.unclip();
@@ -326,9 +328,8 @@ fn closer(ui: &mut Ui, i: &StashItem, a: Rect) {
 }
 /// A picture as large as fits, but a small one is not blown up much.
 fn framed(ui: &Ui, b: &smooth_compose::Bitmap, a: Rect) {
-    let (w, h) = (b.w as f32, b.h as f32);
-    let k = (a.w / w).min(a.h / h).min(2.0);
-    let r = a.center((w * k).round(), (h * k).round());
+    let Some((w, h)) = preview::fit_size((b.w, b.h), (a.w, a.h)) else { return };
+    let r = a.center(w.round().clamp(1.0, a.w), h.round().clamp(1.0, a.h));
     let q = 12.0f32.min(r.w.min(r.h) / 4.0);
     ui.p.image(b, r, q, 1.0);
     ui.p.stroke(r, q, 1.0, ui.c.line);
@@ -342,8 +343,8 @@ fn shot_item(st: &State) -> Option<&StashItem> {
     st.stash.get(st.shot?.id)
 }
 pub fn shot_size(st: &State) -> (f32, f32) {
-    let shape = shot_item(st).and_then(|i| i.picture).map_or(0.6, |p| p.h as f32 / p.w.max(1) as f32);
-    (SHOT_W, SHOT_PAD + ((SHOT_W - 2.0 * SHOT_PAD) * shape).clamp(96.0, 250.0).round() + 8.0 + SHOT_FOOT + SHOT_PAD)
+    let size = shot_item(st).and_then(|i| i.picture).map(|p| (p.w, p.h));
+    (SHOT_W, preview::shot_height(size))
 }
 /// The screenshot preview, ready to drag away, draw on, keep or delete.
 pub fn shot(ui: &mut Ui) {
@@ -354,11 +355,11 @@ pub fn shot(ui: &mut Ui) {
     let mut foot = a.cut_bottom(SHOT_FOOT);
     a.cut_bottom(8.0);
     ui.p.fill(a, 18.0, c.well);
-    if let Some(b) = st.icon(&format!("{BIG}{p}")) {
-        let (w, h) = (b.w as f32, b.h as f32);
-        let k = (a.w / w).min(a.h / h).min(2.0);
-        let r = a.center(w * k, h * k);
-        ui.p.image(&b, r, if r.h > a.h - 2.0 && r.w > a.w - 2.0 { 18.0 } else { 6.0 }, 1.0);
+    if let Some(b) = preview::select_image(p, |key| st.icon(key), |b| (b.w, b.h)) {
+        if let Some((w, h)) = preview::fit_size((b.w, b.h), (a.w, a.h)) {
+            let r = a.center(w, h);
+            ui.p.image(&b, r, if r.h > a.h - 2.0 && r.w > a.w - 2.0 { 18.0 } else { 6.0 }, 1.0);
+        }
     }
     let s = ui.spot(a, &format!("{}: {}", tr("Screenshot"), tr("Draw on it")), 18.0, Act::Edit(p.into()));
     s.alt = Act::Open(What::Menu(Menu::Stash(i.id)));

@@ -102,8 +102,20 @@ impl StashItem {
             _ => return String::new(),
         };
         // Someone may have copied a book.
-        let head: String = t.trim_start().chars().take(400).collect();
-        head.split_whitespace().collect::<Vec<_>>().join(" ")
+        let mut out = String::with_capacity(t.len().min(400));
+        let mut space = false;
+        for c in t.trim_start().chars().take(400) {
+            if c.is_whitespace() {
+                space = !out.is_empty();
+            } else {
+                if space {
+                    out.push(' ');
+                    space = false;
+                }
+                out.push(c);
+            }
+        }
+        out
     }
     pub fn is(&self, s: Sort) -> bool {
         match s {
@@ -381,5 +393,68 @@ mod tests {
         let s: Stash = serde_json::from_str(r#"{"items":[{"id":7,"at":5,"pinned":true,"kind":{"Image":"x.png"}}],"next":7}"#).unwrap();
         assert_eq!((s.items[0].picture, s.items[0].pinned), (None, true));
         assert!(!serde_json::to_string(&s).unwrap().contains("picture"));
+    }
+
+    fn line_item(kind: StashKind) -> StashItem {
+        StashItem { id: 1, at: 0, pinned: false, kind, picture: None }
+    }
+
+    fn legacy_line(t: &str) -> String {
+        let head: String = t.trim_start().chars().take(400).collect();
+        head.split_whitespace().collect::<Vec<_>>().join(" ")
+    }
+
+    #[test]
+    fn line_collapses_whitespace_like_the_legacy_expression() {
+        let cases = [
+            String::new(),
+            " \t\r\n\u{3000}".to_owned(),
+            "  Hello\t世界 😀\r\n next  ".to_owned(),
+            "a\r\nb\t\tc".to_owned(),
+            "\u{3000}甲\u{00a0}\u{00a0}乙\u{2003}".to_owned(),
+            "  only one line  ".to_owned(),
+        ];
+        for raw in cases {
+            let expected = legacy_line(&raw);
+            assert_eq!(line_item(StashKind::Text(raw.clone())).line(), expected, "{raw:?}");
+        }
+        assert_eq!(line_item(StashKind::Text("  Hello\t世界 😀\r\n next  ".into())).line(), "Hello 世界 😀 next");
+        assert_eq!(line_item(StashKind::Text("a\r\nb\t\tc".into())).line(), "a b c");
+        assert_eq!(line_item(StashKind::Text(" \t\r\n\u{3000}".into())).line(), "");
+    }
+
+    #[test]
+    fn line_takes_400_scalars_before_collapsing_whitespace() {
+        let exactly = "a".repeat(400);
+        assert_eq!(line_item(StashKind::Text(exactly.clone())).line(), legacy_line(&exactly));
+        assert_eq!(line_item(StashKind::Text(exactly.clone())).line().chars().count(), 400);
+
+        let over = format!("{}b", "a".repeat(400));
+        assert_eq!(line_item(StashKind::Text(over.clone())).line(), legacy_line(&over));
+        assert_eq!(line_item(StashKind::Text(over)).line(), exactly);
+
+        let emoji = "😀".repeat(401);
+        assert_eq!(line_item(StashKind::Text(emoji.clone())).line(), legacy_line(&emoji));
+        assert_eq!(line_item(StashKind::Text(emoji)).line().chars().count(), 400);
+
+        let boundary = format!("{} b", "a".repeat(399));
+        assert_eq!(line_item(StashKind::Text(boundary.clone())).line(), legacy_line(&boundary));
+        assert_eq!(line_item(StashKind::Text(boundary)).line(), "a".repeat(399));
+
+        let leading = format!("{}trimmed \t text  ", " \t\r\n".repeat(200));
+        assert_eq!(line_item(StashKind::Text(leading.clone())).line(), legacy_line(&leading));
+        assert_eq!(line_item(StashKind::Text(leading)).line(), "trimmed text");
+    }
+
+    #[test]
+    fn line_uses_code_and_ignores_non_text_stashes() {
+        let code = " 123\t456\r\n789 ";
+        let item = line_item(StashKind::Code { code: code.into(), from: "tests".into() });
+        assert_eq!(item.line(), legacy_line(code));
+        assert_eq!(item.line(), "123 456 789");
+
+        for kind in [StashKind::Files(vec!["fake.txt".into()]), StashKind::Image("fake.png".into())] {
+            assert_eq!(line_item(kind).line(), "");
+        }
     }
 }
