@@ -722,6 +722,10 @@ impl Overlay {
         win::visible(self.input, !gone);
     }
 
+    pub fn background_changed(&mut self, now: Instant) {
+        self.optics.invalidate_quiet(now);
+    }
+
     /// The only live sampling pass, after input and layout have settled for this turn.
     fn update_optics(&mut self, now: Instant, active: bool, expanded: bool, changed: bool) {
         use monolith_session::{Demand, OpticalPass};
@@ -731,22 +735,34 @@ impl Overlay {
             Side::Gone if last => Demand::Retreat,
             Side::Gone => Demand::Hidden,
             _ if expanded => Demand::Expanded,
+            _ if self.surface(Slot::Bar(Island::Pill)).is_some_and(|s| s.glass.quiet_refraction()) => Demand::Quiet,
             _ => Demand::Compact,
         };
         let pass = self.optics.schedule(now, demand, changed);
-        if pass == OpticalPass::Idle {
+        if demand == Demand::Suspended {
+            for (s, _) in &self.leaving {
+                if s.glass.has_refraction() {
+                    s.glass.clear_refraction();
+                }
+            }
+        }
+        if pass == OpticalPass::Idle && (demand == Demand::Suspended || demand == Demand::Hidden && self.hide_at.is_none()) {
             return;
         }
+        let output = smooth_compose::optics::OutputBounds { left: self.m.x, top: self.m.y, width: self.m.w, height: self.m.h };
         let pill = Slot::Bar(Island::Pill);
         for slot in [pill, Slot::Pop, Slot::Sheet, Slot::Menu] {
             let Some(s) = self.surface(slot) else { continue };
-            match pass {
-                OpticalPass::Clear => s.glass.clear_refraction(),
-                OpticalPass::LastPill if slot != pill => continue,
-                OpticalPass::Visible if slot == pill && !self.side.shows(Island::Pill) => continue,
-                _ => {
-                    let _ = s.glass.refract(now, (self.m.x, self.m.y));
+            if pass == OpticalPass::Clear || (slot != pill && self.side == Side::Gone) || (slot == pill && self.side == Side::Panel) {
+                if s.glass.has_refraction() {
+                    s.glass.clear_refraction();
                 }
+                continue;
+            }
+            // A completion wakes the message loop, but never schedules another capture.
+            let request = pass != OpticalPass::Idle;
+            if request || s.glass.has_refraction() {
+                let _ = s.glass.refract(now, output, request);
             }
         }
     }

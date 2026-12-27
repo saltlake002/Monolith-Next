@@ -3,13 +3,15 @@
 //! into progressive multi-scale optical blur and crystal-clear 3D Snell refractive Liquid Glass
 //! crowned by a bottom U-shaped wet crystal meniscus rim.
 use crate::{Gfx, Layer, Shape};
-use std::{
-    rc::Rc,
-    time::{Duration, Instant},
-};
+use std::{rc::Rc, sync::Arc};
+#[cfg(test)]
+mod gpu_probe;
+mod worker;
 use windows::core::*;
 use windows::Win32::Graphics::Gdi::*;
 use windows::UI::Composition::*;
+pub use worker::Stats;
+pub(crate) use worker::Worker;
 
 /// Optical transmission parameters for the refractive Liquid Glass layer beneath the obsidian gradient.
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -421,6 +423,71 @@ fn build_lens_taps(frame: FullFrame, radius: f32, sub_lenses: &[Shape], k: f32, 
     taps
 }
 
+/// Physical desktop coordinates, including monitors to the left or above the primary.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub struct OutputBounds {
+    pub left: i32,
+    pub top: i32,
+    pub width: i32,
+    pub height: i32,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+struct View {
+    output: OutputBounds,
+    x: i32,
+    y: i32,
+}
+
+#[derive(Debug, PartialEq, Eq)]
+struct Patch {
+    x: i32,
+    y: i32,
+    w: i32,
+    h: i32,
+}
+
+impl Patch {
+    fn clipped(frame: FullFrame, view: View) -> Option<Self> {
+        let out = view.output;
+        let left = view.x - frame.pad;
+        let top = view.y - frame.pad;
+        let x = left.max(out.left);
+        let y = top.max(out.top);
+        let w = (left + frame.stride()).min(out.left + out.width) - x;
+        let h = (top + frame.height()).min(out.top + out.height) - y;
+        (w > 0 && h > 0).then_some(Self { x: x - left, y: y - top, w, h })
+    }
+
+    /// Extend the nearest captured pixel into the padding. Never sample an adjacent
+    /// display or leave stale bytes from an earlier BitBlt around the physical edges.
+    fn extend(&self, frame: FullFrame, pixels: &mut [u8]) {
+        let row = frame.stride() as usize * 4;
+        let start = self.y as usize * row;
+        let end = start + self.h as usize * row;
+        let left = self.x as usize * 4;
+        let right = left + self.w as usize * 4;
+        if left > 0 || right < row {
+            for line in pixels[start..end].chunks_exact_mut(row) {
+                let (a, rest) = line.split_at_mut(left);
+                let (middle, b) = rest.split_at_mut(right - left);
+                for p in a.as_chunks_mut::<4>().0 {
+                    p.copy_from_slice(&middle[..4]);
+                }
+                for p in b.as_chunks_mut::<4>().0 {
+                    p.copy_from_slice(&middle[middle.len() - 4..]);
+                }
+            }
+        }
+        for dst in (0..start).step_by(row) {
+            pixels.copy_within(start..start + row, dst);
+        }
+        for dst in (end..pixels.len()).step_by(row) {
+            pixels.copy_within(end - row..end, dst);
+        }
+    }
+}
+
 /// Reusable full-region GDI DIBSection + memory DC.
 struct ScratchDib {
     dib: HBITMAP,
@@ -458,16 +525,19 @@ impl ScratchDib {
         }
     }
 
-    fn capture(&mut self, frame: FullFrame, x: i32, y: i32) -> Result<&[u8]> {
+    fn capture(&mut self, frame: FullFrame, view: View) -> Result<&[u8]> {
+        let patch = Patch::clipped(frame, view).ok_or_else(Error::empty)?;
         unsafe {
             let src = GetDC(None);
             if src.is_invalid() {
                 return Err(Error::from_thread());
             }
-            let res = BitBlt(self.dc, 0, 0, frame.stride(), frame.height(), Some(src), x - frame.pad, y - frame.pad, SRCCOPY).and_then(|()| GdiFlush().ok());
+            let res = BitBlt(self.dc, patch.x, patch.y, patch.w, patch.h, Some(src), view.x - frame.pad + patch.x, view.y - frame.pad + patch.y, SRCCOPY).and_then(|()| GdiFlush().ok());
             ReleaseDC(None, src);
             res?;
-            Ok(std::slice::from_raw_parts(self.ptr, self.len))
+            let raw = std::slice::from_raw_parts_mut(self.ptr, self.len);
+            patch.extend(frame, raw);
+            Ok(raw)
         }
     }
 }
@@ -483,75 +553,73 @@ impl Drop for ScratchDib {
 }
 
 #[allow(clippy::too_many_arguments)]
-fn blur_rgb_gaussian(raw: &[u8], w: usize, h: usize, radius: usize, passes: usize, out: &mut [u8], wa: &mut [u16], wb: &mut [u16]) {
+fn blur_rgb_gaussian(raw: &[u8], w: usize, h: usize, radius: usize, passes: usize, out: &mut [u8], wa: &mut [u16], wb: &mut [u16], sums: &mut [u32]) {
     for (s, d) in raw.as_chunks::<4>().0.iter().zip(wa.as_chunks_mut::<4>().0.iter_mut()) {
         *d = [s[0] as u16 * 16, s[1] as u16 * 16, s[2] as u16 * 16, 255 * 16];
     }
     let r = radius.max(1);
+    debug_assert!(r <= 28);
+    let reciprocal = (1_u64 << 32).div_ceil((2 * r + 1) as u64);
     for _ in 0..passes.max(1) {
-        blur_rows(wa, wb, w, h, r);
-        blur_cols(wb, wa, w, h, r);
+        blur_rows(wa, wb, w, r, reciprocal);
+        blur_cols(wb, wa, w, h, r, reciprocal, sums);
     }
     for (s, d) in wa.as_chunks::<4>().0.iter().zip(out.as_chunks_mut::<4>().0.iter_mut()) {
         *d = [((s[0] + 8) / 16).min(255) as u8, ((s[1] + 8) / 16).min(255) as u8, ((s[2] + 8) / 16).min(255) as u8, 255];
     }
 }
 
-fn blur_rows(src: &[u16], dst: &mut [u16], w: usize, h: usize, r: usize) {
-    let win = (2 * r + 1) as u32;
-    for y in 0..h {
-        let base = y * w * 4;
-        let mut sum = [0_u32; 3];
+// The widest box is 57 pixels. Even the largest rounded sum is below 233k.
+// Rounding the reciprocal up changes the quotient by less than 233k / 2^32,
+// much smaller than 1/57. The high half is therefore exact for every channel.
+#[inline]
+fn average(sum: u32, reciprocal: u64) -> u16 {
+    ((sum as u64 * reciprocal) >> 32) as u16
+}
+
+fn blur_rows(src: &[u16], dst: &mut [u16], w: usize, r: usize, reciprocal: u64) {
+    let src = src.as_chunks::<4>().0;
+    let dst = dst.as_chunks_mut::<4>().0;
+    for (line, output) in src.chunks_exact(w).zip(dst.chunks_exact_mut(w)) {
+        let mut sum = line[0].map(|v| (v as u32 + 1) * r as u32);
         for i in 0..=r {
-            let p = base + i.min(w - 1) * 4;
+            let pixel = line[i.min(w - 1)];
             for c in 0..3 {
-                sum[c] += src[p + c] as u32;
+                sum[c] += pixel[c] as u32;
             }
         }
-        for c in 0..3 {
-            sum[c] += src[base + c] as u32 * r as u32;
-        }
-        for x in 0..w {
-            let out_p = base + x * 4;
+        for (x, pixel) in output.iter_mut().enumerate() {
+            let add = line[(x + r + 1).min(w - 1)];
+            let sub = line[x.saturating_sub(r)];
             for c in 0..3 {
-                dst[out_p + c] = ((sum[c] + win / 2) / win) as u16;
+                pixel[c] = average(sum[c], reciprocal);
+                sum[c] = sum[c] + add[c] as u32 - sub[c] as u32;
             }
-            dst[out_p + 3] = 255 * 16;
-            let p_sub = base + x.saturating_sub(r) * 4;
-            let p_add = base + (x + r + 1).min(w - 1) * 4;
-            for c in 0..3 {
-                sum[c] = sum[c] + src[p_add + c] as u32 - src[p_sub + c] as u32;
-            }
+            pixel[3] = 255 * 16;
         }
     }
 }
 
-fn blur_cols(src: &[u16], dst: &mut [u16], w: usize, h: usize, r: usize) {
-    let win = (2 * r + 1) as u32;
-    let row_bytes = w * 4;
-    for x in 0..w {
-        let col = x * 4;
-        let mut sum = [0_u32; 3];
-        for i in 0..=r {
-            let p = i.min(h - 1) * row_bytes + col;
-            for c in 0..3 {
-                sum[c] += src[p + c] as u32;
-            }
+fn blur_cols(src: &[u16], dst: &mut [u16], w: usize, h: usize, r: usize, reciprocal: u64, sums: &mut [u32]) {
+    // Keep a running sum for every channel of a whole scanline. This walks the
+    // image sequentially instead of touching a different cache line per pixel.
+    let stride = w * 4;
+    let row = |y: usize| &src[y * stride..(y + 1) * stride];
+    let sums = &mut sums[..stride];
+    for (sum, &v) in sums.iter_mut().zip(row(0)) {
+        *sum = (v as u32 + 1) * r as u32;
+    }
+    for i in 0..=r {
+        for (sum, &v) in sums.iter_mut().zip(row(i.min(h - 1))) {
+            *sum += v as u32;
         }
-        for c in 0..3 {
-            sum[c] += src[col + c] as u32 * r as u32;
-        }
-        for y in 0..h {
-            let out_p = y * row_bytes + col;
-            for c in 0..3 {
-                dst[out_p + c] = ((sum[c] + win / 2) / win) as u16;
-            }
-            dst[out_p + 3] = 255 * 16;
-            let p_sub = y.saturating_sub(r) * row_bytes + col;
-            let p_add = (y + r + 1).min(h - 1) * row_bytes + col;
-            for c in 0..3 {
-                sum[c] = sum[c] + src[p_add + c] as u32 - src[p_sub + c] as u32;
-            }
+    }
+    for (y, output) in dst.chunks_exact_mut(stride).enumerate() {
+        let add = row((y + r + 1).min(h - 1));
+        let sub = row(y.saturating_sub(r));
+        for c in 0..stride {
+            output[c] = average(sums[c], reciprocal);
+            sums[c] = sums[c] + add[c] as u32 - sub[c] as u32;
         }
     }
 }
@@ -660,93 +728,157 @@ fn blur_radii(h: i32, k: f32) -> (usize, usize, usize) {
     (crisp, mid, deep)
 }
 
-pub struct Refraction {
-    surface: Layer,
+struct Recipe {
+    frame: FullFrame,
+    radius: f32,
+    subs: Vec<Shape>,
+    scale: f32,
+    tone: Tone,
+}
+
+impl Recipe {
+    fn bytes(&self) -> usize {
+        // DIB, previous raw sample, three blur levels, two u16 work buffers,
+        // lens map and two output buffers (including a frame held by the UI).
+        self.frame.len() * 9 + self.frame.stride() as usize * 16 + (self.frame.w * self.frame.h) as usize * (size_of::<LensTap>() + 8)
+    }
+}
+
+struct Lens {
     frame: FullFrame,
     taps: Vec<LensTap>,
-    dib: ScratchDib,
     raw_prev: Vec<u8>,
     crisp: Vec<u8>,
     mid: Vec<u8>,
     deep: Vec<u8>,
+    sums: Vec<u32>,
     work_a: Vec<u16>,
     work_b: Vec<u16>,
-    pixels: Vec<u8>,
+    pixels: Arc<Vec<u8>>,
     radii: (usize, usize, usize),
     tone: Tone,
-    painted_once: bool,
-    last_pos: Option<(i32, i32)>,
-    next: Instant,
+    revision: Option<u64>,
+}
+
+impl Lens {
+    fn new(recipe: &Recipe) -> Self {
+        let frame = recipe.frame;
+        let len = frame.len();
+        Self {
+            frame,
+            taps: build_lens_taps(frame, recipe.radius, &recipe.subs, recipe.scale, recipe.tone.dark),
+            raw_prev: vec![0; len],
+            crisp: vec![0; len],
+            mid: vec![0; len],
+            deep: vec![0; len],
+            sums: vec![0; frame.stride() as usize * 4],
+            work_a: vec![0; len],
+            work_b: vec![0; len],
+            pixels: Arc::new(vec![0; (frame.w * frame.h * 4) as usize]),
+            radii: blur_radii(frame.h, recipe.scale),
+            tone: recipe.tone,
+            revision: None,
+        }
+    }
+
+    fn render(&mut self, raw: &[u8], revision: u64) -> Option<Arc<Vec<u8>>> {
+        let fresh = self.revision != Some(revision);
+        if !fresh && raw == self.raw_prev.as_slice() {
+            return None;
+        }
+        self.revision = Some(revision);
+        self.raw_prev.copy_from_slice(raw);
+        let (sw, sh) = (self.frame.stride() as usize, self.frame.height() as usize);
+        let (r_crisp, r_mid, r_deep) = self.radii;
+        blur_rgb_gaussian(raw, sw, sh, r_crisp, 2, &mut self.crisp, &mut self.work_a, &mut self.work_b, &mut self.sums);
+        blur_rgb_gaussian(raw, sw, sh, r_mid, 3, &mut self.mid, &mut self.work_a, &mut self.work_b, &mut self.sums);
+        blur_rgb_gaussian(&self.mid, sw, sh, r_deep, 2, &mut self.deep, &mut self.work_a, &mut self.work_b, &mut self.sums);
+        let changed = eval_lens_pixels(&self.taps, &self.crisp, &self.mid, &self.deep, self.frame.stride(), self.frame.height(), self.tone, Arc::make_mut(&mut self.pixels).as_mut_slice());
+        (changed || fresh).then(|| self.pixels.clone())
+    }
+}
+
+struct Renderer {
+    dib: ScratchDib,
+    lens: Lens,
+}
+
+impl Renderer {
+    fn open(recipe: &Recipe) -> std::result::Result<Self, ()> {
+        Ok(Self { dib: ScratchDib::new(recipe.frame).map_err(|_| ())?, lens: Lens::new(recipe) })
+    }
+}
+
+impl worker::Backend for Renderer {
+    fn render(&mut self, view: View, revision: u64) -> std::result::Result<Option<Arc<Vec<u8>>>, ()> {
+        let raw = self.dib.capture(self.lens.frame, view).map_err(|_| ())?;
+        Ok(self.lens.render(raw, revision))
+    }
+}
+
+/// UI-only owner of a single composition layer. Replacing the attachment invalidates
+/// all previous geometry, material and device results, even at the same screen position.
+pub(crate) struct Refraction {
+    ticket: worker::Ticket,
+    surface: Layer,
+    frame: FullFrame,
+    view: Option<View>,
+    pub(crate) generation: u64,
+    painted: bool,
 }
 
 impl Refraction {
-    pub fn new(gfx: &Rc<Gfx>, parent: &SpriteVisual, shape: Shape, sub_lenses: &[Shape], k: f32, tone: Tone) -> Result<Self> {
+    pub(crate) fn new(gfx: &Rc<Gfx>, parent: &SpriteVisual, shape: Shape, sub_lenses: &[Shape], k: f32, tone: Tone) -> Result<Self> {
         let r = shape.rect;
         let w = r.w.round().max(2.0) as i32;
         let h = r.h.round().max(2.0) as i32;
         let pad = (32.0 * k).round().max(16.0) as i32;
         let frame = FullFrame { w, h, pad };
-        let local_subs: Vec<Shape> = sub_lenses.iter().map(|s| Shape { rect: smooth_shapes::rect(s.rect.x - r.x, s.rect.y - r.y, s.rect.w, s.rect.h), radius: s.radius }).collect();
-        let taps = build_lens_taps(frame, shape.radius, &local_subs, k, tone.dark);
-        let dib = ScratchDib::new(frame)?;
-        let len = frame.len();
+        // Tap coordinates have twelve integer bits.
+        if w > 4095 || h > 4095 || pad > 256 || frame.stride() > 4095 || frame.height() > 4095 {
+            return Err(Error::empty());
+        }
+        let subs = sub_lenses.iter().map(|s| Shape { rect: smooth_shapes::rect(s.rect.x - r.x, s.rect.y - r.y, s.rect.w, s.rect.h), radius: s.radius }).collect();
+        let recipe = Recipe { frame, radius: shape.radius, subs, scale: k, tone };
+        let ticket = gfx.optics.get().and_then(|w| w.attach(recipe)).ok_or_else(Error::empty)?;
         let surface = gfx.layer()?;
         parent.Children()?.InsertAtBottom(&surface.visual)?;
-        Ok(Self {
-            surface,
-            frame,
-            taps,
-            dib,
-            raw_prev: vec![0; len],
-            crisp: vec![0; len],
-            mid: vec![0; len],
-            deep: vec![0; len],
-            work_a: vec![0; len],
-            work_b: vec![0; len],
-            pixels: vec![0; (w * h * 4) as usize],
-            radii: blur_radii(h, k),
-            tone,
-            painted_once: false,
-            last_pos: None,
-            next: Instant::now(),
-        })
+        Ok(Self { ticket, surface, frame, view: None, generation: gfx.generation(), painted: false })
     }
 
-    pub fn detach(self, parent: &SpriteVisual) {
+    pub(crate) fn quiet(&self) -> bool {
+        self.painted && self.ticket.quiet()
+    }
+
+    pub(crate) fn freeze(&self) {
+        self.ticket.cancel();
+    }
+
+    pub(crate) fn detach(self, parent: &SpriteVisual) {
         if let Ok(children) = parent.Children() {
             let _ = children.Remove(&self.surface.visual);
         }
     }
 
-    pub fn update(&mut self, now: Instant, x: i32, y: i32) -> Result<()> {
-        let moved = self.last_pos != Some((x, y));
-        if self.painted_once && !moved && now < self.next {
-            return Ok(());
+    pub(crate) fn update(&mut self, output: OutputBounds, x: i32, y: i32, request: bool) -> Result<bool> {
+        let view = View { output, x, y };
+        if !request && self.view != Some(view) {
+            return Ok(false);
         }
-        self.last_pos = Some((x, y));
-        self.next = now + Duration::from_millis(if self.frame.h < 100 { 60 } else { 33 });
-        let raw = self.dib.capture(self.frame, x, y)?;
-        let stale = self.surface.stale();
-        if self.painted_once && !stale && raw == self.raw_prev.as_slice() {
-            return Ok(());
+        if request {
+            self.ticket.request(view);
+            self.view = Some(view);
         }
-        self.raw_prev.copy_from_slice(raw);
-        let (sw, sh) = (self.frame.stride() as usize, self.frame.height() as usize);
-        let (r_crisp, r_mid, r_deep) = self.radii;
-        blur_rgb_gaussian(&self.raw_prev, sw, sh, r_crisp, 2, &mut self.crisp, &mut self.work_a, &mut self.work_b);
-        blur_rgb_gaussian(&self.raw_prev, sw, sh, r_mid, 3, &mut self.mid, &mut self.work_a, &mut self.work_b);
-        // Cascade `deep` from `mid` in 2 passes for silky wide Gaussian bloom at minimal CPU cost!
-        blur_rgb_gaussian(&self.mid, sw, sh, r_deep, 2, &mut self.deep, &mut self.work_a, &mut self.work_b);
-
-        let changed = eval_lens_pixels(&self.taps, &self.crisp, &self.mid, &self.deep, self.frame.stride(), self.frame.height(), self.tone, &mut self.pixels) || !self.painted_once || stale;
-
-        if changed {
-            let (w, h) = (self.frame.w, self.frame.h);
-            self.surface.paint(w as f32, h as f32, 1.0, |p| p.raw(w as u32, h as u32, &self.pixels))?;
-            self.surface.stretch()?;
-            self.painted_once = true;
+        let Some(result) = self.ticket.take() else { return Ok(false) };
+        let pixels = result.map_err(|_| Error::empty())?;
+        let (w, h) = (self.frame.w, self.frame.h);
+        let mut uploaded = false;
+        self.surface.paint(w as f32, h as f32, 1.0, |p| uploaded = p.draw_bgra(w as u32, h as u32, &pixels))?;
+        if !uploaded {
+            return Err(Error::empty());
         }
-        Ok(())
+        self.surface.stretch()?;
+        Ok(!std::mem::replace(&mut self.painted, true))
     }
 }
 
@@ -761,7 +893,7 @@ pub fn composite_preview(canvas: &mut [u8], cw: i32, ch: i32, shape: Shape, sub_
     let tone = Tone::new(dark, density);
     let pad = (32.0 * k).round().max(16.0) as i32;
     let frame = FullFrame { w, h, pad };
-    let taps = build_lens_taps(frame, r, sub_lenses, k, dark);
+    let mut lens = Lens::new(&Recipe { frame, radius: r, subs: sub_lenses.to_vec(), scale: k, tone });
 
     let mut raw = vec![0_u8; frame.len()];
     for by in 0..frame.height() {
@@ -773,19 +905,7 @@ pub fn composite_preview(canvas: &mut [u8], cw: i32, ch: i32, shape: Shape, sub_
             raw[di..di + 4].copy_from_slice(&canvas[si..si + 4]);
         }
     }
-    let (sw, sh) = (frame.stride() as usize, frame.height() as usize);
-    let mut crisp = vec![0_u8; frame.len()];
-    let mut mid = vec![0_u8; frame.len()];
-    let mut deep = vec![0_u8; frame.len()];
-    let mut wa = vec![0_u16; frame.len()];
-    let mut wb = vec![0_u16; frame.len()];
-    let (r_crisp, r_mid, r_deep) = blur_radii(h, k);
-    blur_rgb_gaussian(&raw, sw, sh, r_crisp, 2, &mut crisp, &mut wa, &mut wb);
-    blur_rgb_gaussian(&raw, sw, sh, r_mid, 3, &mut mid, &mut wa, &mut wb);
-    blur_rgb_gaussian(&mid, sw, sh, r_deep, 2, &mut deep, &mut wa, &mut wb);
-
-    let mut lens_px = vec![0_u8; (w * h * 4) as usize];
-    eval_lens_pixels(&taps, &crisp, &mid, &deep, frame.stride(), frame.height(), tone, &mut lens_px);
+    let lens_px = lens.render(&raw, 1).expect("first frame must be drawn");
 
     let blend_pm = |dst: &mut [u8], src: [u8; 4]| {
         let inv = 255 - src[3] as u32;
@@ -879,6 +999,134 @@ pub fn composite_preview(canvas: &mut [u8], cw: i32, ch: i32, shape: Shape, sub_
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn scanline_blur_matches_direct_integer_box_filter() {
+        for (w, h) in [(1_usize, 1_usize), (5, 3), (63, 61)] {
+            let mut state = 12345_u32;
+            let src: Vec<u16> = (0..w * h * 4)
+                .map(|i| {
+                    state = state.wrapping_mul(1664525).wrapping_add(1013904223);
+                    if i % 4 == 3 {
+                        4080
+                    } else {
+                        (state % 4081) as u16
+                    }
+                })
+                .collect();
+            for r in 1..=28 {
+                let win = 2 * r + 1;
+                let reciprocal = (1_u64 << 32).div_ceil(win as u64);
+                let mut rows = vec![0; src.len()];
+                let mut cols = vec![0; src.len()];
+                blur_rows(&src, &mut rows, w, r, reciprocal);
+                blur_cols(&rows, &mut cols, w, h, r, reciprocal, &mut vec![0; 4 * w]);
+                for i in 0..src.len() {
+                    let (x, y, c) = (i / 4 % w, i / 4 / w, i % 4);
+                    let expected = |row: bool| {
+                        let sum: usize = (0..win)
+                            .map(|j| {
+                                let clamp = |v: usize, n: usize| (v + j).saturating_sub(r).min(n - 1);
+                                let p = if row { src[(y * w + clamp(x, w)) * 4 + c] } else { rows[(clamp(y, h) * w + x) * 4 + c] };
+                                p as usize
+                            })
+                            .sum();
+                        ((sum + r) / win) as u16
+                    };
+                    assert_eq!(rows[i], expected(true));
+                    assert_eq!(cols[i], expected(false));
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn live_worker_publishes_to_a_composition_surface_and_releases_it() -> Result<()> {
+        use windows::Win32::System::WinRT::{CreateDispatcherQueueController, DispatcherQueueOptions, DQTAT_COM_NONE, DQTYPE_THREAD_CURRENT};
+        let opts = DispatcherQueueOptions { dwSize: size_of::<DispatcherQueueOptions>() as u32, threadType: DQTYPE_THREAD_CURRENT, apartmentType: DQTAT_COM_NONE };
+        let _dispatcher = unsafe { std::mem::ManuallyDrop::new(CreateDispatcherQueueController(opts)?) };
+        let gfx = Gfx::new()?;
+        let (send, recv) = std::sync::mpsc::channel();
+        gfx.start_optics(move || {
+            let _ = send.send(());
+        });
+        let parent = gfx.compositor.CreateSpriteVisual()?;
+        let shape = Shape { rect: smooth_shapes::rect(0., 0., 24., 16.), radius: 8. };
+        let mut lens = Refraction::new(&gfx, &parent, shape, &[], 1., Tone::new(true, 0.5))?;
+        let output = OutputBounds { left: 0, top: 0, width: 24, height: 16 };
+        let first = lens.update(output, 0, 0, true)?;
+        recv.recv_timeout(std::time::Duration::from_secs(5)).expect("missing compositor wake");
+        assert!(first || lens.update(output, 0, 0, false)?);
+        assert!(!lens.surface.stale());
+        assert_eq!(gfx.optics_stats().unwrap().submitted, 1);
+        assert_eq!(gfx.optics_stats().unwrap().rendered, 1);
+        lens.detach(&parent);
+        assert_eq!(gfx.optics_stats().unwrap().reserved_bytes, 0);
+        assert_eq!(parent.Children()?.Count()?, 0);
+        Ok(())
+    }
+
+    #[test]
+    fn monitor_edges_extend_only_captured_pixels() {
+        let frame = FullFrame { w: 2, h: 2, pad: 1 };
+        let view = View { output: OutputBounds { left: -20, top: -10, width: 2, height: 2 }, x: -20, y: -10 };
+        let patch = Patch::clipped(frame, view).unwrap();
+        assert_eq!(patch, Patch { x: 1, y: 1, w: 2, h: 2 });
+        let mut raw = vec![255; frame.len()];
+        for (idx, val) in [(5, 1), (6, 2), (9, 3), (10, 4)] {
+            raw[idx * 4..idx * 4 + 4].fill(val);
+        }
+        patch.extend(frame, &mut raw);
+        for (i, p) in raw.as_chunks::<4>().0.iter().enumerate() {
+            assert_eq!(p, &[1 + u8::from(i % 4 >= 2) + 2 * u8::from(i >= 8); 4]);
+        }
+        assert!(Patch::clipped(frame, View { x: 100, ..view }).is_none());
+    }
+
+    fn recipe(w: i32, h: i32) -> Recipe {
+        Recipe { frame: FullFrame { w, h, pad: 32 }, scale: 1.0, radius: 22., tone: Tone::new(true, 0.5), subs: vec![] }
+    }
+
+    #[test]
+    fn repeated_input_is_skipped_without_mutating_published_frames() {
+        let mut lens = Lens::new(&recipe(64, 36));
+        let mut input = vec![20; lens.frame.len()];
+        let first = lens.render(&input, 1).unwrap();
+        let saved = first.as_ref().clone();
+        assert!(lens.render(&input, 1).is_none());
+        assert_eq!(lens.render(&input, 2).unwrap(), first);
+        input.fill(220);
+        let second = lens.render(&input, 2).unwrap();
+        assert_ne!(first, second);
+        assert_eq!(first.as_ref(), &saved);
+    }
+
+    #[test]
+    #[ignore = "manual optimized software lens timing with synthetic pixels"]
+    fn profile_software_lens() {
+        use std::time::Instant;
+        for (w, h) in [(240, 40), (420, 428), (630, 642)] {
+            let recipe = recipe(w, h);
+            let mut raw = vec![0; recipe.frame.len()];
+            let begin = Instant::now();
+            let mut lens = Lens::new(&recipe);
+            let build = begin.elapsed();
+            let mut changed = vec![];
+            let mut repeated = vec![];
+            for i in 0..25 {
+                raw.fill(i * 9);
+                let t = Instant::now();
+                std::hint::black_box(lens.render(&raw, 1).unwrap());
+                changed.push(t.elapsed());
+                let t = Instant::now();
+                assert!(lens.render(&raw, 1).is_none());
+                repeated.push(t.elapsed());
+            }
+            changed.sort();
+            repeated.sort();
+            println!("{w}x{h} table {build:?}, dynamic p50 {:?} p95 {:?}, unchanged p50 {:?}", changed[12], changed[23], repeated[12]);
+        }
+    }
 
     #[test]
     fn ios27_obsidian_melts_from_top_black_to_clear_bottom_liquid_glass() {

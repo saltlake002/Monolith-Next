@@ -103,6 +103,7 @@ pub enum Demand {
     Hidden,
     Retreat,
     Compact,
+    Quiet,
     Expanded,
 }
 
@@ -137,6 +138,7 @@ impl OpticalClock {
                 }
                 return Idle;
             }
+            Demand::Quiet => Duration::from_millis(500),
             Demand::Compact => Duration::from_millis(65),
             Demand::Expanded => Duration::from_millis(33),
         };
@@ -147,6 +149,13 @@ impl OpticalClock {
         self.next = Some(now + interval);
         self.sampled = true;
         Visible
+    }
+
+    /// A foreground change can uncover new content between low-frequency probes.
+    pub fn invalidate_quiet(&mut self, now: Instant) {
+        if self.next.is_some_and(|t| t > now + Duration::from_millis(65)) {
+            self.next = Some(now);
+        }
     }
 
     pub fn deadline(&self) -> Option<Instant> {
@@ -209,6 +218,23 @@ mod tests {
         assert_eq!(b.deadline(), None);
         assert_eq!(a.schedule(soon, Expanded, true), Visible);
         assert_eq!(b.schedule(soon, Compact, false), Visible);
+    }
+
+    #[test]
+    fn static_probe_is_cancelled_by_a_desktop_change_or_suspension() {
+        use Demand::*;
+        use OpticalPass::*;
+        let mut clock = OpticalClock::default();
+        let t = Instant::now();
+        assert_eq!(clock.schedule(t, Quiet, false), Visible);
+        assert_eq!(clock.deadline(), Some(t + Duration::from_millis(500)));
+        let soon = t + Duration::from_millis(10);
+        assert_eq!(clock.schedule(soon, Quiet, false), Idle);
+        clock.invalidate_quiet(soon);
+        assert_eq!(clock.schedule(soon, Quiet, false), Visible);
+        assert_eq!(clock.schedule(soon, Suspended, false), Clear);
+        clock.invalidate_quiet(soon);
+        assert_eq!(clock.deadline(), None);
     }
 
     #[test]

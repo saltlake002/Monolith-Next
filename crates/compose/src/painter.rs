@@ -384,11 +384,19 @@ impl<'a> Painter<'a> {
                 return Some(x.clone());
             }
         }
-        let made = unsafe {
+        let made = self.bgra_bitmap(b.w, b.h, &b.bgra)?;
+        *b.gpu.borrow_mut() = Some((gen, made.clone()));
+        Some(made)
+    }
+    fn bgra_bitmap(&self, w: u32, h: u32, bgra: &[u8]) -> Option<ID2D1Bitmap1> {
+        if w.checked_mul(h)?.checked_mul(4)? as usize != bgra.len() || w == 0 || h == 0 {
+            return None;
+        }
+        unsafe {
             self.dc.CreateBitmap(
-                D2D_SIZE_U { width: b.w, height: b.h },
-                Some(b.bgra.as_ptr() as _),
-                b.w * 4,
+                D2D_SIZE_U { width: w, height: h },
+                Some(bgra.as_ptr() as _),
+                w * 4,
                 &D2D1_BITMAP_PROPERTIES1 {
                     pixelFormat: D2D1_PIXEL_FORMAT { format: DXGI_FORMAT_B8G8R8A8_UNORM, alphaMode: D2D1_ALPHA_MODE_PREMULTIPLIED },
                     dpiX: 96.0,
@@ -397,9 +405,7 @@ impl<'a> Painter<'a> {
                 },
             )
         }
-        .ok()?;
-        *b.gpu.borrow_mut() = Some((gen, made.clone()));
-        Some(made)
+        .ok()
     }
     /// The image covering `a` (cropped, never stretched), with rounded corners.
     pub fn image(&self, b: &Bitmap, a: Rect, radius: f32, opacity: f32) {
@@ -453,10 +459,14 @@ impl<'a> Painter<'a> {
     }
     /// Black pixels of a rounded, blurred box: the shadow texture.
     pub(crate) fn raw(&self, w: u32, h: u32, bgra: &[u8]) {
-        let b = Bitmap { w, h, bgra: bgra.to_vec(), gpu: RefCell::new(None) };
-        if let Some(img) = self.upload(&b) {
-            unsafe { self.dc.DrawBitmap(&img, Some(&r(rect(0.0, 0.0, w as f32 / self.scale, h as f32 / self.scale))), 1.0, D2D1_INTERPOLATION_MODE_LINEAR, None, None) }
-        }
+        self.draw_bgra(w, h, bgra);
+    }
+
+    /// Direct2D copies the borrowed pixels during CreateBitmap. Avoid a second CPU copy.
+    pub(crate) fn draw_bgra(&self, w: u32, h: u32, bgra: &[u8]) -> bool {
+        let Some(img) = self.bgra_bitmap(w, h, bgra) else { return false };
+        unsafe { self.dc.DrawBitmap(&img, Some(&r(rect(0.0, 0.0, w as f32 / self.scale, h as f32 / self.scale))), 1.0, D2D1_INTERPOLATION_MODE_LINEAR, None, None) }
+        true
     }
 }
 

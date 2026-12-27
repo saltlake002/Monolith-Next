@@ -78,6 +78,9 @@ impl Link {
     }
     pub fn send(&self, m: Msg) {
         let _ = self.tx.send(m);
+        self.wake();
+    }
+    pub fn wake(&self) {
         // One wake-up is enough for any number of messages.
         if !self.woken.swap(true, SeqCst) {
             unsafe {

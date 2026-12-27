@@ -2,6 +2,7 @@
 param(
     [switch]$Check,
     [switch]$CheckGlass,
+    [switch]$ProbeGlass,
     [switch]$StageOnly,
     [switch]$DebugBuild
 )
@@ -31,6 +32,13 @@ try {
 
     $env:PATH = "$tcBin;$rustlibBin;$env:PATH"
     $env:RUSTFLAGS = "-C dlltool=$dlltool -C linker=rust-lld.exe -C linker-flavor=ld.lld -C link-self-contained=yes"
+
+    # Explicitly opt in to hardware initialization and optimized synthetic timing.
+    if ($ProbeGlass) {
+        cargo test --locked -p smooth-compose --release --lib optics:: -- --ignored --nocapture --test-threads=1
+        if ($LASTEXITCODE) { throw "Glass hardware or timing probe failed" }
+        if (-not $CheckGlass -and -not $Check) { return }
+    }
 
     # Standalone, opt-in visual check. Use fresh output so an old PNG can never pass.
     if ($CheckGlass) {

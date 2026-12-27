@@ -214,6 +214,8 @@ impl App {
         let host = win::host()?;
         let (link, rx) = Link::new(host);
         let gfx = Gfx::new()?;
+        let optics_link = link.clone();
+        gfx.start_optics(move || optics_link.wake());
         gfx.shared.set_family(&cfg.look.font);
         let mut st = State::new(cfg, look);
         st.allow_display_sync = !run.trial && !run.hands_off;
@@ -931,9 +933,14 @@ impl App {
             }
             Msg::Notes(e) => self.notes(e),
             Msg::Windows(wins::Change::List) => self.after(Tick::Windows, 40),
-            Msg::Windows(wins::Change::Foreground) => {}
+            Msg::Windows(change @ (wins::Change::Foreground | wins::Change::Moved)) => {
+                self.after(Tick::Look, if matches!(change, wins::Change::Moved) { 60 } else { 0 });
+                let now = Instant::now();
+                for screen in &mut self.screens {
+                    screen.background_changed(now);
+                }
+            }
             Msg::Windows(wins::Change::Taskbar) => {}
-            Msg::Windows(wins::Change::Moved) => self.after(Tick::Look, 60),
             Msg::Stats(s, top) => {
                 st.cpu.push_back(s.cpu);
                 if let Some(v) = s.hardware.and_then(|h| h.gpu) {

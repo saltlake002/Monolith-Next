@@ -25,6 +25,7 @@ pub struct Gfx {
     pub shared: Rc<Shared>,
     /// Bumped when the graphics device is replaced; every surface must be painted again.
     generation: Cell<u64>,
+    pub(crate) optics: std::cell::OnceCell<crate::optics::Worker>,
 }
 
 /// Painting happens on the processor: a page is a few milliseconds of work, once, and every
@@ -53,9 +54,30 @@ impl Gfx {
             let d3d = d3d_device()?;
             let device = factory.CreateDevice(&d3d.cast::<IDXGIDevice>()?)?;
             let surfaces = compositor.cast::<ICompositorInterop>()?.CreateGraphicsDevice(&device)?;
-            Ok(Rc::new(Gfx { compositor, shared: Rc::new(Shared::new(&factory)?), factory, device: RefCell::new(device), d3d: RefCell::new(d3d), surfaces, generation: Cell::new(1) }))
+            Ok(Rc::new(Gfx {
+                optics: Default::default(),
+                compositor,
+                shared: Rc::new(Shared::new(&factory)?),
+                factory,
+                device: RefCell::new(device),
+                d3d: RefCell::new(d3d),
+                surfaces,
+                generation: Cell::new(1),
+            }))
         }
     }
+    /// If thread creation fails glass keeps its compositor material.
+    pub fn start_optics(&self, wake: impl Fn() + Send + 'static) {
+        if self.optics.get().is_none() {
+            if let Ok(worker) = crate::optics::Worker::start(wake) {
+                let _ = self.optics.set(worker);
+            }
+        }
+    }
+    pub fn optics_stats(&self) -> Option<crate::optics::Stats> {
+        self.optics.get().map(crate::optics::Worker::stats)
+    }
+
     /// Only what is needed to measure text.
     pub fn fonts() -> Result<Shared> {
         unsafe { Shared::new(&D2D1CreateFactory(D2D1_FACTORY_TYPE_SINGLE_THREADED, None)?) }

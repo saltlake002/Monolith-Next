@@ -112,6 +112,7 @@ pub struct Glass {
     reflection: SpriteVisual,
     lens: SpriteVisual,
     rays: RefCell<Option<(Shape, crate::optics::Refraction)>>,
+    retry_after: Cell<Option<Instant>>,
     sub_lenses: RefCell<Vec<Shape>>,
     material: Cell<Option<(f32, bool, crate::optics::Tone)>>,
     profile: Cell<Option<(f32, f32, f32, bool)>>,
@@ -212,6 +213,7 @@ impl Glass {
             reflection,
             lens,
             rays: RefCell::new(None),
+            retry_after: Cell::new(None),
             sub_lenses: RefCell::new(Vec::new()),
             material: Cell::new(None),
             profile: Cell::new(None),
@@ -329,6 +331,7 @@ impl Glass {
         let bevel = self.rim.Shapes()?.GetAt(1)?.cast::<CompositionSpriteShape>()?;
         self.profile.set(None);
         self.clear_refraction();
+        self.retry_after.set(None);
         self.material.set(clear.then_some((s.scale, matches!(s.backdrop, Backdrop::Live), tone)));
         self.refract_layer.SetIsVisible(clear)?;
         self.lens.SetIsVisible(clear)?;
@@ -442,6 +445,14 @@ impl Glass {
         }
     }
 
+    pub fn quiet_refraction(&self) -> bool {
+        self.rays.borrow().as_ref().is_some_and(|(_, sample)| sample.quiet())
+    }
+
+    pub fn has_refraction(&self) -> bool {
+        self.rays.borrow().is_some()
+    }
+
     pub fn clear_refraction(&self) {
         if let Some((_, rays)) = self.rays.take() {
             rays.detach(&self.refract_layer);
@@ -453,7 +464,17 @@ impl Glass {
         }
     }
 
-    pub fn refract(&self, now: Instant, origin: (i32, i32)) -> Result<()> {
+    pub fn refract(&self, now: Instant, output: crate::optics::OutputBounds, request: bool) -> Result<()> {
+        if self.retry_after.get().is_some_and(|deadline| deadline > now) {
+            return Ok(());
+        }
+        self.refresh_lens(now, output, request).inspect_err(|_| {
+            self.clear_refraction();
+            self.retry_after.set(Some(now + Duration::from_secs(1)));
+        })
+    }
+
+    fn refresh_lens(&self, now: Instant, output: crate::optics::OutputBounds, request: bool) -> Result<()> {
         let Some((k, true, tone)) = self.material.get() else { return Ok(()) };
         if !self.visible() {
             return Ok(());
@@ -474,24 +495,20 @@ impl Glass {
         if r.w < 4.0 || r.h < 4.0 || r.w * r.h > 2_200_000.0 {
             return Ok(());
         }
+        if self.rays.borrow().as_ref().is_some_and(|(target, rays)| *target != shape || rays.generation != self.gfx.generation()) {
+            self.clear_refraction();
+        }
         let mut slot = self.rays.borrow_mut();
-        if slot.as_ref().is_none_or(|(for_shape, _)| *for_shape != shape) {
-            if let Some((_, old)) = slot.take() {
-                old.detach(&self.refract_layer);
-            }
+        if slot.is_none() && request {
             let subs = self.sub_lenses.borrow();
             *slot = Some((shape, crate::optics::Refraction::new(&self.gfx, &self.refract_layer, shape, &subs, k, tone)?));
-            let _ = self.lens.SetIsVisible(false);
-            let _ = self.tint.SetIsVisible(false);
-            // The optical layer carries its own anti-aliased Fresnel crest; only the vector
-            // outline is needed while that layer is absent during a morph.
-            let _ = self.rim.SetIsVisible(false);
         }
         if let Some((_, sample)) = slot.as_mut() {
-            if let Err(e) = sample.update(now, origin.0 + r.x.round() as i32, origin.1 + (r.y + self.lifted.get()).round() as i32) {
-                drop(slot);
-                self.clear_refraction();
-                return Err(e);
+            if sample.update(output, output.left + r.x.round() as i32, output.top + (r.y + self.lifted.get()).round() as i32, request)? {
+                // Keep the system backdrop, tint and rim until a real frame is painted.
+                self.lens.SetIsVisible(false)?;
+                self.tint.SetIsVisible(false)?;
+                self.rim.SetIsVisible(false)?;
             }
         }
         Ok(())
@@ -535,6 +552,9 @@ impl Glass {
         self.visible.get()
     }
     pub fn show(&self) -> Result<()> {
+        if self.leaving() {
+            self.clear_refraction();
+        }
         self.visible.set(true);
         self.fade_until.set(None);
         self.root.SetIsVisible(true)?;
@@ -542,6 +562,7 @@ impl Glass {
         scale(&self.root, None, 1.0, None, Duration::ZERO)
     }
     pub fn hide(&self) -> Result<()> {
+        self.clear_refraction();
         self.visible.set(false);
         self.fade_until.set(None);
         self.root.SetIsVisible(false)
@@ -586,6 +607,10 @@ impl Glass {
             return self.hide();
         }
         self.visible.set(false);
+        // The composition layer can fade on its own. Revoke the capture immediately.
+        if let Some((_, lens)) = self.rays.borrow().as_ref() {
+            lens.freeze();
+        }
         self.fade_until.set(Some(Instant::now() + time));
         fade(&self.root, None, 0.0, time, Duration::ZERO)?;
         zoom(&self.root, None, 0.96, time)
