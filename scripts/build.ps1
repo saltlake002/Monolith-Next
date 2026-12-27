@@ -1,6 +1,7 @@
 [CmdletBinding()]
 param(
     [switch]$Check,
+    [switch]$CheckGlass,
     [switch]$StageOnly,
     [switch]$DebugBuild
 )
@@ -31,6 +32,29 @@ try {
     $env:PATH = "$tcBin;$rustlibBin;$env:PATH"
     $env:RUSTFLAGS = "-C dlltool=$dlltool -C linker=rust-lld.exe -C linker-flavor=ld.lld -C link-self-contained=yes"
 
+    # Standalone, opt-in visual check. Use fresh output so an old PNG can never pass.
+    if ($CheckGlass) {
+        $previous = $env:MONOLITH_EXPORT_ISLAND
+        try {
+            $env:MONOLITH_EXPORT_ISLAND = Join-Path $repoRoot ("target\glass-" + [guid]::NewGuid())
+            cargo test --locked -p smooth-shell views::island::tests::liquid_glass_capsule_and_control_center_fit_concentric_bounds -- --exact
+            if ($LASTEXITCODE) { throw "Island rendering failed" }
+            $references = @(Get-Content -LiteralPath "docs\next\glass.sha256")
+            if ($references.Count -ne 3) { throw "Expected three baseline images" }
+            foreach ($line in $references) {
+                $expected, $name = $line -split '  ', 2
+                $image = Join-Path $env:MONOLITH_EXPORT_ISLAND $name
+                if ((Get-FileHash -LiteralPath $image -Algorithm SHA256).Hash -ne $expected) {
+                    throw "Image differs from bae6161. Inspect $image on this machine."
+                }
+                Write-Host "Matched bae6161  $name"
+            }
+        } finally {
+            $env:MONOLITH_EXPORT_ISLAND = $previous
+        }
+        if (-not $Check) { return }
+    }
+
     if ($Check) {
         cargo fmt --all --check
         if ($LASTEXITCODE) { throw "Format check failed" }
@@ -38,7 +62,7 @@ try {
         if ($LASTEXITCODE) { throw "Wire contract check failed" }
         python -m unittest discover -s tools -p 'test_*.py'
         if ($LASTEXITCODE) { throw "OTA tests failed" }
-        cargo clippy --locked -p monolith-ai -p monolith-bridge -p smooth-shell -p smooth-platform -p smooth-compose -p smooth-motion -p smooth-shapes -p smooth-core --no-deps --all-targets -- -D warnings
+        cargo clippy --locked -p monolith-ai -p monolith-session -p monolith-bridge -p smooth-shell -p smooth-platform -p smooth-compose -p smooth-motion -p smooth-shapes -p smooth-core --no-deps --all-targets -- -D warnings
         if ($LASTEXITCODE) { throw "Desktop or shared library lint failed" }
         cargo test --workspace --locked
         if ($LASTEXITCODE) { throw "Tests failed" }

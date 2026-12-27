@@ -12,6 +12,7 @@ license = "GPL-3.0-only"
 authors = ["Smooth contributors"]
 
 [workspace.dependencies]
+monolith-session = { path = "crates/session" }
 monolith-ai = { path = "crates/ai" }
 monolith-bridge = { path = "crates/bridge" }
 smooth-shapes = { path = "crates/shapes" }

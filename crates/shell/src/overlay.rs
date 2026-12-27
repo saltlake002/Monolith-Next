@@ -64,40 +64,13 @@ pub fn in_the_middle(w: &What) -> bool {
     matches!(w, What::Settings(_))
 }
 
-/// How much of the bar a screen shows.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum Side {
-    Here,
-    /// Only the pill, because it has something to say.
-    Pill,
-    /// Nothing of it, but there is a panel in the middle of the screen.
-    Panel,
-    /// Nothing at all, and the window is gone too.
-    Gone,
-}
+pub use monolith_session::{Scene, Side};
 
-/// What decides about that.
-#[derive(Clone, Copy, Debug, Default)]
-pub struct Scene {
-    /// The bar is not wanted right now.
-    pub away: bool,
-    /// The pointer called it back.
-    pub revealed: bool,
-    /// Something belonging to the bar is open.
-    pub used: bool,
-    pub middle: bool,
-    pub news: bool,
+trait IslandVisibility {
+    fn shows(self, i: Island) -> bool;
 }
-impl Side {
-    pub fn of(s: Scene) -> Side {
-        match s {
-            _ if !s.away || s.revealed || s.used => Side::Here,
-            _ if s.news => Side::Pill,
-            _ if s.middle => Side::Panel,
-            _ => Side::Gone,
-        }
-    }
-    pub fn shows(self, i: Island) -> bool {
+impl IslandVisibility for Side {
+    fn shows(self, i: Island) -> bool {
         match self {
             Side::Here => true,
             Side::Pill => i == Island::Pill,
@@ -138,6 +111,9 @@ pub struct Overlay {
     panels: ContainerVisual,
     touch: Touch,
     style: GlassStyle,
+    optics: monolith_session::OpticalClock,
+    live: bool,
+    final_sample: bool,
     wall: Option<Layer>,
     thumbs: Thumbs,
     thumbs_at: Option<Instant>,
@@ -201,6 +177,9 @@ impl Overlay {
             bars,
             panels,
             touch,
+            optics: Default::default(),
+            live: false,
+            final_sample: false,
             style: GlassStyle::new(gfx, Backdrop::Solid, scale, Self::shadow(st))?,
             wall: None,
             thumbs: Thumbs::new(show),
@@ -224,7 +203,6 @@ impl Overlay {
             kept_off: false,
             hide_at: None,
         };
-        win::exclude_from_capture(show, true);
         win::visible(show, true);
         win::visible(input, true);
         Ok(o)
@@ -243,9 +221,12 @@ impl Overlay {
 
     /// Glass made of a blurred picture of the wallpaper; `None` for live blur or a plain colour.
     pub fn restyle(&mut self, st: &State, motion: Motion, solid: bool, wall: Option<&Rc<Bitmap>>) -> Result<()> {
-        win::exclude_from_capture(self.show, !solid && wall.is_none());
+        // A live lens must never capture its own window. Stay solid on affinity failure.
+        self.live = false;
+        let requested = !solid && wall.is_none();
+        let excluded = win::exclude_from_capture(self.show, requested);
         let backdrop = match wall {
-            _ if solid => Backdrop::Solid,
+            _ if solid || (requested && !excluded) => Backdrop::Solid,
             Some(b) => {
                 let l = self.gfx.layer()?;
                 l.paint(b.w as f32, b.h as f32, 1.0, |p| p.image(b, p.area(), 0.0, 1.0))?;
@@ -262,6 +243,7 @@ impl Overlay {
             s.redo(&cx, &self.style)?;
         }
         self.target = None;
+        self.live = requested && excluded;
         Ok(())
     }
 
@@ -387,18 +369,6 @@ impl Overlay {
             self.pictures(motion);
         }
         self.mask(st);
-        let now = Instant::now();
-        let origin = (self.m.x, self.m.y);
-        if self.side.shows(Island::Pill) {
-            if let Some(p) = self.surface(Slot::Bar(Island::Pill)) {
-                let _ = p.glass.refract(now, origin);
-            }
-        }
-        for slot in [Slot::Pop, Slot::Sheet, Slot::Menu] {
-            if let Some(p) = self.surface(slot) {
-                let _ = p.glass.refract(now, origin);
-            }
-        }
         Ok(())
     }
 
@@ -633,14 +603,11 @@ impl Overlay {
         let now = Instant::now();
         let time = self.carry(st, motion, from, |i| Some(side.shows(i)).filter(|on| *on != was.shows(i)));
         if side == Side::Gone {
-            // Keep the last optical frame on the way out instead of snapping to the flat tint
-            // before the fade starts. After a shrink the target has already been reached, so
-            // take a fresh pill-sized sample; an abrupt hide (a full-screen app took the
-            // screen) still falls back until the glass comes to rest again.
-            if let Some(s) = self.surface(Slot::Bar(Island::Pill)) {
-                if s.glass.settled(now) {
-                    let _ = s.glass.refract(now, (self.m.x, self.m.y));
-                } else {
+            // Preserve the final settled pill during its fade. The output scheduler
+            // vetoes this sample if a game or fullscreen window caused the transition.
+            self.final_sample = self.surface(Slot::Bar(Island::Pill)).is_some_and(|s| s.glass.settled(now));
+            if !self.final_sample {
+                if let Some(s) = self.surface(Slot::Bar(Island::Pill)) {
                     s.glass.clear_refraction();
                 }
             }
@@ -755,9 +722,39 @@ impl Overlay {
         win::visible(self.input, !gone);
     }
 
+    /// The only live sampling pass, after input and layout have settled for this turn.
+    fn update_optics(&mut self, now: Instant, active: bool, expanded: bool, changed: bool) {
+        use monolith_session::{Demand, OpticalPass};
+        let last = std::mem::take(&mut self.final_sample);
+        let demand = match self.side {
+            _ if !active || !self.live => Demand::Suspended,
+            Side::Gone if last => Demand::Retreat,
+            Side::Gone => Demand::Hidden,
+            _ if expanded => Demand::Expanded,
+            _ => Demand::Compact,
+        };
+        let pass = self.optics.schedule(now, demand, changed);
+        if pass == OpticalPass::Idle {
+            return;
+        }
+        let pill = Slot::Bar(Island::Pill);
+        for slot in [pill, Slot::Pop, Slot::Sheet, Slot::Menu] {
+            let Some(s) = self.surface(slot) else { continue };
+            match pass {
+                OpticalPass::Clear => s.glass.clear_refraction(),
+                OpticalPass::LastPill if slot != pill => continue,
+                OpticalPass::Visible if slot == pill && !self.side.shows(Island::Pill) => continue,
+                _ => {
+                    let _ = s.glass.refract(now, (self.m.x, self.m.y));
+                }
+            }
+        }
+    }
+
     /// Finish what was scheduled. Returns when to look again.
-    pub fn tick(&mut self, now: Instant) -> Option<Instant> {
-        let mut next: Option<Instant> = None;
+    pub fn tick(&mut self, now: Instant, active: bool, expanded: bool, changed: bool) -> Option<Instant> {
+        self.update_optics(now, active, expanded, changed);
+        let mut next = self.optics.deadline();
         let mut soon = |t: Option<Instant>| {
             if let Some(t) = t {
                 next = Some(next.map_or(t, |n| n.min(t)));

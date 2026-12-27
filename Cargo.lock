@@ -72,6 +72,10 @@ name = "monolith-core"
 version = "0.1.0"
 
 [[package]]
+name = "monolith-session"
+version = "0.5.0"
+
+[[package]]
 name = "proc-macro2"
 version = "1.0.107"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -196,6 +200,7 @@ dependencies = [
  "case-subscreen-agent",
  "monolith-ai",
  "monolith-bridge",
+ "monolith-session",
  "serde_json",
  "smooth-compose",
  "smooth-core",

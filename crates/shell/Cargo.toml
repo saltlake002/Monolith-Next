@@ -15,6 +15,7 @@ path = "src/main.rs"
 nvidia = ["case-subscreen-agent/nvidia"]
 
 [dependencies]
+monolith-session.workspace = true
 case-subscreen-agent = { path = "../../host-agent-rs" }
 monolith-ai.workspace = true
 monolith-bridge.workspace = true

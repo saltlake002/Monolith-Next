@@ -7,6 +7,7 @@ use crate::state::*;
 use crate::surface::Place;
 use crate::views::topic;
 use crate::win::{self, Call, Ev};
+use monolith_session::{Desktop, Edge};
 use smooth_compose::{Bitmap, Gfx};
 use smooth_core::agents::{Agent, Phase};
 use smooth_core::color::{Color, Palette};
@@ -172,7 +173,8 @@ pub struct App {
     reached: Vec<isize>,
     /// The screen where the pointer called the bar back.
     pub revealed: Option<isize>,
-    edge_since: Option<(isize, Instant)>,
+    edge: Edge,
+    control_requested: bool,
     pub game: bool,
     visible: bool,
     listening: bool,
@@ -201,12 +203,6 @@ pub struct App {
 
 pub fn file(name: &str) -> PathBuf {
     util::data_dir().join(name)
-}
-
-/// An island that is still folding back into its pill must finish the retreat before the
-/// carrier may fade it away. A full-screen takeover still leaves at once.
-fn island_waits_for_retreat(side: Side, full: bool, game: bool, at_rest: bool) -> bool {
-    side == Side::Gone && !full && !game && !at_rest
 }
 
 impl App {
@@ -277,7 +273,8 @@ impl App {
             covered: vec![],
             reached: vec![],
             revealed: None,
-            edge_since: None,
+            edge: Edge::default(),
+            control_requested: false,
             game: false,
             visible: true,
             listening: false,
@@ -394,8 +391,44 @@ impl App {
         self.leave();
     }
 
+    pub(crate) fn desktop(&self) -> Desktop<'_> {
+        Desktop { active: self.visible && !self.game && !self.run.hands_off, covered: &self.covered }
+    }
+
+    fn control_target(&self) -> Option<isize> {
+        let (x, y) = util::cursor();
+        let pointer = self.screen(util::monitor_at(x, y)).map(|s| s.m.id);
+        let foreground = if pointer.is_none() {
+            let front = wins::foreground();
+            self.st.wins.iter().find(|w| w.hwnd == front).and_then(|w| self.screen(w.monitor)).map(|s| s.m.id)
+        } else {
+            None
+        };
+        self.desktop().control_target(pointer, foreground)
+    }
+
+    fn sync_input(&mut self) {
+        let available = self.screens.iter().any(|s| self.desktop().available(s.m.id));
+        // RegisterHotKey is global. A video on another output must not disable this one.
+        let requested = available && !self.run.trial;
+        if self.control_requested != requested {
+            self.control_requested = requested;
+            self.st.control_key = win::control_hotkey(self.host, requested);
+        }
+        if available {
+            let cadence = if self.panel().is_some() || self.shown.menu.is_some() { 33 } else { 65 };
+            self.after(Tick::IslandEdge, cadence);
+        } else {
+            self.edge.reset();
+            self.cancel(Tick::IslandEdge);
+            self.cancel(Tick::Reveal);
+        }
+    }
+
     /// Repaint what changed and find out when something happens next.
     fn settle(&mut self) -> Option<Instant> {
+        self.sync_input();
+        let changed = self.dirty & topic::VIEW != 0;
         if self.dirty != 0 {
             self.aside();
             let dirty = std::mem::take(&mut self.dirty);
@@ -404,7 +437,9 @@ impl App {
         let now = Instant::now();
         let mut next = None::<Instant>;
         for s in &mut self.screens {
-            if let Some(t) = s.tick(now) {
+            let active = self.visible && !self.game && !self.covered.contains(&s.m.id);
+            let expanded = [&self.shown.panel, &self.shown.menu].into_iter().flatten().any(|p| p.monitor == s.m.id);
+            if let Some(t) = s.tick(now, active, expanded, changed) {
                 next = Some(next.map_or(t, |n| n.min(t)));
             }
         }
@@ -453,13 +488,6 @@ impl App {
             Some(What::Widget(i)) => Some(*i),
             _ => None,
         };
-        if self.visible && !self.game && !self.run.hands_off && self.screens.iter().any(|s| !self.covered.contains(&s.m.id)) {
-            let cadence = if self.panel().is_some() || self.shown.menu.is_some() { 33 } else { 65 };
-            self.after(Tick::IslandEdge, cadence);
-        } else {
-            self.edge_since = None;
-            self.cancel(Tick::IslandEdge);
-        }
         let measured = |i: &Island| matches!(i, Island::Ai | Island::Memory | Island::Cpu | Island::Disk | Island::Network);
         let control = matches!(self.panel(), Some(What::Settings(Page::Display) | What::Control));
         if control && !self.waiting(Tick::Device) {
@@ -619,7 +647,7 @@ impl App {
             Tick::IslandEdge => self.island_edge(),
             Tick::IslandRest => self.aside(),
             Tick::Reveal => {
-                if let Some(s) = self.screens.iter().find(|s| s.side != Side::Here && !self.covered.contains(&s.m.id) && self.at_edge(s)) {
+                if let Some(s) = self.screens.iter().find(|s| s.side != Side::Here && self.desktop().available(s.m.id) && self.at_edge(s)) {
                     self.revealed = Some(s.m.id);
                     self.look_around();
                 }
@@ -765,11 +793,11 @@ impl App {
             }
             Ev::Power => self.power(),
             Ev::Control => {
-                if self.st.control_key && self.visible && !self.game && self.covered.is_empty() {
-                    if self.panel() == Some(&What::Control) {
+                if let Some(monitor) = self.control_target().filter(|_| self.st.control_key) {
+                    if self.is_open(&What::Control, monitor) {
                         self.close(true);
                     } else {
-                        self.open(What::Control, None, None);
+                        self.open(What::Control, Some(monitor), None);
                     }
                 }
             }
@@ -1149,6 +1177,7 @@ impl App {
         }
     }
     fn build(&mut self) -> Result<()> {
+        self.edge.reset();
         self.screens.clear();
         for m in self.monitors() {
             self.screens.push(Overlay::new(&self.gfx, &self.st, &m)?);
@@ -1207,7 +1236,6 @@ impl App {
 
     /// Keep the compact desktop above other windows and claim the display lease.
     pub fn take_over(&mut self) {
-        self.st.control_key = win::control_hotkey(self.host, !self.run.trial && self.covered.is_empty());
         keys::stop();
         if !self.run.trial {
             // Explorer keeps its taskbar. Pixel still yields to the compact desktop.
@@ -1322,7 +1350,7 @@ impl App {
         }
         let busy = self.shown.panel.is_some() && !self.soft || self.shown.menu.is_some();
         let ours = self.screens.iter().any(|s| s.input == front);
-        let game = !covered.is_empty() && !busy && !ours && {
+        let game = (front_screen.is_some() || !covered.is_empty()) && !busy && !ours && {
             let exe = self.st.wins.iter().find(|w| w.hwnd == front).map(|w| w.exe.to_lowercase()).unwrap_or_default();
             let known = || case_subscreen_agent::tracked_game(&exe) || self.st.cfg.games.exes.iter().any(|e| !e.is_empty() && exe.ends_with(&e.to_lowercase())) || wins::listed_game(&exe);
             front_screen.is_some() && !exe.is_empty() && known() || wins::game_running()
@@ -1352,9 +1380,8 @@ impl App {
         if self.soft && self.panel() == Some(&What::Control) && covered.contains(&self.st.monitor) {
             self.close(false);
         }
-        // Never consume the control shortcut or activate an invisible panel over a full-screen app.
-        if !self.run.trial && self.covered.is_empty() != covered.is_empty() {
-            self.st.control_key = win::control_hotkey(self.host, covered.is_empty());
+        if self.covered != covered {
+            self.edge.reset();
         }
         self.covered = covered;
         self.aside();
@@ -1397,7 +1424,7 @@ impl App {
                 // spring finish before the carrier starts fading it out; otherwise the retreat
                 // is cut off halfway and the island never visibly returns to its compact shape.
                 // A full-screen takeover still leaves at once.
-                let folding = island_waits_for_retreat(side, full, self.game, self.screens[n].island_at_rest(now));
+                let folding = side.waits_for_retreat(full, self.game, self.screens[n].island_at_rest(now));
                 if folding {
                     if !self.waiting(Tick::IslandRest) {
                         self.after(Tick::IslandRest, 16);
@@ -1445,28 +1472,8 @@ impl App {
     // previews the controls without activating Monolith or taking keyboard focus.
     fn island_edge(&mut self) {
         use windows::Win32::UI::Input::KeyboardAndMouse::VK_LBUTTON;
-        if !self.visible || self.game || self.run.hands_off {
-            return;
-        }
-        let cadence = if self.panel().is_some() || self.shown.menu.is_some() { 33 } else { 65 };
-        self.after(Tick::IslandEdge, cadence);
-        let now = Instant::now();
-        for s in &self.screens {
-            if !self.covered.contains(&s.m.id) {
-                if s.side.shows(Island::Pill) {
-                    if let Some(p) = s.surface(Slot::Bar(Island::Pill)) {
-                        let _ = p.glass.refract(now, (s.m.x, s.m.y));
-                    }
-                }
-                for slot in [Slot::Pop, Slot::Sheet, Slot::Menu] {
-                    if let Some(p) = s.surface(slot) {
-                        let _ = p.glass.refract(now, (s.m.x, s.m.y));
-                    }
-                }
-            }
-        }
-        if !matches!(self.grab, crate::input::Grab::None) || self.shown.menu.is_some() || win::held(VK_LBUTTON) {
-            self.edge_since = None;
+        if !self.desktop().active || !matches!(self.grab, crate::input::Grab::None) || self.shown.menu.is_some() || win::held(VK_LBUTTON) {
+            self.edge.reset();
             return;
         }
         let (x, y) = self.pointer();
@@ -1474,7 +1481,7 @@ impl App {
         let screen = self.screens.iter().find(|s| s.m.id == monitor && !self.covered.contains(&monitor));
         let target = screen.and_then(|s| Some((s.m.id, s.side, s.point(x - s.m.x, y - s.m.y), s.island(Island::Pill)?)));
         if self.panel().is_some() {
-            self.edge_since = None;
+            self.edge.reset();
             if self.soft && self.panel() == Some(&What::Control) {
                 let near = target.is_some_and(|(id, _, (x, y), r)| id == self.st.monitor && x >= r.x - 6. && x <= r.right() + 6. && y >= 0. && y <= r.bottom() + 8.);
                 if near {
@@ -1485,27 +1492,16 @@ impl App {
             }
             return;
         }
-        let Some((id, side, (x, y), r)) = target.filter(|(_, _, (_, y), _)| (0.0..=6.0).contains(y)) else {
-            self.edge_since = None;
+        let Some((id, side, (x, y), r)) = target else {
+            self.edge.reset();
             return;
         };
-        if side != Side::Here {
+        let intent = self.edge.sample(Instant::now(), id, y, (x - r.cx()).abs() - r.w / 2.);
+        if intent.reveal && side != Side::Here {
             self.revealed = Some(id);
             self.look_around();
         }
-        if (x - r.cx()).abs() > r.w / 2. + 12. || y > 5. || self.covered.contains(&id) {
-            self.edge_since = None;
-            return;
-        }
-        let since = match self.edge_since {
-            Some((m, since)) if m == id => since,
-            _ => {
-                self.edge_since = Some((id, Instant::now()));
-                return;
-            }
-        };
-        if since.elapsed() >= Duration::from_millis(190) {
-            self.edge_since = None;
+        if intent.preview && self.desktop().available(id) {
             self.open_soft(What::Control, id, r);
         }
     }
@@ -2046,10 +2042,10 @@ mod start_tests {
 
     #[test]
     fn island_finishes_folding_before_it_leaves() {
-        assert!(island_waits_for_retreat(Side::Gone, false, false, false));
-        assert!(!island_waits_for_retreat(Side::Gone, false, false, true));
-        assert!(!island_waits_for_retreat(Side::Pill, false, false, false));
-        assert!(!island_waits_for_retreat(Side::Gone, true, false, false));
-        assert!(!island_waits_for_retreat(Side::Gone, false, true, false));
+        assert!(Side::Gone.waits_for_retreat(false, false, false));
+        assert!(!Side::Gone.waits_for_retreat(false, false, true));
+        assert!(!Side::Pill.waits_for_retreat(false, false, false));
+        assert!(!Side::Gone.waits_for_retreat(true, false, false));
+        assert!(!Side::Gone.waits_for_retreat(false, true, false));
     }
 }
