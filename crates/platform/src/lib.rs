@@ -14,7 +14,7 @@ pub mod net;
 pub mod notify;
 pub mod power;
 pub mod privacy;
-pub mod sqlite;
+pub use monolith_ai::sqlite;
 pub mod stats;
 pub mod taskbar;
 pub mod tray;

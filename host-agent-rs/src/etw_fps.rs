@@ -359,7 +359,12 @@ pub(crate) fn is_tracked_game_exe_path(path: &str, roots: &[String]) -> bool {
             }
         }
     }
-    let Some(rel) = rel_opt else {
+    // Steam libraries also exist outside the configured roots. Apply the
+    // same helper/launcher exclusions there as in the primary library.
+    let Some(rel) = rel_opt.or_else(|| {
+        norm.split_once("\\steamapps\\common\\")
+            .map(|(_, game)| game)
+    }) else {
         return false;
     };
 
@@ -975,6 +980,7 @@ mod tests {
     fn game_directory_filter_matches_games_and_rejects_utilities_and_launchers() {
         let roots = vec![r"D:\Game".to_string()];
         for good in [
+            r"E:\SteamLibrary\steamapps\common\Sandbox\Game.exe",
             r"D:\Game\steam\steamapps\common\BlackMythWukong\b1\Binaries\Win64\b1-Win64-Shipping.exe",
             r"\\?\D:\Game\steam\steamapps\common\Cyberpunk 2077\bin\x64\Cyberpunk2077.exe",
             r"D:\Game\steam\steamapps\common\PBZ\Engine\Binaries\Win64\PBZ.exe",
@@ -990,6 +996,8 @@ mod tests {
         }
 
         for bad in [
+            r"E:\SteamLibrary\steamapps\common\Sandbox\Launcher.exe",
+            r"E:\SteamLibrary\steamapps\common\wallpaper_engine\wallpaper64.exe",
             r"C:\Windows\explorer.exe",
             r"C:\Users\admin\AppData\Local\Programs\T3 Code\T3 Code.exe",
             r"D:\Project\case-subscreen\target\release\case-subscreen-agent.exe",

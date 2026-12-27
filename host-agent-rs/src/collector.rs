@@ -288,7 +288,18 @@ impl DeviceSnapshot {
         }
     }
 
+    fn on_resume(&mut self, locked: bool) {
+        self.sensors = metrics::SensorCache::new();
+        self.resume = true;
+        self.locked = locked;
+    }
+
     fn apply_worker_reply(&mut self, m: Metrics, names_opt: Option<[String; 5]>, at: Instant) {
+        // Power resume can arrive while a request is still in a driver.
+        // Do not mark a pre-suspend reply fresh after invalidating the cache.
+        if self.resume {
+            return;
+        }
         if let Some(names) = names_opt {
             if self.names[2] != names[2] {
                 self.sensors.invalidate_gpu();
@@ -485,9 +496,7 @@ impl AsyncClient {
     pub fn power_resume(&mut self, locked: bool) {
         let (lock, cv) = &*self.shared;
         let mut st = lock.lock().unwrap_or_else(|e| e.into_inner());
-        st.sensors = metrics::SensorCache::new();
-        st.resume = true;
-        st.locked = locked;
+        st.on_resume(locked);
         cv.notify_one();
     }
 
@@ -553,6 +562,27 @@ mod snapshot_tests {
         assert_eq!(next, t(1200));
         assert_eq!(sample_anchor(next, t(1205), false), next);
         assert_eq!(sample_anchor(next, t(2000), true), t(2000));
+    }
+
+    #[test]
+    fn delayed_pre_suspend_reply_cannot_repopulate_sensors() {
+        let mut snap = DeviceSnapshot::new();
+        let now = Instant::now();
+        let mut hw = Metrics::missing();
+        hw.cpu_temp = 53.;
+        snap.apply_worker_reply(hw, None, now);
+        snap.on_resume(false);
+        snap.apply_worker_reply(hw, None, now);
+        assert_eq!(
+            snap.sample_with_host(1., 2., 8., now).valid & metrics::CPU_TEMP,
+            0
+        );
+        assert!(std::mem::take(&mut snap.resume));
+        hw.cpu_temp = 45.;
+        snap.apply_worker_reply(hw, None, now);
+        let recovered = snap.sample_with_host(1., 2., 8., now);
+        assert_eq!(recovered.cpu_temp, 45.);
+        assert_ne!(recovered.fresh & metrics::CPU_TEMP, 0);
     }
 
     #[test]

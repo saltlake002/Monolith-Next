@@ -586,6 +586,32 @@ impl Drop for Link {
     }
 }
 
+fn disconnected(
+    state: &Mutex<SharedState>,
+    commands: &Option<mpsc::Sender<ControlCmd>>,
+    session: &mut session::Session,
+    failed: bool,
+) {
+    // Drop even deferred assets immediately. A later port may be a different display.
+    session.reset();
+    {
+        let mut st = state.lock().unwrap_or_else(|e| e.into_inner());
+        st.connected_port = None;
+        st.reported = None;
+        st.device_perf = None;
+        st.preview = None;
+        st.gallery_manifest = None;
+        st.preview_supported = false;
+        st.device_firmware = None;
+        if failed {
+            st.tx_errors = st.tx_errors.wrapping_add(1);
+        }
+    }
+    if let Some(tx) = commands {
+        let _ = tx.send(ControlCmd::Applied(None));
+    }
+}
+
 fn run_link(
     explicit: Option<String>,
     state: Arc<Mutex<SharedState>>,
@@ -679,17 +705,11 @@ fn run_link(
             )
         };
         if reset || lease.is_some() {
+            candidates = Vec::new().into_iter();
+            next_probe = Instant::now();
             port = None;
-            if let Some(tx) = &cmd_tx {
-                let _ = tx.send(ControlCmd::Applied(None));
-            }
-            let mut st = state.lock().unwrap_or_else(|e| e.into_inner());
-            st.connected_port = None;
-            st.device_perf = None;
-            st.preview = None;
-            st.gallery_manifest = None;
-            st.preview_supported = false;
-            st.device_firmware = None;
+            latest = None;
+            disconnected(&state, &cmd_tx, &mut session, false);
         }
         if let Some(req) = lease {
             let (release, done) = mpsc::channel();
@@ -1030,18 +1050,13 @@ fn run_link(
                 Ok::<(), String>(())
             })();
             if result.is_err() {
+                // Discard stale COM candidates. Re-enumerate after the device
+                // settles, then return to the ordinary offline backoff.
+                candidates = Vec::new().into_iter();
+                next_probe = Instant::now() + Duration::from_millis(750);
                 port = None;
-                if let Some(tx) = &cmd_tx {
-                    let _ = tx.send(ControlCmd::Applied(None));
-                }
-                let mut st = state.lock().unwrap_or_else(|e| e.into_inner());
-                st.connected_port = None;
-                st.device_perf = None;
-                st.preview = None;
-                st.gallery_manifest = None;
-                st.preview_supported = false;
-                st.device_firmware = None;
-                st.tx_errors = st.tx_errors.wrapping_add(1);
+                latest = None;
+                disconnected(&state, &cmd_tx, &mut session, true);
             }
         }
         // Re-check input and higher priority messages between asset chunks.
@@ -1095,6 +1110,33 @@ mod tests {
         );
         assert_eq!(queue.ai_cmds[1], Some(q));
         assert_eq!(queue.ai_cmds[13], Some(wire::Command::AiHist(None)));
+    }
+
+    #[test]
+    fn reconnect_requires_new_ack_and_drops_pending_assets() {
+        let target = Target::default();
+        let state = Mutex::new(SharedState {
+            connected_port: Some("COM42".into()),
+            reported: Some(target),
+            gallery_manifest: Some((5, true)),
+            preview_supported: true,
+            ..Default::default()
+        });
+        let (tx, rx) = mpsc::channel();
+        let mut session = session::Session::default();
+        let now = Instant::now();
+        session.scene(target, now).unwrap();
+        session.start(0, 0, vec![2; 1024].into());
+        disconnected(&state, &Some(tx), &mut session, true);
+        assert!(matches!(rx.try_recv(), Ok(ControlCmd::Applied(None))));
+        let s = state.lock().unwrap();
+        assert_eq!(s.tx_errors, 1);
+        assert!(s.connected_port.is_none() && s.reported.is_none() && s.gallery_manifest.is_none());
+        assert!(!session.busy());
+        assert!(session.scene(target, now).unwrap().is_some());
+        assert!(session
+            .reply(&wire::Event::Applied { seq: 1, target })
+            .is_none());
     }
 
     #[test]

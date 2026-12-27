@@ -11,13 +11,14 @@
 use crate::serial_link::LinkSender;
 use monolith_core::wire;
 use std::collections::HashMap;
+#[cfg(test)]
 use std::ffi::{c_char, c_int, c_void, CString};
 use std::fs;
 use std::io::{Read, Write};
 use std::net::TcpListener;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Arc, Mutex, OnceLock};
+use std::sync::{Arc, Mutex};
 use std::thread;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
@@ -73,9 +74,19 @@ struct WebhookOverride {
 
 #[derive(Default)]
 struct SharedAiControl {
+    monitor: Option<thread::Thread>,
     acked: bool,
     force_resync: bool,
     webhook: WebhookOverride,
+}
+
+impl SharedAiControl {
+    fn resync(&mut self) {
+        self.force_resync = true;
+        if let Some(t) = &self.monitor {
+            t.unpark();
+        }
+    }
 }
 
 #[derive(Clone)]
@@ -91,7 +102,7 @@ fn apply_control_action(c: &mut SharedAiControl, act: &str) -> bool {
     if c.webhook.state != Some(AI_STATE_WORKING) {
         c.webhook = WebhookOverride::default();
     }
-    c.force_resync = true;
+    c.resync();
     true
 }
 
@@ -109,7 +120,7 @@ impl AiMonitorHandle {
 
     pub fn request_resync(&self) {
         let mut c = self.ctrl.lock().unwrap_or_else(|e| e.into_inner());
-        c.force_resync = true;
+        c.resync();
     }
 }
 
@@ -362,6 +373,7 @@ pub fn start(
     view: Arc<Mutex<crate::application::SharedState>>,
 ) -> AiMonitorHandle {
     let ctrl = Arc::new(Mutex::new(SharedAiControl {
+        monitor: None,
         acked: false,
         force_resync: true,
         webhook: WebhookOverride::default(),
@@ -386,6 +398,7 @@ fn run_monitor(
     view: &Mutex<crate::application::SharedState>,
     mut publish: impl FnMut(Vec<(usize, wire::Command)>),
 ) {
+    ctrl.lock().unwrap_or_else(|e| e.into_inner()).monitor = Some(thread::current());
     let mut last_frames: Vec<wire::Command> = Vec::new();
     // Fixture tests must never replace an interactive desktop's feed.
     let feed = (!cfg!(test))
@@ -401,6 +414,7 @@ fn run_monitor(
         QuotaRow::default(),
     ];
     let mut cached_usage = UsageDigest::default();
+    let mut readers = Readers::default();
     let mut native = Source::<NativeCodex>::default();
     let mut t3 = Source::<T3Snapshot>::default();
     let mut last_db_sig = None;
@@ -438,7 +452,7 @@ fn run_monitor(
 
         // WAL timestamps can be delayed on Windows while the writer keeps
         // a handle open. Poll actual turn state independently of file dates.
-        native.record(now_inst, read_native_codex(home, now_epoch));
+        native.record(now_inst, readers.native(home, now_epoch));
         let sig = t3_db_signature(home);
         if should_poll_t3_db(
             last_db_sig.as_ref(),
@@ -447,7 +461,7 @@ fn run_monitor(
             &t3.value,
             now_inst.duration_since(last_db_poll),
         ) {
-            let snapshot = read_t3_db_snapshot(home, now_epoch);
+            let snapshot = readers.t3(home, now_epoch);
             // A schema change in Gemini or approvals must not suppress a valid Codex projection.
             let valid = snapshot.valid || snapshot.codex.is_some();
             t3.record(now_inst, valid.then_some(snapshot));
@@ -707,14 +721,17 @@ fn run_monitor(
         }
         last_frames = frames;
 
-        for _ in 0..10 {
-            if stop.load(Ordering::Acquire) {
+        // Keep the one-second sampling cadence without ten timer wakes.
+        // Explicit resync, USB reconnect and webhook notifications unpark us.
+        let deadline = now_inst + Duration::from_secs(1);
+        while !stop.load(Ordering::Acquire)
+            && !ctrl.lock().unwrap_or_else(|e| e.into_inner()).force_resync
+        {
+            let wait = deadline.saturating_duration_since(Instant::now());
+            if wait.is_zero() {
                 break;
             }
-            if ctrl.lock().map(|c| c.force_resync).unwrap_or(false) {
-                break;
-            }
-            thread::sleep(Duration::from_millis(100));
+            thread::park_timeout(wait);
         }
     }
 }

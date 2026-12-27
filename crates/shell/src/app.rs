@@ -159,6 +159,8 @@ pub struct App {
     used_up: HashMap<(String, String, i64), f32>,
     /// When T3 Code last wrote something.
     agents_at: Option<(u64, std::time::SystemTime)>,
+    agents_refresh: Instant,
+    agents_pending: bool,
     // The pointer and the keyboard.
     pub hover: Option<(isize, Slot, Option<Place>)>,
     /// Where it is, on which input window.
@@ -273,6 +275,8 @@ impl App {
             walls: HashMap::new(),
             used_up: HashMap::new(),
             agents_at: None,
+            agents_refresh: Instant::now(),
+            agents_pending: false,
             hover: None,
             pointer: None,
             last: (0, 0),
@@ -675,8 +679,12 @@ impl App {
             Tick::Agents if self.st.cfg.alerts.agents != Agents::Off => {
                 if self.visible {
                     let now = smooth_platform::agents::root().and_then(|r| smooth_platform::agents::stamp(&r));
-                    if now != self.agents_at {
+                    // A writer can keep the WAL open without updating its timestamp.
+                    // Coalesce reads and bound the delay even if the file size is stable.
+                    if !self.agents_pending && (now != self.agents_at || now.is_some() && Instant::now() >= self.agents_refresh) {
                         self.agents_at = now;
+                        self.agents_refresh = Instant::now() + Duration::from_secs(30);
+                        self.agents_pending = true;
                         jobs::agents(&self.link);
                     }
                     self.after(Tick::Agents, 2000);
@@ -1077,6 +1085,13 @@ impl App {
                 self.limits();
             }
             Msg::Agents(now) => {
+                self.agents_pending = false;
+                if st.cfg.alerts.agents == Agents::Off {
+                    return;
+                }
+                if now.is_none() && self.agents_at.is_some() {
+                    self.agents_refresh = Instant::now() + Duration::from_secs(4);
+                }
                 if now != st.agents {
                     self.agents(now);
                 }
@@ -1370,6 +1385,7 @@ impl App {
     /// Step aside on screens where something covers everything; let go of the keys during games.
     pub fn look_around(&mut self) {
         let front = wins::foreground();
+        let front_screen = wins::fullscreen(front);
         let mut covered: Vec<isize> = vec![];
         self.reached.clear();
         for s in &self.screens {
@@ -1379,7 +1395,7 @@ impl App {
             }
             // What is in front on that screen decides, not only what has the keyboard.
             let top = self.st.wins.iter().find(|w| w.monitor == s.m.id && !w.minimized).map(|w| w.hwnd);
-            if [Some(front), top].into_iter().flatten().any(|h| wins::fullscreen(h) == Some(s.m.id)) {
+            if front_screen == Some(s.m.id) || top.is_some_and(|h| h != front && wins::fullscreen(h) == Some(s.m.id)) {
                 covered.push(s.m.id);
             }
         }
@@ -1387,8 +1403,8 @@ impl App {
         let ours = self.screens.iter().any(|s| s.input == front);
         let game = self.st.cfg.games.should_step_aside(!covered.is_empty(), busy, ours, || {
             let exe = self.st.wins.iter().find(|w| w.hwnd == front).map(|w| w.exe.to_lowercase()).unwrap_or_default();
-            let known = exe.contains("\\steamapps\\common\\") || self.st.cfg.games.exes.iter().any(|e| exe.ends_with(&e.to_lowercase())) || wins::listed_game(&exe);
-            wins::fullscreen(front).is_some() && known || wins::game_running()
+            let known = || case_subscreen_agent::tracked_game(&exe) || self.st.cfg.games.exes.iter().any(|e| !e.is_empty() && exe.ends_with(&e.to_lowercase())) || wins::listed_game(&exe);
+            front_screen.is_some() && !exe.is_empty() && known() || wins::game_running()
         });
         if game != self.game {
             self.game = game;

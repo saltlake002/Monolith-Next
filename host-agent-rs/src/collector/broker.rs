@@ -157,6 +157,30 @@ pub fn run() -> Result<(), String> {
             }
             let _ = child.wait();
         }
+        // Task Scheduler can only restart the broker if it observes the
+        // failure of the normal-integrity Agent. User exit still returns 0.
+        let mut code = 0;
+        if GetExitCodeProcess(desktop.0, &mut code) == 0 {
+            return Err(io::Error::last_os_error().to_string());
+        }
+        agent_exit(code)
     }
-    Ok(())
+}
+
+fn agent_exit(code: u32) -> Result<(), String> {
+    if code == 0 {
+        Ok(())
+    } else {
+        Err(format!("Monolith Agent exited with code {code:#x}"))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    #[test]
+    fn report_only_abnormal_exit_to_scheduler() {
+        assert!(super::agent_exit(0).is_ok());
+        assert!(super::agent_exit(101).is_err());
+        assert!(super::agent_exit(0xc0000005).is_err());
+    }
 }

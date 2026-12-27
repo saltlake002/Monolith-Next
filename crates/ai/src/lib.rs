@@ -1,5 +1,7 @@
 //! Shared interpretation of AI provider data. No UI or device protocol here.
 pub mod dates;
+#[cfg(windows)]
+pub mod sqlite;
 use serde_json::Value;
 use std::path::{Path, PathBuf};
 

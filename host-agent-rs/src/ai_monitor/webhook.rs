@@ -16,9 +16,25 @@ pub(super) fn spawn_webhook_server_on(
 ) -> Option<SocketAddr> {
     let listener = TcpListener::bind(addr).ok()?;
     let local_addr = listener.local_addr().ok()?;
-    let _ = listener.set_nonblocking(true);
+    listener.set_nonblocking(true).ok()?;
     thread::spawn(move || {
+        use std::os::windows::io::AsRawSocket;
+        use windows_sys::Win32::Networking::WinSock::{WSAPoll, POLLRDNORM, WSAPOLLFD};
+        let mut socket = WSAPOLLFD {
+            fd: listener.as_raw_socket() as _,
+            events: POLLRDNORM,
+            revents: 0,
+        };
         while !stop.load(Ordering::Acquire) {
+            // Wait for readiness, with a bounded shutdown delay.
+            let ready = unsafe { WSAPoll(&mut socket, 1, 1000) };
+            if ready < 0 {
+                thread::sleep(Duration::from_millis(200));
+                continue;
+            }
+            if ready == 0 || stop.load(Ordering::Acquire) {
+                continue;
+            }
             match listener.accept() {
                 Ok((mut stream, _)) => {
                     handle_webhook_stream(&mut stream, &ctrl);
@@ -409,7 +425,7 @@ pub(super) fn handle_webhook_stream(stream: &mut TcpStream, ctrl: &Arc<Mutex<Sha
         let mut c = ctrl.lock().unwrap_or_else(|e| e.into_inner());
         c.webhook = override_val;
         c.acked = false;
-        c.force_resync = true;
+        c.resync();
     }
     send_http(stream, "200 OK", "OK");
 }

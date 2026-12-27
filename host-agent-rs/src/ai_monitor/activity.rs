@@ -1,90 +1,5 @@
 use super::*;
-// ---------------- Native Windows winsqlite3.dll Read-Only T3 State Reader ----------------
-
-const SQLITE_OK: c_int = 0;
-const SQLITE_ROW: c_int = 100;
-const SQLITE_OPEN_READONLY: c_int = 0x0000_0001;
-const SQLITE_OPEN_URI: c_int = 0x0000_0040;
-const SQLITE_OPEN_NOMUTEX: c_int = 0x0000_8000;
-
-struct WinSqliteApi {
-    open_v2: unsafe extern "C" fn(*const c_char, *mut *mut c_void, c_int, *const c_char) -> c_int,
-    close_v2: unsafe extern "C" fn(*mut c_void) -> c_int,
-    busy_timeout: unsafe extern "C" fn(*mut c_void, c_int) -> c_int,
-    prepare_v2: unsafe extern "C" fn(
-        *mut c_void,
-        *const c_char,
-        c_int,
-        *mut *mut c_void,
-        *mut *const c_char,
-    ) -> c_int,
-    step: unsafe extern "C" fn(*mut c_void) -> c_int,
-    column_text: unsafe extern "C" fn(*mut c_void, c_int) -> *const u8,
-    column_bytes: unsafe extern "C" fn(*mut c_void, c_int) -> c_int,
-    finalize: unsafe extern "C" fn(*mut c_void) -> c_int,
-}
-
-static WIN_SQLITE: OnceLock<Option<WinSqliteApi>> = OnceLock::new();
-
-fn sqlite_api() -> Option<&'static WinSqliteApi> {
-    WIN_SQLITE
-        .get_or_init(|| unsafe {
-            use windows_sys::Win32::System::LibraryLoader::{GetProcAddress, LoadLibraryW};
-            let wide: Vec<u16> = "winsqlite3.dll\0".encode_utf16().collect();
-            let hmod = LoadLibraryW(wide.as_ptr());
-            if hmod.is_null() {
-                return None;
-            }
-            macro_rules! sym {
-                ($name:literal) => {{
-                    let p = GetProcAddress(hmod, concat!($name, "\0").as_ptr());
-                    if p.is_none() {
-                        return None;
-                    }
-                    std::mem::transmute(p.unwrap())
-                }};
-            }
-            Some(WinSqliteApi {
-                open_v2: sym!("sqlite3_open_v2"),
-                close_v2: sym!("sqlite3_close_v2"),
-                busy_timeout: sym!("sqlite3_busy_timeout"),
-                prepare_v2: sym!("sqlite3_prepare_v2"),
-                step: sym!("sqlite3_step"),
-                column_text: sym!("sqlite3_column_text"),
-                column_bytes: sym!("sqlite3_column_bytes"),
-                finalize: sym!("sqlite3_finalize"),
-            })
-        })
-        .as_ref()
-}
-
-unsafe fn sqlite_col_str(api: &WinSqliteApi, stmt: *mut c_void, col: c_int) -> Option<String> {
-    let ptr = (api.column_text)(stmt, col);
-    if ptr.is_null() {
-        return None;
-    }
-    let len = (api.column_bytes)(stmt, col).max(0) as usize;
-    let slice = std::slice::from_raw_parts(ptr, len);
-    Some(String::from_utf8_lossy(slice).into_owned())
-}
-
-fn sqlite_uri_for_path(path: &Path) -> Option<CString> {
-    let raw = path.to_str()?;
-    let mut uri = String::from("file:///");
-    for ch in raw.chars() {
-        match ch {
-            '\\' => uri.push('/'),
-            '%' => uri.push_str("%25"),
-            '?' => uri.push_str("%3F"),
-            '#' => uri.push_str("%23"),
-            ' ' => uri.push_str("%20"),
-            _ => uri.push(ch),
-        }
-    }
-    uri.push_str("?mode=ro");
-    CString::new(uri).ok()
-}
-
+use monolith_ai::sqlite::Db;
 #[derive(Default, Clone, PartialEq, Eq)]
 pub(super) struct FileSig {
     len: u64,
@@ -156,72 +71,72 @@ fn extract_run_started_epoch(payload_json: &str, fallback_iso: &str) -> Option<i
     parse_iso8601_utc(fallback_iso)
 }
 
-unsafe fn sqlite_query<F: FnMut(*mut c_void)>(
-    api: &WinSqliteApi,
-    db: *mut c_void,
-    sql: &str,
-    mut on_row: F,
-) -> bool {
-    let Ok(c_sql) = CString::new(sql) else {
-        return false;
-    };
-    let mut stmt: *mut c_void = std::ptr::null_mut();
-    let prc = (api.prepare_v2)(db, c_sql.as_ptr(), -1, &mut stmt, std::ptr::null_mut());
-    if prc != SQLITE_OK || stmt.is_null() {
-        return false;
-    }
-    let ok = loop {
-        let src = (api.step)(stmt);
-        if src == SQLITE_ROW {
-            on_row(stmt);
-        } else {
-            break src == 101; // SQLITE_DONE, never treat BUSY or IOERR as empty results
-        }
-    };
-    (api.finalize)(stmt);
-    ok
+/// Reuse SQLite's page cache on this thread only. No open statement or
+/// transaction survives a sample. Periodically release Windows file handles.
+#[derive(Default)]
+pub(super) struct Readers {
+    t3: Option<(Instant, Db)>,
+    native: Option<(Instant, Db)>,
 }
-
-pub(super) fn read_t3_db_snapshot(home: &Path, now_epoch: i64) -> T3Snapshot {
-    let mut snap = T3Snapshot::default();
-    let db_path = monolith_ai::t3(home)
-        .join("userdata")
-        .join("statev2.sqlite");
-    if !db_path.is_file() {
-        return snap;
+fn connection(slot: &mut Option<(Instant, Db)>, open: impl FnOnce() -> Option<Db>) -> Option<&Db> {
+    if slot
+        .as_ref()
+        .is_some_and(|(since, _)| since.elapsed() >= Duration::from_secs(30))
+    {
+        *slot = None;
     }
-    let Some(api) = sqlite_api() else {
-        return snap;
-    };
-    let Some(uri) = sqlite_uri_for_path(&db_path) else {
-        return snap;
-    };
-
-    unsafe {
-        let mut db: *mut c_void = std::ptr::null_mut();
-        let rc = (api.open_v2)(
-            uri.as_ptr(),
-            &mut db,
-            SQLITE_OPEN_READONLY | SQLITE_OPEN_URI | SQLITE_OPEN_NOMUTEX,
-            std::ptr::null(),
-        );
-        if rc != SQLITE_OK || db.is_null() {
-            if !db.is_null() {
-                (api.close_v2)(db);
-            }
-            return snap;
+    if slot.is_none() {
+        *slot = Some((Instant::now(), open()?));
+    }
+    slot.as_ref().map(|(_, db)| db)
+}
+impl Readers {
+    pub(super) fn t3(&mut self, home: &Path, now: i64) -> T3Snapshot {
+        let path = monolith_ai::t3(home).join("userdata/statev2.sqlite");
+        if !path.is_file() {
+            self.t3 = None;
+            return T3Snapshot::default();
         }
-
-        (api.busy_timeout)(db, 250);
-
-        // Q1: Authoritative active running Antigravity/Gemini runs.
-        // Never cap with ASC LIMIT before freshness filtering, or stale zombie rows
-        // can crowd out live runs. Exclude archived/deleted threads and runs
-        // superseded by a later finished ordinal in the same thread.
-        let mut newest_agy_running: Option<i64> = None;
-        let q1_ok = sqlite_query(
-            api,
-            db,
+        let Some(db) = connection(&mut self.t3, || Db::monitor(&path, 250)) else {
+            return T3Snapshot::default();
+        };
+        let snapshot = scan_t3(db, now);
+        if !snapshot.valid || snapshot.codex.is_none() {
+            self.t3 = None;
+        }
+        snapshot
+    }
+    pub(super) fn native(&mut self, home: &Path, now: i64) -> Option<NativeCodex> {
+        let dir = monolith_ai::codex(home);
+        let history = dir.join("thread_history_1.sqlite");
+        let state = dir.join("state_5.sqlite");
+        if !history.is_file() || !state.is_file() {
+            self.native = None;
+            return None;
+        }
+        let db = connection(&mut self.native, || {
+            let db = Db::monitor(&history, 100)?;
+            db.attach_desktop(&state)?;
+            Some(db)
+        })?;
+        let snapshot = scan_native(db, now);
+        if snapshot.is_none() {
+            self.native = None;
+        }
+        snapshot
+    }
+}
+pub(super) fn read_t3_db_snapshot(home: &Path, now: i64) -> T3Snapshot {
+    Readers::default().t3(home, now)
+}
+fn scan_t3(db: &Db, now_epoch: i64) -> T3Snapshot {
+    let mut snap = T3Snapshot::default();
+    // Q1: Authoritative active running Antigravity/Gemini runs.
+    // Never cap with ASC LIMIT before freshness filtering, or stale zombie rows
+    // can crowd out live runs. Exclude archived/deleted threads and runs
+    // superseded by a later finished ordinal in the same thread.
+    let mut newest_agy_running: Option<i64> = None;
+    let q1_ok = db.query(
             "SELECT r.provider, r.requested_at, r.payload_json \
              FROM orchestration_v2_projection_runs r \
              LEFT JOIN orchestration_v2_projection_threads t ON t.thread_id = r.thread_id \
@@ -234,8 +149,8 @@ pub(super) fn read_t3_db_snapshot(home: &Path, now_epoch: i64) -> T3Snapshot {
                      AND (n.completed_at IS NOT NULL OR n.status IN ('completed', 'failed', 'cancelled', 'interrupted')) \
                )",
             |stmt| {
-                let req_s = sqlite_col_str(api, stmt, 1).unwrap_or_default();
-                let payload_s = sqlite_col_str(api, stmt, 2).unwrap_or_default();
+                let req_s = stmt.text(1).unwrap_or_default();
+                let payload_s = stmt.text(2).unwrap_or_default();
                 let Some(start_ep) = extract_run_started_epoch(&payload_s, &req_s) else {
                     return;
                 };
@@ -258,71 +173,62 @@ pub(super) fn read_t3_db_snapshot(home: &Path, now_epoch: i64) -> T3Snapshot {
             },
         );
 
-        // Timestamp strings can include offsets or be malformed. Stream candidates
-        // without a text sort or LIMIT. Retain only the winner and decode its model once.
-        let mut latest_done = None;
-        let mut latest_payload = None;
-        let q2_ok = sqlite_query(
-            api,
-            db,
-            "SELECT r.completed_at, r.status, r.payload_json
+    // Timestamp strings can include offsets or be malformed. Stream candidates
+    // without a text sort or LIMIT. Retain only the winner and decode its model once.
+    let mut latest_done = None;
+    let mut latest_payload = None;
+    let q2_ok = db.query(
+        "SELECT r.completed_at, r.status, r.payload_json
              FROM orchestration_v2_projection_runs r
              LEFT JOIN orchestration_v2_projection_threads t ON t.thread_id = r.thread_id
              WHERE (r.provider LIKE 'antigravity%' OR r.provider LIKE 'gemini%')
                AND r.status NOT IN ('running', 'inProgress')
                AND r.completed_at IS NOT NULL
                AND t.archived_at IS NULL AND t.deleted_at IS NULL",
-            |stmt| {
-                let Some(done) = sqlite_col_str(api, stmt, 0).and_then(|s| parse_utc_instant(&s))
-                else {
-                    return;
-                };
-                if done.0 > now_epoch + 120 || latest_done.is_some_and(|cur| done <= cur) {
-                    return;
-                }
-                latest_done = Some(done);
-                snap.agy_last_done_epoch = Some(done.0);
-                snap.agy_last_failed = sqlite_col_str(api, stmt, 1).as_deref() == Some("failed");
-                if snap.agy_running_cnt == 0 {
-                    latest_payload = sqlite_col_str(api, stmt, 2);
-                }
-            },
-        );
-        if snap.agy_running_cnt == 0 {
-            snap.agy_live_model = latest_payload.as_deref().and_then(extract_run_model);
-        }
+        |stmt| {
+            let Some(done) = stmt.text(0).and_then(|s| parse_utc_instant(&s)) else {
+                return;
+            };
+            if done.0 > now_epoch + 120 || latest_done.is_some_and(|cur| done <= cur) {
+                return;
+            }
+            latest_done = Some(done);
+            snap.agy_last_done_epoch = Some(done.0);
+            snap.agy_last_failed = stmt.text(1).as_deref() == Some("failed");
+            if snap.agy_running_cnt == 0 {
+                latest_payload = stmt.text(2);
+            }
+        },
+    );
+    if snap.agy_running_cnt == 0 {
+        snap.agy_live_model = latest_payload.as_deref().and_then(extract_run_model);
+    }
 
-        let mut latest_request = None;
-        let q3_ok = sqlite_query(
-            api,
-            db,
-            "SELECT kind, created_at
+    let mut latest_request = None;
+    let q3_ok = db.query(
+        "SELECT kind, created_at
              FROM orchestration_v2_projection_runtime_requests
              WHERE resolved_at IS NULL AND kind IS NOT NULL",
-            |stmt| {
-                let Some(created) =
-                    sqlite_col_str(api, stmt, 1).and_then(|s| parse_utc_instant(&s))
-                else {
-                    return;
-                };
-                if created.0 > now_epoch + 120
-                    || now_epoch - created.0 > 12 * 3600
-                    || latest_request.is_some_and(|cur| created <= cur)
-                {
-                    return;
-                }
-                latest_request = Some(created);
-                snap.pending_req_kind = sqlite_col_str(api, stmt, 0);
-                snap.pending_req_epoch = Some(created.0);
-            },
-        );
+        |stmt| {
+            let Some(created) = stmt.text(1).and_then(|s| parse_utc_instant(&s)) else {
+                return;
+            };
+            if created.0 > now_epoch + 120
+                || now_epoch - created.0 > 12 * 3600
+                || latest_request.is_some_and(|cur| created <= cur)
+            {
+                return;
+            }
+            latest_request = Some(created);
+            snap.pending_req_kind = stmt.text(0);
+            snap.pending_req_epoch = Some(created.0);
+        },
+    );
 
-        // T3 owns the lifecycle of these runs, including failures before a
-        // provider turn is created. Only the latest run in each thread counts.
-        let mut codex = CodexTurns::default();
-        let codex_ok = sqlite_query(
-            api,
-            db,
+    // T3 owns the lifecycle of these runs, including failures before a
+    // provider turn is created. Only the latest run in each thread counts.
+    let mut codex = CodexTurns::default();
+    let codex_ok = db.query(
             "SELECT r.status, r.requested_at, r.completed_at,
                     json_extract(r.payload_json, '$.startedAt'),
                     json_extract(r.payload_json, '$.modelSelection.model')
@@ -336,11 +242,11 @@ pub(super) fn read_t3_db_snapshot(home: &Path, now_epoch: i64) -> T3Snapshot {
                AND json_extract(r.payload_json, '$.delegatedTaskId') IS NULL
              ORDER BY r.requested_at DESC",
             |stmt| {
-                let Some(status) = sqlite_col_str(api, stmt, 0) else {
+                let Some(status) = stmt.text(0) else {
                     return;
                 };
                 let epoch =
-                    |col| sqlite_col_str(api, stmt, col).and_then(|s| parse_iso8601_utc(&s));
+                    |col| stmt.text(col).and_then(|s| parse_iso8601_utc(&s));
                 let Some(start) = epoch(3).or_else(|| epoch(1)) else {
                     return;
                 };
@@ -349,15 +255,12 @@ pub(super) fn read_t3_db_snapshot(home: &Path, now_epoch: i64) -> T3Snapshot {
                     &status,
                     start,
                     epoch(2),
-                    sqlite_col_str(api, stmt, 4),
+                    stmt.text(4),
                 );
             },
         );
-        snap.codex = codex_ok.then_some(codex);
-        (api.close_v2)(db);
-        snap.valid = q1_ok && q2_ok && q3_ok;
-    }
-
+    snap.codex = codex_ok.then_some(codex);
+    snap.valid = q1_ok && q2_ok && q3_ok;
     snap
 }
 
@@ -465,45 +368,24 @@ impl CodexTurns {
 }
 
 pub(super) fn read_native_codex(home: &Path, now: i64) -> Option<NativeCodex> {
-    let dir = monolith_ai::codex(home);
-    let history = sqlite_uri_for_path(&dir.join("thread_history_1.sqlite"))?;
-    let state = sqlite_uri_for_path(&dir.join("state_5.sqlite"))?;
-    let attach = format!(
-        "ATTACH DATABASE '{}' AS desktop",
-        state.to_str().ok()?.replace('\'', "''")
-    );
-    let api = sqlite_api()?;
+    Readers::default().native(home, now)
+}
+fn scan_native(db: &Db, now: i64) -> Option<NativeCodex> {
     let mut result = NativeCodex::default();
-    unsafe {
-        let mut db = std::ptr::null_mut();
-        let rc = (api.open_v2)(
-            history.as_ptr(),
-            &mut db,
-            SQLITE_OPEN_READONLY | SQLITE_OPEN_URI | SQLITE_OPEN_NOMUTEX,
-            std::ptr::null(),
-        );
-        if db.is_null() {
-            return None;
-        }
-        (api.busy_timeout)(db, 100);
-        let ok = rc == SQLITE_OK
-            && sqlite_query(api, db, &attach, |_| {})
-            && sqlite_query(api, db, NATIVE_TURNS, |row| {
-                let Some(status) = sqlite_col_str(api, row, 0) else {
-                    return;
-                };
-                let Some(start) = sqlite_col_str(api, row, 1).and_then(|v| v.parse().ok()) else {
-                    return;
-                };
-                let end = sqlite_col_str(api, row, 2).and_then(|v| v.parse().ok());
-                let source = if sqlite_col_str(api, row, 4).as_deref() == Some("T3 Code") {
-                    &mut result.t3_fallback
-                } else {
-                    &mut result.standalone
-                };
-                source.observe(now, &status, start, end, sqlite_col_str(api, row, 3));
-            });
-        (api.close_v2)(db);
-        ok.then_some(result)
-    }
+    let ok = db.query(NATIVE_TURNS, |row| {
+        let Some(status) = row.text(0) else {
+            return;
+        };
+        let Some(start) = row.text(1).and_then(|v| v.parse().ok()) else {
+            return;
+        };
+        let end = row.text(2).and_then(|v| v.parse().ok());
+        let source = if row.text(4).as_deref() == Some("T3 Code") {
+            &mut result.t3_fallback
+        } else {
+            &mut result.standalone
+        };
+        source.observe(now, &status, start, end, row.text(3));
+    });
+    ok.then_some(result)
 }

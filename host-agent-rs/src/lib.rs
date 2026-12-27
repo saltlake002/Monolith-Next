@@ -264,6 +264,12 @@ pub fn scheduled_agent() -> bool {
         && studio_window::check_autostart_enabled()
 }
 
+/// Share the sampler's game directories and launcher exclusions with the
+/// desktop. Only the desktop applies Windows Game Bar and user overrides.
+pub fn tracked_game(path: &str) -> bool {
+    etw_fps::is_tracked_game_exe_path(path, &preferences::AgentPrefs::load().game_dirs)
+}
+
 pub fn elevated() -> bool {
     sys_info::is_elevated()
 }
@@ -368,6 +374,17 @@ pub fn run() {
     let explicit_port = cfg.port.clone();
     let sample_interval = Duration::from_secs_f64(1.0 / cfg.hz);
     let worker = thread::spawn(move || {
+        // A panic in this worker must not leave a live tray with a dead Agent.
+        struct CloseOnPanic(Arc<AtomicBool>);
+        impl Drop for CloseOnPanic {
+            fn drop(&mut self) {
+                if thread::panicking() {
+                    self.0.store(true, Ordering::Release);
+                    tray::request_tray_quit();
+                }
+            }
+        }
+        let _guard = CloseOnPanic(worker_stop.clone());
         // An auto-started companion follows its own desktop, never an existing standalone Agent.
         use windows_sys::Win32::System::Threading::{
             OpenProcess, WaitForSingleObject, PROCESS_SYNCHRONIZE,
@@ -610,7 +627,10 @@ pub fn run() {
                         e.power_resume(locked);
                     }
                     link.set_sleep(locked);
-                    link.rescan(false);
+                    // A pre-suspend serial handle can look open but no longer
+                    // receive data. Re-handshake and republish after resume.
+                    link.rescan(true);
+                    ai_monitor.request_resync();
                     next = Instant::now();
                 }
                 Ok(ControlCmd::SessionLocked(locked)) => {
@@ -659,12 +679,15 @@ pub fn run() {
     ui_threads::begin_shutdown();
     studio.quit();
     taskbar.quit();
-    let _ = worker.join();
+    let failed = worker.join().is_err();
     ui_threads::join();
     preferences::flush_on_exit();
 
     unsafe {
         CloseHandle(singleton_mutex);
+    }
+    if failed {
+        std::process::exit(101);
     }
 }
 

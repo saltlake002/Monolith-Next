@@ -116,12 +116,12 @@ fn create_mock_t3_db(home: &Path, sql_script: &str) {
         assert_eq!(rc, 0, "sqlite3_open_v2 failed");
 
         let schema = "
-            CREATE TABLE orchestration_v2_projection_threads (
+            CREATE TABLE IF NOT EXISTS orchestration_v2_projection_threads (
                 thread_id TEXT PRIMARY KEY,
                 archived_at TEXT,
                 deleted_at TEXT
             );
-            CREATE TABLE orchestration_v2_projection_runs (
+            CREATE TABLE IF NOT EXISTS orchestration_v2_projection_runs (
                 thread_id TEXT,
                 ordinal INTEGER,
                 provider TEXT,
@@ -130,7 +130,7 @@ fn create_mock_t3_db(home: &Path, sql_script: &str) {
                 completed_at TEXT,
                 payload_json TEXT
             );
-            CREATE TABLE orchestration_v2_projection_runtime_requests (
+            CREATE TABLE IF NOT EXISTS orchestration_v2_projection_runtime_requests (
                 kind TEXT,
                 created_at TEXT,
                 resolved_at TEXT
@@ -762,4 +762,26 @@ fn a_newer_account_cannot_inherit_another_accounts_weekly_limit() {
     std::fs::write(base.join("b.json"),r#"{"enabled":true,"driver":"codex","usageLimits":{"checkedAt":"2026-12-15T08:00:00Z","windows":[{"id":"primary","usedPercent":25}]}}"#).unwrap();
     let q = scan_quotas(&home.0, parse_iso8601_utc("2026-12-15T08:00:05Z").unwrap());
     assert_eq!((q[0].rem_pct, q[1].rem_pct), (75, -1));
+}
+
+#[test]
+fn cached_reader_sees_updates_and_releases_each_statement() {
+    let tmp = TempHome::new("reader #1%");
+    let now = parse_iso8601_utc("2026-12-15T08:00:00Z").unwrap();
+    let mut reader = Readers::default();
+    assert!(!reader.t3(&tmp.0, now).valid);
+    create_mock_t3_db(&tmp.0,"PRAGMA journal_mode=WAL;
+        INSERT INTO orchestration_v2_projection_threads VALUES ('one',NULL,NULL);
+        INSERT INTO orchestration_v2_projection_runs VALUES ('one',1,'codex','running','2026-12-15T07:59:50Z',NULL,'{}');");
+    assert_eq!(reader.t3(&tmp.0, now).codex.unwrap().running, 1);
+    create_mock_t3_db(&tmp.0,"UPDATE orchestration_v2_projection_runs SET status='completed', completed_at='2026-12-15T08:00:00Z';");
+    let next = reader.t3(&tmp.0, now).codex.unwrap();
+    assert_eq!(next.running, 0);
+    assert_eq!(next.last_result, Some(now));
+    let file = tmp.0.join(".t3/userdata/statev2.sqlite");
+    let db = monolith_ai::sqlite::Db::monitor(&file, 100).unwrap();
+    assert!(!db.query("DELETE FROM orchestration_v2_projection_runs", |_| {}));
+    let missing = tmp.0.join("missing.sqlite");
+    assert!(db.attach_desktop(&missing).is_none());
+    assert!(!missing.exists());
 }

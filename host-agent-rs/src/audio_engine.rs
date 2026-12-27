@@ -1058,7 +1058,16 @@ fn run_audio_thread(
                             .and_then(|op| media_result(op, &stop));
                         next_smtc_init = Instant::now() + Duration::from_secs(10);
                     }
-                    poll_smtc(&stop, &smtc).map(|m| m.playing).unwrap_or(false)
+                    // Idle scene detection only needs the transport bit. Never
+                    // block on title/artist metadata or fetch the timeline here.
+                    smtc.as_ref()
+                        .and_then(|mgr| mgr.GetCurrentSession().ok())
+                        .and_then(|s| s.GetPlaybackInfo().ok())
+                        .and_then(|info| info.PlaybackStatus().ok())
+                        .is_some_and(|status| {
+                            status
+                                == GlobalSystemMediaTransportControlsSessionPlaybackStatus::Playing
+                        })
                 });
                 let mut st = state.lock().unwrap_or_else(|e| e.into_inner());
                 st.audio.playing = playing;
