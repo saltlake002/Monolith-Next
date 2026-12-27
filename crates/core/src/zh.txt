@@ -594,3 +594,4 @@ Full bar = 完整任务栏
 Control center = 控制中心
 Click the island = 点击灵动岛
 Windows keeps its taskbar and shortcuts = 保留 Windows 任务栏与原生快捷键
+Rest at the top centre to preview controls. Move away to close. = 鼠标在屏幕顶部中央停留可展开控制中心，移开后自动收起。

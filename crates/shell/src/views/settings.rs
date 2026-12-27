@@ -236,6 +236,12 @@ fn rows(l: &mut List, p: Page) {
             l.section(tr("Island"));
             l.pick(tr("Desktop mode"), "", picks!(cfg.bar.island,bar.island; tr("Island") => true, tr("Full bar") => false));
             l.toggle(tr("On every screen"), "", cfg.bar.all_screens, |c| c.bar.all_screens ^= true);
+            l.pick(
+                tr("Hide by itself"),
+                tr("Touch the edge of the screen to bring it back"),
+                picks!(cfg.bar.hide, bar.hide; tr("Never") => Hide::Never, tr("When in the way") => Hide::Covered, tr("Always") => Hide::Always),
+            );
+            l.note(tr("Rest at the top centre to preview controls. Move away to close."));
             l.button(tr("Control center"), if st.control_key { "Ctrl + Alt + Space" } else { tr("Click the island") }, tr("Open"), Act::Open(What::Control));
             l.section(tr("Windows keeps its taskbar and shortcuts"));
         }

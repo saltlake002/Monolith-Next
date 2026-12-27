@@ -56,6 +56,7 @@ pub enum Tick {
     /// What is being dragged hangs straight again.
     Level,
     Reveal,
+    IslandEdge,
     /// Is the window on the pointer still wanted there?
     Haul,
     /// Icons of what is being started hop again.
@@ -247,6 +248,7 @@ pub struct App {
     reached: Vec<isize>,
     /// The screen where the pointer called the bar back.
     pub revealed: Option<isize>,
+    edge_since: Option<(isize, Instant)>,
     pub game: bool,
     start_handoff: StartHandoff,
     visible: bool,
@@ -353,6 +355,7 @@ impl App {
             covered: vec![],
             reached: vec![],
             revealed: None,
+            edge_since: None,
             game: false,
             start_handoff: StartHandoff::default(),
             visible: true,
@@ -532,6 +535,12 @@ impl App {
             Some(What::Widget(i)) => Some(*i),
             _ => None,
         };
+        if self.st.cfg.bar.island && self.visible && !self.game && !self.run.hands_off && self.screens.iter().any(|s| !self.covered.contains(&s.m.id)) {
+            self.after(Tick::IslandEdge, 70);
+        } else {
+            self.edge_since = None;
+            self.cancel(Tick::IslandEdge);
+        }
         let measured = |i: &Island| matches!(i, Island::Ai | Island::Memory | Island::Cpu | Island::Disk | Island::Network);
         let control = matches!(self.panel(), Some(What::Settings(Page::Display) | What::Control));
         if control && !self.waiting(Tick::Device) {
@@ -693,6 +702,7 @@ impl App {
                     self.close(false);
                 }
             }
+            Tick::IslandEdge => self.island_edge(),
             Tick::Reveal => {
                 if let Some(s) = self.screens.iter().find(|s| s.side != Side::Here && !self.covered.contains(&s.m.id) && self.at_edge(s)) {
                     self.revealed = Some(s.m.id);
@@ -1400,7 +1410,7 @@ impl App {
     /// Keep maximised windows off the bar, or keep an eye on whether they reach it.
     fn reserve(&mut self) {
         let c = &self.st.cfg;
-        wins::FOLLOW.store(!c.bar.island && c.bar.hide == Hide::Covered, Relaxed);
+        wins::FOLLOW.store(c.bar.hide == Hide::Covered, Relaxed);
         let on = !c.bar.island && c.bar.reserve_space && c.bar.hide == Hide::Never && c.general.replace_taskbar && !self.run.trial;
         for s in &mut self.screens {
             s.reserve(&self.st, on);
@@ -1534,7 +1544,7 @@ impl App {
         self.reached.clear();
         for s in &self.screens {
             let reaches = |w: &wins::Win| !w.minimized && wins::reaches(w.hwnd, s.m.id, s.area(&self.st));
-            if !self.st.cfg.bar.island && self.st.cfg.bar.hide == Hide::Covered && self.st.wins.iter().any(reaches) {
+            if self.st.cfg.bar.hide == Hide::Covered && self.st.wins.iter().any(reaches) {
                 self.reached.push(s.m.id);
             }
             // What is in front on that screen decides, not only what has the keyboard.
@@ -1575,6 +1585,9 @@ impl App {
                 self.after(Tick::Look, 400);
             }
         }
+        if self.soft && self.panel() == Some(&What::Control) && covered.contains(&self.st.monitor) {
+            self.close(false);
+        }
         // Never consume the control shortcut or activate an invisible panel over a full-screen app.
         if self.st.cfg.bar.island && !self.run.trial && self.covered.is_empty() != covered.is_empty() {
             self.st.control_key = win::control_hotkey(self.host, covered.is_empty());
@@ -1589,7 +1602,7 @@ impl App {
             let full = self.covered.contains(&id);
             self.screens[n].keep_off(&self.st, full);
             let s = &self.screens[n];
-            let away = full || !self.st.cfg.bar.island && (self.st.cfg.bar.hide == Hide::Always || self.reached.contains(&id));
+            let away = full || self.st.cfg.bar.hide == Hide::Always || self.reached.contains(&id);
             // It does not leave from under the pointer, except for something that is full screen.
             if away && !full && s.side == Side::Here && self.revealed.is_none() && self.near(s) {
                 self.revealed = Some(id);
@@ -1650,6 +1663,67 @@ impl App {
     fn along(&self, s: &Overlay) -> Option<f32> {
         let (x, y) = self.pointer();
         (util::monitor_at(x, y) == s.m.id).then(|| s.point(x - s.m.x, 0).0)
+    }
+    // Observe the pointer instead of covering the title bar with an input window.
+    // Crossing the top calls back a hidden pill. A deliberate dwell over its centre
+    // previews the controls without activating Monolith or taking keyboard focus.
+    fn island_edge(&mut self) {
+        use windows::Win32::UI::Input::KeyboardAndMouse::VK_LBUTTON;
+        if !self.st.cfg.bar.island || !self.visible || self.game || self.run.hands_off {
+            return;
+        }
+        self.after(Tick::IslandEdge, 70);
+        let now = Instant::now();
+        for s in &self.screens {
+            if s.side.shows(Island::Pill) && !self.covered.contains(&s.m.id) {
+                if let Some(p) = s.surface(Slot::Bar(Island::Pill)).filter(|p| matches!(p.what, What::Island(Island::Pill) | What::Control)) {
+                    let _ = p.glass.refract(now, (s.m.x, s.m.y));
+                }
+            }
+        }
+        if !matches!(self.grab, crate::input::Grab::None) || self.shown.menu.is_some() || win::held(VK_LBUTTON) {
+            self.edge_since = None;
+            return;
+        }
+        let (x, y) = self.pointer();
+        let monitor = util::monitor_at(x, y);
+        let screen = self.screens.iter().find(|s| s.m.id == monitor && !self.covered.contains(&monitor));
+        let target = screen.and_then(|s| Some((s.m.id, s.side, s.point(x - s.m.x, y - s.m.y), s.island(Island::Pill)?)));
+        if self.panel().is_some() {
+            self.edge_since = None;
+            if self.soft && self.panel() == Some(&What::Control) {
+                let near = target.is_some_and(|(id, _, (x, y), r)| id == self.st.monitor && x >= r.x - 6. && x <= r.right() + 6. && y >= 0. && y <= r.bottom() + 8.);
+                if near {
+                    self.cancel(Tick::Unhover);
+                } else {
+                    self.after(Tick::Unhover, 240);
+                }
+            }
+            return;
+        }
+        let Some((id, side, (x, y), r)) = target.filter(|(_, _, (_, y), _)| (0.0..=6.0).contains(y)) else {
+            self.edge_since = None;
+            return;
+        };
+        if side != Side::Here {
+            self.revealed = Some(id);
+            self.look_around();
+        }
+        if (x - r.cx()).abs() > r.w / 2. + 12. || y > 5. || self.covered.contains(&id) {
+            self.edge_since = None;
+            return;
+        }
+        let since = match self.edge_since {
+            Some((m, since)) if m == id => since,
+            _ => {
+                self.edge_since = Some((id, Instant::now()));
+                return;
+            }
+        };
+        if since.elapsed() >= Duration::from_millis(190) {
+            self.edge_since = None;
+            self.open_soft(What::Control, id, r);
+        }
     }
     pub fn at_edge(&self, s: &Overlay) -> bool {
         self.depth(s).is_some_and(|d| (d as f32) <= (6.0 * s.scale).max(4.0))

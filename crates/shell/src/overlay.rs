@@ -291,6 +291,11 @@ impl Overlay {
         let (m, h) = (&self.m, ((layout::STRIP + 4.0 - layout::MARGIN) * self.scale).round() as i32);
         match st.cfg.bar.position() {
             Edge::Bottom => (m.x, m.y + m.h - h, m.x + m.w, m.y + m.h),
+            Edge::Top if st.cfg.bar.island => {
+                let center = m.x + m.w / 2;
+                let half = (144. * self.scale) as i32;
+                (center - half, m.y, center + half, m.y + h)
+            }
             Edge::Top => (m.x, m.y, m.x + m.w, m.y + h),
         }
     }
@@ -695,6 +700,9 @@ impl Overlay {
         }
         let time = self.carry(st, motion, from, |i| Some(side.shows(i)).filter(|on| *on != was.shows(i)));
         if side == Side::Gone {
+            if let Some(s) = self.surface(Slot::Bar(Island::Pill)) {
+                s.glass.clear_refraction();
+            }
             // Gone from the screen altogether, so the system can hand it to the video or the game.
             self.hide_at = Some(Instant::now() + time + Duration::from_millis(60));
             if !self.kept_off {

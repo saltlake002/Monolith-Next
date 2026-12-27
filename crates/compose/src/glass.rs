@@ -41,6 +41,7 @@ pub struct GlassStyle {
     pub backdrop: Backdrop,
     pub shadow: CompositionNineGridBrush,
     pub shadow_reach: f32,
+    scale: f32,
 }
 
 impl GlassStyle {
@@ -55,7 +56,7 @@ impl GlassStyle {
         let nine = gfx.compositor.CreateNineGridBrush()?;
         nine.SetInsets(inset)?;
         nine.SetSource(layer.brush())?;
-        Ok(GlassStyle { backdrop, shadow: nine, shadow_reach: reach })
+        Ok(GlassStyle { backdrop, shadow: nine, shadow_reach: reach, scale })
     }
 }
 
@@ -94,6 +95,10 @@ pub struct Glass {
     tint: SpriteVisual,
     sheen: SpriteVisual,
     reflection: SpriteVisual,
+    lens: SpriteVisual,
+    rays: RefCell<Option<crate::optics::Refraction>>,
+    material: Cell<Option<(f32, bool)>>,
+    profile: Cell<Option<(f32, f32, f32)>>,
     light: RefCell<Option<CompositionRadialGradientBrush>>,
     shadow: SpriteVisual,
     rim: ShapeVisual,
@@ -144,7 +149,8 @@ impl Glass {
         let (backdrop, tint) = (c.CreateSpriteVisual()?, c.CreateSpriteVisual()?);
         let sheen = c.CreateSpriteVisual()?;
         let reflection = c.CreateSpriteVisual()?;
-        for v in [&backdrop, &tint, &sheen, &reflection] {
+        let lens = c.CreateSpriteVisual()?;
+        for v in [&backdrop, &tint, &lens, &sheen, &reflection] {
             v.StartAnimation(h!("Offset"), &pos3)?;
             v.StartAnimation(h!("Size"), &size)?;
             body.Children()?.InsertAtTop(v)?;
@@ -186,6 +192,10 @@ impl Glass {
             tint,
             sheen,
             reflection,
+            lens,
+            rays: RefCell::new(None),
+            material: Cell::new(None),
+            profile: Cell::new(None),
             light: RefCell::new(None),
             shadow,
             rim,
@@ -278,24 +288,32 @@ impl Glass {
         let outline = self.rim.Shapes()?.GetAt(0)?.cast::<CompositionSpriteShape>()?;
         let bevel = self.rim.Shapes()?.GetAt(1)?.cast::<CompositionSpriteShape>()?;
         let clear = crystal && !matches!(s.backdrop, Backdrop::Solid);
+        self.profile.set(None);
+        self.rays.replace(None);
+        self.material.set(clear.then_some((s.scale, matches!(s.backdrop, Backdrop::Live))));
+        self.lens.SetIsVisible(clear)?;
+        self.lens.Children()?.RemoveAll()?;
+        self.backdrop.SetOpacity(1.)?;
+        self.tint.SetOpacity(1.)?;
         self.sheen.SetIsVisible(clear)?;
         self.reflection.SetIsVisible(clear)?;
         self.light.replace(None);
         if clear {
             let white = Color::WHITE;
+            self.rebuild_lens(self.target())?;
             let ice = rgb(0xdaf4ff);
             let (a, b) = p.tint;
             let base = if p.dark { rgb(0x101823) } else { rgb(0xeff8ff) };
             let body = |tone: Color, factor: f32| tone.mix(base, 0.55).alpha(tone.a * factor);
-            self.tint.SetBrush(&gradient(0.0, &[(0., body(a, 0.84)), (0.45, body(a, 0.78)), (1., body(b, 0.84))])?)?;
+            self.tint.SetBrush(&gradient(0.0, &[(0., body(a, 0.73)), (0.45, body(a, 0.68)), (1., body(b, 0.76))])?)?;
             // Specular highlights arrive from the upper left and return at the lower right.
             self.sheen.SetBrush(&gradient(1., &[(0., white.alpha(0.15)), (0.24, ice.alpha(0.032)), (0.52, ice.alpha(0.0)), (0.81, white.alpha(0.018)), (1., ice.alpha(0.115))])?)?;
             outline.SetStrokeBrush(&gradient(
                 1.,
-                &[(0., white.alpha(0.9)), (0.13, white.alpha(0.42)), (0.32, ice.alpha(0.14)), (0.48, ice.alpha(0.055)), (0.76, white.alpha(0.135)), (1., white.alpha(0.79))],
+                &[(0., white.alpha(0.52)), (0.13, white.alpha(0.23)), (0.32, ice.alpha(0.08)), (0.48, ice.alpha(0.025)), (0.76, white.alpha(0.08)), (1., white.alpha(0.45))],
             )?)?;
             // Move the reflection independently of the backdrop and the text. There
-            // is no screen capture or CPU redraw when the pointer crosses the glass.
+            // is no need to redraw the text when the pointer crosses the glass.
             if let Ok(light) = c.CreateRadialGradientBrush() {
                 light.SetEllipseRadius(Vector2 { X: 0.67, Y: 0.76 })?;
                 for (at, color) in [(0., rgb(0xc1edff).alpha(0.13)), (0.58, rgb(0x93c9ff).alpha(0.04)), (1., ice.alpha(0.))] {
@@ -359,9 +377,54 @@ impl Glass {
         self.move_to(shape, None)
     }
 
+    fn rebuild_lens(&self, s: Shape) -> Result<()> {
+        let Some((scale, _)) = self.material.get() else { return Ok(()) };
+        let (w, h, r) = (s.rect.w, s.rect.h, s.radius);
+        if w < 2. || h < 2. || self.profile.get() == Some((w, h, r)) {
+            return Ok(());
+        }
+        self.profile.set(Some((w, h, r)));
+        let small = h < 65. * scale;
+        self.backdrop.SetOpacity(if small { 0.81 } else { 0.966 })?;
+        self.tint.SetOpacity(if small { 0.87 } else { 1. })?;
+        self.rays.replace(None);
+        crate::optics::prepare(&self.gfx, &self.lens, r, scale)
+    }
+
+    pub fn clear_refraction(&self) {
+        if let Some(rays) = self.rays.take() {
+            rays.detach(&self.lens);
+        }
+    }
+
+    pub fn refract(&self, now: Instant, origin: (i32, i32)) -> Result<()> {
+        let Some((k, true)) = self.material.get() else { return Ok(()) };
+        if !self.settled(now) || !self.visible() {
+            return Ok(());
+        }
+        let shape = self.target();
+        let r = shape.rect;
+        if r.y < 2. || r.x < 20. * k || r.w * r.h > 2_000_000. {
+            return Ok(());
+        }
+        let mut rays = self.rays.borrow_mut();
+        if rays.is_none() {
+            *rays = Some(crate::optics::Refraction::new(&self.gfx, &self.lens, shape, k)?);
+        }
+        if let Some(sample) = rays.as_mut() {
+            if let Err(e) = sample.update(now, origin.0 + r.x.round() as i32, origin.1 + (r.y + self.lifted.get()).round() as i32) {
+                drop(rays);
+                self.clear_refraction();
+                return Err(e);
+            }
+        }
+        Ok(())
+    }
+
     /// Head for a shape. `None` jumps there.
     pub fn move_to(&self, s: Shape, spring: Option<Spring>) -> Result<()> {
         let now = Instant::now();
+        self.rebuild_lens(s)?;
         let target = self.numbers(s);
         let mut vals = self.values.borrow_mut();
         for (i, a) in vals.iter_mut().enumerate() {
