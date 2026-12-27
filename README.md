@@ -68,6 +68,8 @@ python tools/check_ui_frames.py
 
 ESP-IDF 6.1.1 构建输出位于 firmware/build。本机 QEMU 位于 D:\Tool\qemu。上述命令不会刷写硬件。
 
+见 [第二阶段实施与离线验收](docs/phase2-results.md) 了解界面改动、画廊上传和候选版本验证结果。
+
 见 [第一阶段实测与复测方法](docs/phase1.md) 了解开销、故障恢复和验证边界。
 
 见 [架构与取舍](docs/architecture.md) 了解来源、数据边界和实机验收项目。
