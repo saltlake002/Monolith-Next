@@ -3,7 +3,7 @@ use super::*;
 impl StudioRenderer {
     pub(super) fn draw_tab_appearance(
         &self,
-        rt: &ID2D1HwndRenderTarget,
+        rt: &ID2D1RenderTarget,
         b: &ID2D1SolidColorBrush,
         rt_state: &StudioView<'_>,
         st: &SharedState,

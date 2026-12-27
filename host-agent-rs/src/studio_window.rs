@@ -26,10 +26,11 @@ use windows::Win32::Graphics::Direct2D::Common::{
     D2D_SIZE_U,
 };
 use windows::Win32::Graphics::Direct2D::{
-    ID2D1Factory, ID2D1HwndRenderTarget, ID2D1SolidColorBrush, D2D1_ANTIALIAS_MODE_PER_PRIMITIVE,
-    D2D1_DRAW_TEXT_OPTIONS_CLIP, D2D1_HWND_RENDER_TARGET_PROPERTIES,
-    D2D1_PRESENT_OPTIONS_IMMEDIATELY, D2D1_RENDER_TARGET_PROPERTIES,
-    D2D1_RENDER_TARGET_TYPE_SOFTWARE, D2D1_TEXT_ANTIALIAS_MODE_GRAYSCALE,
+    ID2D1Factory, ID2D1HwndRenderTarget, ID2D1RenderTarget, ID2D1SolidColorBrush,
+    D2D1_ANTIALIAS_MODE_PER_PRIMITIVE, D2D1_DRAW_TEXT_OPTIONS_CLIP,
+    D2D1_HWND_RENDER_TARGET_PROPERTIES, D2D1_PRESENT_OPTIONS_IMMEDIATELY,
+    D2D1_RENDER_TARGET_PROPERTIES, D2D1_RENDER_TARGET_TYPE_SOFTWARE,
+    D2D1_TEXT_ANTIALIAS_MODE_GRAYSCALE,
 };
 use windows::Win32::Graphics::DirectWrite::{
     IDWriteFactory, IDWriteTextFormat, DWRITE_FONT_STRETCH_NORMAL, DWRITE_FONT_STYLE_NORMAL,
@@ -91,18 +92,66 @@ const fn hex_color(rgb: u32, a: f32) -> D2D1_COLOR_F {
 const COL_BG: D2D1_COLOR_F = hex_color(0x060607, 1.0);
 const COL_RAIL: D2D1_COLOR_F = hex_color(0x0B0B0D, 1.0);
 const COL_SURFACE: D2D1_COLOR_F = hex_color(0x0E0E11, 1.0);
-const COL_HOVER: D2D1_COLOR_F = hex_color(0x151519, 1.0);
+const COL_HOVER: D2D1_COLOR_F = hex_color(0x15161B, 1.0);
 const COL_ACTIVE: D2D1_COLOR_F = hex_color(0x131317, 1.0);
-const COL_RULE: D2D1_COLOR_F = hex_color(0x232328, 1.0);
+const COL_SELECTED: D2D1_COLOR_F = hex_color(0x1D1F26, 1.0);
+const COL_RULE: D2D1_COLOR_F = hex_color(0x23242A, 1.0);
 const COL_RULE_DIM: D2D1_COLOR_F = hex_color(0x18181C, 1.0);
 const COL_TRACK: D2D1_COLOR_F = hex_color(0x1D1D22, 1.0);
 const COL_WHITE: D2D1_COLOR_F = hex_color(0xF5F5F3, 1.0);
 const COL_SILVER: D2D1_COLOR_F = hex_color(0xA6A6A4, 1.0);
-const COL_MUTED: D2D1_COLOR_F = hex_color(0x68686C, 1.0);
-const COL_DIM: D2D1_COLOR_F = hex_color(0x424246, 1.0);
+const COL_MUTED: D2D1_COLOR_F = hex_color(0x6D6E74, 1.0);
+const COL_DIM: D2D1_COLOR_F = hex_color(0x46474D, 1.0);
 const COL_RED: D2D1_COLOR_F = hex_color(0xE52521, 1.0);
+const COL_DANGER_TEXT: D2D1_COLOR_F = hex_color(0xF87171, 1.0);
+const COL_DANGER_BORDER: D2D1_COLOR_F = hex_color(0x5F2121, 1.0);
+const COL_DANGER_BG: D2D1_COLOR_F = hex_color(0x2A1112, 1.0);
 const COL_GREEN: D2D1_COLOR_F = hex_color(0x22C55E, 1.0);
 const COL_AMBER: D2D1_COLOR_F = hex_color(0xF59E0B, 1.0);
+
+static MAINTENANCE_BUSY: AtomicBool = AtomicBool::new(false);
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum ButtonKind {
+    Normal,
+    Primary,
+    Selected,
+    Danger { armed: bool },
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum DangerConfirm {
+    ReplaceSlot(u8),
+    DeleteSlot(u8),
+    ClearGallery,
+}
+
+#[derive(Clone, Copy)]
+struct PendingGalleryAction {
+    action: DangerConfirm,
+    connection: u64,
+    manifest: (u16, bool),
+    since: Instant,
+}
+
+impl PendingGalleryAction {
+    fn matches(&self, st: &SharedState) -> bool {
+        self.since.elapsed() <= DANGER_CONFIRM_TTL
+            && st.connected_port.is_some()
+            && self.connection == st.connection
+            && Some(self.manifest) == st.gallery_manifest
+    }
+}
+
+fn occupied(manifest: (u16, bool), slot: u8) -> bool {
+    if slot == monolith_core::wire::GALLERY_CLIP_SLOT as u8 {
+        manifest.1
+    } else {
+        slot < 10 && manifest.0 & (1 << slot) != 0
+    }
+}
+
+const DANGER_CONFIRM_TTL: Duration = Duration::from_secs(4);
 
 #[derive(Clone, Copy)]
 enum Align {
@@ -168,6 +217,7 @@ pub(super) struct PageMeta {
     pub(super) page: StudioPage,
     pub(super) num: &'static str,
     pub(super) title: &'static str,
+    pub(super) en_code: &'static str,
     pub(super) subtitle: &'static str,
     pub(super) vk: u32,
     pub(super) needs_inventory: bool,
@@ -180,8 +230,9 @@ impl StudioPage {
         PageMeta {
             page: StudioPage::Overview,
             num: "01",
-            title: "OVERVIEW",
-            subtitle: "概览 · 实机画面",
+            title: "概览",
+            en_code: "OVERVIEW",
+            subtitle: "设备连接与实机画面",
             vk: 0x31,
             needs_inventory: false,
             needs_preview: true,
@@ -190,8 +241,9 @@ impl StudioPage {
         PageMeta {
             page: StudioPage::Display,
             num: "02",
-            title: "DISPLAY",
-            subtitle: "显示 · 主题 · 预警",
+            title: "显示",
+            en_code: "DISPLAY",
+            subtitle: "表盘 · 主题 · 亮度与预警",
             vk: 0x32,
             needs_inventory: false,
             needs_preview: false,
@@ -200,8 +252,9 @@ impl StudioPage {
         PageMeta {
             page: StudioPage::Monitor,
             num: "03",
-            title: "MONITOR",
-            subtitle: "监控 · 传感器 · 链路",
+            title: "监控",
+            en_code: "MONITOR",
+            subtitle: "传感器 · 串口与性能诊断",
             vk: 0x33,
             needs_inventory: true,
             needs_preview: false,
@@ -210,8 +263,9 @@ impl StudioPage {
         PageMeta {
             page: StudioPage::Audio,
             num: "04",
-            title: "AUDIO",
-            subtitle: "音乐 · 频谱 · 音量",
+            title: "音乐",
+            en_code: "AUDIO",
+            subtitle: "播放状态 · 频谱与音量",
             vk: 0x34,
             needs_inventory: false,
             needs_preview: false,
@@ -220,8 +274,9 @@ impl StudioPage {
         PageMeta {
             page: StudioPage::Gallery,
             num: "05",
-            title: "GALLERY",
-            subtitle: "画廊 · 素材管理",
+            title: "画廊",
+            en_code: "GALLERY",
+            subtitle: "选素材 · 选槽位 · 上传与清理",
             vk: 0x35,
             needs_inventory: false,
             needs_preview: false,
@@ -230,8 +285,9 @@ impl StudioPage {
         PageMeta {
             page: StudioPage::AiHub,
             num: "06",
-            title: "AI HUB",
-            subtitle: "会话 · 配额 · 用量",
+            title: "AI",
+            en_code: "AI HUB",
+            subtitle: "活动会话 · 配额与用量",
             vk: 0x36,
             needs_inventory: false,
             needs_preview: false,
@@ -240,8 +296,9 @@ impl StudioPage {
         PageMeta {
             page: StudioPage::Automation,
             num: "07",
-            title: "AUTOMATION",
-            subtitle: "自动场景 · 空闲时间",
+            title: "自动场景",
+            en_code: "AUTOMATION",
+            subtitle: "场景调度与空闲延时",
             vk: 0x37,
             needs_inventory: false,
             needs_preview: false,
@@ -250,8 +307,9 @@ impl StudioPage {
         PageMeta {
             page: StudioPage::Taskbar,
             num: "08",
-            title: "TASKBAR",
-            subtitle: "任务栏 · 像素条",
+            title: "任务栏",
+            en_code: "TASKBAR",
+            subtitle: "桌面像素条与全屏策略",
             vk: 0x38,
             needs_inventory: false,
             needs_preview: false,
@@ -260,8 +318,9 @@ impl StudioPage {
         PageMeta {
             page: StudioPage::Maintenance,
             num: "09",
-            title: "MAINTENANCE",
-            subtitle: "维护 · 固件 · 自启",
+            title: "维护",
+            en_code: "MAINTENANCE",
+            subtitle: "固件备份 · 刷写与开机任务",
             vk: 0x39,
             needs_inventory: true,
             needs_preview: false,
@@ -307,20 +366,41 @@ const TOGGLE_DEMO: RectF = RectF::new(780.0, 646.0, 150.0, 28.0);
 // Tab 1 (DEVICE & LINK) geometry
 const BTN_RESCAN_USB: RectF = RectF::new(636.0, 356.0, 294.0, 38.0);
 const BTN_ELEVATE_ADMIN: RectF = RectF::new(636.0, 404.0, 294.0, 38.0);
-const BTN_UPLOAD_POSTER: RectF = RectF::new(606.0, 466.0, 182.0, 30.0);
-const BTN_CLEAR_GALLERY: RectF = RectF::new(796.0, 466.0, 134.0, 30.0);
 
-// Tab 2 (FIRMWARE LAB) geometry
+// Tab 2 (FIRMWARE LAB) geometry — separated safe vs destructive zones
 const BTN_REFRESH_PORTS: RectF = RectF::new(798.0, 94.0, 132.0, 34.0);
 fn port_pill_rect(i: usize) -> RectF {
     RectF::new(240.0 + (i as f32) * 110.0, 94.0, 102.0, 34.0)
 }
-const BTN_BACKUP_FLASH: RectF = RectF::new(240.0, 240.0, 336.0, 42.0);
-const BTN_RESTORE_FLASH: RectF = RectF::new(594.0, 240.0, 336.0, 42.0);
+const BTN_BACKUP_FLASH: RectF = RectF::new(240.0, 240.0, 324.0, 42.0);
+const BTN_RESTORE_FLASH: RectF = RectF::new(606.0, 240.0, 324.0, 42.0);
 const BTN_FLASH_MONOLITH: RectF = RectF::new(240.0, 384.0, 690.0, 44.0);
-const BTN_UPDATE_INSTALL: RectF = RectF::new(240.0, 544.0, 222.0, 40.0);
-const BTN_AUTOSTART_ON: RectF = RectF::new(474.0, 544.0, 222.0, 40.0);
-const BTN_AUTOSTART_OFF: RectF = RectF::new(708.0, 544.0, 222.0, 40.0);
+const BTN_UPDATE_INSTALL: RectF = RectF::new(240.0, 544.0, 224.0, 40.0);
+const BTN_AUTOSTART_ON: RectF = RectF::new(476.0, 544.0, 204.0, 40.0);
+const BTN_AUTOSTART_OFF: RectF = RectF::new(718.0, 544.0, 212.0, 40.0);
+
+pub(super) fn mode_cn(mode: u8) -> &'static str {
+    match mode {
+        0 => "监控 (MON)",
+        1 => "音乐 (AUD)",
+        2 => "画廊 (GAL)",
+        3 => "AI",
+        4 => "用量 (TKN)",
+        _ => "—",
+    }
+}
+
+pub(super) fn shorten_middle(s: &str, max_chars: usize) -> String {
+    let count = s.chars().count();
+    if count <= max_chars || max_chars < 12 {
+        return s.to_string();
+    }
+    let head = (max_chars - 3) / 2;
+    let tail = max_chars - 3 - head;
+    let prefix: String = s.chars().take(head).collect();
+    let suffix: String = s.chars().skip(count - tail).collect();
+    format!("{prefix}...{suffix}")
+}
 
 #[derive(Clone)]
 pub struct StudioHandle {
@@ -544,7 +624,7 @@ impl StudioRenderer {
 
     fn fill_rect(
         &self,
-        rt: &ID2D1HwndRenderTarget,
+        rt: &ID2D1RenderTarget,
         b: &ID2D1SolidColorBrush,
         r: RectF,
         c: D2D1_COLOR_F,
@@ -557,7 +637,7 @@ impl StudioRenderer {
 
     fn stroke_rect(
         &self,
-        rt: &ID2D1HwndRenderTarget,
+        rt: &ID2D1RenderTarget,
         b: &ID2D1SolidColorBrush,
         r: RectF,
         c: D2D1_COLOR_F,
@@ -571,7 +651,7 @@ impl StudioRenderer {
 
     fn line(
         &self,
-        rt: &ID2D1HwndRenderTarget,
+        rt: &ID2D1RenderTarget,
         b: &ID2D1SolidColorBrush,
         x1: f32,
         y1: f32,
@@ -594,7 +674,7 @@ impl StudioRenderer {
 
     fn text(
         &self,
-        rt: &ID2D1HwndRenderTarget,
+        rt: &ID2D1RenderTarget,
         b: &ID2D1SolidColorBrush,
         fmt: &IDWriteTextFormat,
         s: &str,
@@ -642,10 +722,6 @@ impl StudioRenderer {
         let Some(rt) = self.rt.clone() else { return };
         let Some(b) = self.brush.clone() else { return };
 
-        let accent = hex_color(st.accent_rgb, 1.0);
-        let accent_soft = hex_color(st.accent_rgb, 0.09);
-        let hover = rt_state.hover;
-
         unsafe {
             rt.BeginDraw();
             let dip = rt.GetSize();
@@ -662,11 +738,31 @@ impl StudioRenderer {
             rt.Clear(Some(&COL_BG));
         }
 
+        self.paint_target(&rt, &b, rt_state, st);
+
+        unsafe {
+            if rt.EndDraw(None, None).is_err() {
+                self.discard_target();
+            }
+        }
+    }
+
+    fn paint_target(
+        &self,
+        rt: &ID2D1RenderTarget,
+        b: &ID2D1SolidColorBrush,
+        rt_state: &StudioView<'_>,
+        st: &SharedState,
+    ) {
+        let accent = hex_color(st.accent_rgb, 1.0);
+        let accent_soft = hex_color(st.accent_rgb, 0.09);
+        let hover = rt_state.hover;
+
         // Left rail + top bar background
-        self.fill_rect(&rt, &b, RectF::new(0.0, 0.0, RAIL_W, STUDIO_H), COL_RAIL);
+        self.fill_rect(rt, b, RectF::new(0.0, 0.0, RAIL_W, STUDIO_H), COL_RAIL);
         self.fill_rect(
-            &rt,
-            &b,
+            rt,
+            b,
             RectF::new(RAIL_W, 0.0, STUDIO_W - RAIL_W, TOP_H),
             COL_BG,
         );
@@ -706,26 +802,31 @@ impl StudioRenderer {
         );
 
         // Top status readout in draggable titlebar
+        let applied = st.display().applied;
         let (dot_col, link_txt) = match (&st.connected_port, st.reported) {
-            (Some(p), Some(actual)) => (
+            _ if st.demo_mode && st.connected_port.is_none() => {
+                (COL_AMBER, "演示模式 · USB 未连接".to_string())
+            }
+            (Some(p), _) if st.demo_mode => (COL_AMBER, format!("演示模式 · {p}")),
+            (Some(p), Some(actual)) if applied => (
                 COL_GREEN,
                 format!(
-                    "USB · {p} · {}{}",
-                    monolith_core::SCENES[actual.mode as usize],
-                    if actual.dim { " · DIM" } else { "" }
+                    "已连接 · {p} · {}{}",
+                    mode_cn(actual.mode),
+                    if actual.dim { " · 降暗" } else { "" }
                 ),
             ),
-            (Some(p), None) => (COL_GREEN, format!("USB LINKED · {}", p)),
-            (None, _) => (accent, "DESKTOP MODE · USB STANDBY".to_string()),
+            (Some(p), _) => (COL_AMBER, format!("等待副屏确认 · {p}")),
+            (None, _) => (COL_AMBER, "USB 未连接 · 可编辑主机偏好".to_string()),
         };
-        self.fill_rect(&rt, &b, RectF::new(240.0, 21.0, 6.0, 6.0), dot_col);
+        self.fill_rect(rt, b, RectF::new(240.0, 21.0, 6.0, 6.0), dot_col);
         self.text(
-            &rt,
-            &b,
-            &self.fonts.mono_sm,
+            rt,
+            b,
+            &self.fonts.small,
             &link_txt,
-            RectF::new(254.0, 0.0, 270.0, TOP_H),
-            COL_SILVER,
+            RectF::new(254.0, 0.0, 286.0, TOP_H),
+            if dot_col.g > 0.7 { COL_SILVER } else { dot_col },
             Align::Left,
             true,
         );
@@ -786,50 +887,48 @@ impl StudioRenderer {
         self.line(&rt, &b, 930.0, 18.0, 942.0, 30.0, xc, 1.5);
         self.line(&rt, &b, 942.0, 18.0, 930.0, 30.0, xc, 1.5);
 
-        // Left navigation rail tabs
+        // Left navigation rail tabs — Chinese task name primary, number & English code secondary
         for meta in &StudioPage::ALL {
             let r = meta.page.rail_rect();
+            let card = RectF::new(8.0, r.y + 3.0, RAIL_W - 16.0, r.h - 6.0);
             let active = rt_state.page == meta.page;
             let hov = hover.map(|(x, y)| r.contains(x, y)).unwrap_or(false);
             if active {
-                self.fill_rect(&rt, &b, r, COL_ACTIVE);
-                self.fill_rect(&rt, &b, RectF::new(0.0, r.y, 3.0, r.h), accent);
+                self.fill_rect(rt, b, card, COL_SELECTED);
+                self.stroke_rect(rt, b, card, COL_RULE, 1.0);
+                self.fill_rect(rt, b, RectF::new(10.0, r.y + 15.0, 2.5, r.h - 30.0), accent);
             } else if hov {
-                self.fill_rect(&rt, &b, r, COL_HOVER);
+                self.fill_rect(rt, b, card, COL_HOVER);
             }
             self.text(
-                &rt,
-                &b,
-                &self.fonts.mono_sm,
-                meta.num,
-                RectF::new(20.0, r.y + 7.0, 26.0, 18.0),
-                if active { accent } else { COL_MUTED },
-                Align::Left,
-                true,
-            );
-            self.text(
-                &rt,
-                &b,
+                rt,
+                b,
                 &self.fonts.body_semi,
                 meta.title,
-                RectF::new(48.0, r.y + 5.0, 154.0, 22.0),
-                if active { COL_WHITE } else { COL_SILVER },
+                RectF::new(22.0, r.y + 6.0, 174.0, 20.0),
+                if active {
+                    COL_WHITE
+                } else if hov {
+                    COL_WHITE
+                } else {
+                    COL_SILVER
+                },
                 Align::Left,
                 true,
             );
             self.text(
-                &rt,
-                &b,
-                &self.fonts.small,
-                meta.subtitle,
-                RectF::new(48.0, r.y + 26.0, 154.0, 18.0),
-                COL_MUTED,
+                rt,
+                b,
+                &self.fonts.mono_sm,
+                &format!("{} · {}", meta.num, meta.en_code),
+                RectF::new(22.0, r.y + 27.0, 174.0, 16.0),
+                if active { COL_SILVER } else { COL_MUTED },
                 Align::Left,
                 true,
             );
             self.line(
-                &rt,
-                &b,
+                rt,
+                b,
                 16.0,
                 r.y + r.h,
                 RAIL_W - 16.0,
@@ -904,25 +1003,19 @@ impl StudioRenderer {
         // Main page content
         match rt_state.page {
             StudioPage::Display => {
-                self.draw_tab_appearance(&rt, &b, rt_state, st, accent, accent_soft)
+                self.draw_tab_appearance(rt, b, rt_state, st, accent, accent_soft)
             }
-            StudioPage::Monitor => self.draw_tab_device(&rt, &b, rt_state, st, accent, accent_soft),
+            StudioPage::Monitor => self.draw_tab_device(rt, b, rt_state, st, accent, accent_soft),
             StudioPage::Maintenance => {
-                self.draw_tab_firmware(&rt, &b, rt_state, st, accent, accent_soft)
+                self.draw_tab_firmware(rt, b, rt_state, st, accent, accent_soft)
             }
-            _ => self.draw_dashboard(&rt, &b, rt_state, st, accent),
-        }
-
-        unsafe {
-            if rt.EndDraw(None, None).is_err() {
-                self.discard_target();
-            }
+            _ => self.draw_dashboard(rt, b, rt_state, st, accent),
         }
     }
 
     fn draw_section_header(
         &self,
-        rt: &ID2D1HwndRenderTarget,
+        rt: &ID2D1RenderTarget,
         b: &ID2D1SolidColorBrush,
         y: f32,
         label: &str,
@@ -955,7 +1048,7 @@ impl StudioRenderer {
 
     fn draw_slider(
         &self,
-        rt: &ID2D1HwndRenderTarget,
+        rt: &ID2D1RenderTarget,
         b: &ID2D1SolidColorBrush,
         rect: RectF,
         title: &str,
@@ -997,7 +1090,7 @@ impl StudioRenderer {
 
     fn draw_rocker(
         &self,
-        rt: &ID2D1HwndRenderTarget,
+        rt: &ID2D1RenderTarget,
         b: &ID2D1SolidColorBrush,
         x: f32,
         y: f32,
@@ -1043,7 +1136,7 @@ impl StudioRenderer {
 
     fn draw_panel_row_toggle(
         &self,
-        rt: &ID2D1HwndRenderTarget,
+        rt: &ID2D1RenderTarget,
         b: &ID2D1SolidColorBrush,
         r: RectF,
         title: &str,
@@ -1099,45 +1192,66 @@ impl StudioRenderer {
         );
     }
 
-    fn draw_button(
+    fn draw_button_styled(
         &self,
-        rt: &ID2D1HwndRenderTarget,
+        rt: &ID2D1RenderTarget,
         b: &ID2D1SolidColorBrush,
         r: RectF,
         label: &str,
         hov: bool,
         enabled: bool,
-        primary_accent: Option<D2D1_COLOR_F>,
+        kind: ButtonKind,
+        accent: D2D1_COLOR_F,
     ) {
-        let bg = if !enabled {
-            COL_RAIL
-        } else if hov {
-            COL_HOVER
+        let (bg, border, fg, stroke_w) = if !enabled {
+            (COL_RAIL, COL_RULE_DIM, COL_DIM, 1.0)
         } else {
-            COL_SURFACE
-        };
-        let border = if !enabled {
-            COL_RULE_DIM
-        } else if let Some(ac) = primary_accent {
-            ac
-        } else if hov {
-            COL_SILVER
-        } else {
-            COL_RULE
-        };
-        let fg = if !enabled {
-            COL_DIM
-        } else if primary_accent.is_some() {
-            COL_WHITE
-        } else {
-            COL_SILVER
+            match kind {
+                ButtonKind::Normal => (
+                    if hov { COL_HOVER } else { COL_SURFACE },
+                    if hov { COL_SILVER } else { COL_RULE },
+                    if hov { COL_WHITE } else { COL_SILVER },
+                    1.0,
+                ),
+                ButtonKind::Primary => (
+                    if hov { COL_SELECTED } else { COL_ACTIVE },
+                    accent,
+                    COL_WHITE,
+                    1.0,
+                ),
+                ButtonKind::Selected => (
+                    COL_SELECTED,
+                    if hov { COL_WHITE } else { COL_SILVER },
+                    COL_WHITE,
+                    1.0,
+                ),
+                ButtonKind::Danger { armed: false } => (
+                    if hov { COL_DANGER_BG } else { COL_SURFACE },
+                    if hov { COL_RED } else { COL_DANGER_BORDER },
+                    if hov { COL_WHITE } else { COL_DANGER_TEXT },
+                    1.0,
+                ),
+                ButtonKind::Danger { armed: true } => (COL_DANGER_BG, COL_RED, COL_WHITE, 1.5),
+            }
         };
 
         self.fill_rect(rt, b, r, bg);
-        self.stroke_rect(rt, b, r, border, 1.0);
+        self.stroke_rect(rt, b, r, border, stroke_w);
         if enabled {
-            if let Some(ac) = primary_accent {
-                self.fill_rect(rt, b, RectF::new(r.x, r.y, 4.0, r.h), ac);
+            match kind {
+                ButtonKind::Selected => {
+                    let bar_w = (r.w - 24.0).clamp(12.0, 40.0);
+                    self.fill_rect(
+                        rt,
+                        b,
+                        RectF::new(r.x + (r.w - bar_w) * 0.5, r.y + r.h - 2.5, bar_w, 2.5),
+                        accent,
+                    );
+                }
+                ButtonKind::Primary => {
+                    self.fill_rect(rt, b, RectF::new(r.x, r.y + 8.0, 2.5, r.h - 16.0), accent);
+                }
+                ButtonKind::Normal | ButtonKind::Danger { .. } => {}
             }
         }
         self.text(
@@ -1293,6 +1407,10 @@ struct StudioRuntime {
     install_status: InstallStatus,
     inv_box: Arc<Mutex<InventorySnapshot>>,
     inv_busy: Arc<AtomicBool>,
+    gallery_busy: Arc<AtomicBool>,
+    gallery_source: Option<PathBuf>,
+    gallery_animated: bool,
+    confirm_danger: Option<PendingGalleryAction>,
     pending_status: Arc<Mutex<Option<String>>>,
     status_msg: String,
     gallery_slot: Option<u8>,
@@ -1460,19 +1578,46 @@ fn collect_inventory_blocking(project_root: &Path) -> InventorySnapshot {
 }
 
 impl StudioRuntime {
+    fn active_danger(&self, st: &SharedState) -> Option<DangerConfirm> {
+        self.confirm_danger
+            .filter(|d| d.matches(st))
+            .map(|d| d.action)
+    }
+
+    fn arm_or_confirm_danger(
+        &mut self,
+        st: &SharedState,
+        target: DangerConfirm,
+        prompt: &str,
+    ) -> bool {
+        if self.active_danger(st) == Some(target) {
+            self.confirm_danger = None;
+            return true;
+        }
+        self.confirm_danger = st.gallery_manifest.map(|manifest| PendingGalleryAction {
+            action: target,
+            connection: st.connection,
+            manifest,
+            since: Instant::now(),
+        });
+        self.status_msg = prompt.to_string();
+        false
+    }
+
     fn launch_maintenance(&self, command: &str, directory: &Path) -> Result<(), String> {
-        static BUSY: AtomicBool = AtomicBool::new(false);
-        if BUSY.swap(true, Ordering::AcqRel) {
-            return Err("已有设备操作正在进行".into());
+        if MAINTENANCE_BUSY.swap(true, Ordering::AcqRel) {
+            return Err("已有设备维护操作正在进行，请等待当前任务完成".into());
         }
         let (ack, ready) = mpsc::channel();
         if self.tx.send(ControlCmd::LeaseUsb(ack)).is_err() {
-            BUSY.store(false, Ordering::Release);
+            MAINTENANCE_BUSY.store(false, Ordering::Release);
             return Err("采集线程不可用".into());
         }
         let command = command.to_owned();
         let directory = directory.to_path_buf();
         let tx = self.tx.clone();
+        let hwnd_raw = self.hwnd.0 as isize;
+        let pending = Arc::clone(&self.pending_status);
         thread::spawn(move || {
             let result = ready
                 .recv_timeout(std::time::Duration::from_secs(10))
@@ -1482,8 +1627,19 @@ impl StudioRuntime {
                     drop(lease);
                     result
                 });
-            BUSY.store(false, Ordering::Release);
+            MAINTENANCE_BUSY.store(false, Ordering::Release);
             let _ = tx.send(ControlCmd::RefreshInventory);
+            let msg = match &result {
+                Ok(()) => "设备维护终端已结束，正在重新扫描串口...".to_string(),
+                Err(reason) => format!("设备维护未完成: {reason}"),
+            };
+            *pending.lock().unwrap_or_else(|e| e.into_inner()) = Some(msg);
+            let hwnd = HWND(hwnd_raw as *mut _);
+            unsafe {
+                if IsWindow(hwnd).as_bool() {
+                    let _ = PostMessageW(hwnd, WM_S_STATUS, WPARAM(0), LPARAM(0));
+                }
+            }
             if let Err(reason) = result {
                 crate::windows_process::notice(&reason);
             }
@@ -1585,48 +1741,112 @@ impl StudioRuntime {
         ((mx as f32) * STUDIO_W / cw, (my as f32) * STUDIO_H / ch)
     }
 
-    fn start_poster_upload(&mut self, img_path: PathBuf) {
-        let connection = {
-            let st = self.state.lock().unwrap_or_else(|e| e.into_inner());
-            st.connected_port.as_ref().map(|_| st.connection)
-        };
-        let Some(connection) = connection else {
-            self.status_msg = "请先通过右侧 USB 口连接 ESP32-P4 副屏后再上传海报".to_string();
+    fn select_source(&mut self, path: PathBuf) {
+        if self.gallery_busy.load(Ordering::Acquire) || MAINTENANCE_BUSY.load(Ordering::Acquire) {
+            return;
+        }
+        self.select_page(StudioPage::Gallery);
+        self.confirm_danger = None;
+        self.gallery_animated = crate::gallery_upload::is_animated_gif(&path);
+        self.gallery_source = Some(path);
+        let live = monolith_core::wire::GALLERY_CLIP_SLOT as u8;
+        if self.gallery_animated {
+            self.gallery_slot = Some(live);
+        } else if self.gallery_slot == Some(live) {
+            self.gallery_slot = None;
+        }
+        self.status_msg = "已选择素材，请核对目标后点击上传".into();
+    }
+
+    fn start_poster_upload(&mut self, st: &SharedState) {
+        let Some(img_path) = self.gallery_source.clone() else {
             return;
         };
-        let is_gif = crate::gallery_upload::is_animated_gif(&img_path);
+        let Some(manifest) = st.gallery_manifest else {
+            return;
+        };
+        if st.connected_port.is_none()
+            || self.gallery_busy.load(Ordering::Acquire)
+            || MAINTENANCE_BUSY.load(Ordering::Acquire)
+        {
+            return;
+        }
+        let connection = st.connection;
+        let is_gif = self.gallery_animated;
+        let live = monolith_core::wire::GALLERY_CLIP_SLOT as u8;
+        if is_gif != (self.gallery_slot == Some(live)) {
+            self.status_msg = if is_gif {
+                "动态 GIF 请选择 LIVE 槽位"
+            } else {
+                "静态图片请选择 01–10 或自动分配"
+            }
+            .into();
+            return;
+        }
+        if let Some(slot) = self.gallery_slot {
+            if occupied(manifest, slot) {
+                let name = if slot == live {
+                    "LIVE".into()
+                } else {
+                    format!("#{:02}", slot + 1)
+                };
+                if !self.arm_or_confirm_danger(
+                    st,
+                    DangerConfirm::ReplaceSlot(slot),
+                    &format!("将覆盖槽位 {name}，请在 4 秒内再次点击确认覆盖"),
+                ) {
+                    return;
+                }
+            }
+        } else if manifest.0 & 0x3ff == 0x3ff {
+            self.status_msg = "没有空闲海报槽，请选择要替换的槽位".into();
+            return;
+        }
+        self.confirm_danger = None;
+        if self
+            .gallery_busy
+            .compare_exchange(false, true, Ordering::AcqRel, Ordering::Acquire)
+            .is_err()
+        {
+            self.status_msg = "画廊正忙，请等待当前传输完成".to_string();
+            return;
+        }
         let target_slot = if is_gif {
             None
         } else {
             self.gallery_slot.filter(|&s| s < 10)
         };
-        let fname = img_path
-            .file_name()
-            .map(|s| s.to_string_lossy().into_owned())
-            .unwrap_or_else(|| "image".into());
+        let fname = shorten_middle(
+            &img_path
+                .file_name()
+                .map(|s| s.to_string_lossy().into_owned())
+                .unwrap_or_else(|| "image".into()),
+            36,
+        );
         self.status_msg = if is_gif {
-            format!("正在编码动态 GIF 壁纸 [{fname}] -> 硬件 MJPEG 通道...")
+            format!("正在处理动态壁纸 [{fname}]（准备完成后开始传输）...")
         } else if let Some(s) = target_slot {
-            format!("正在裁切海报 [{fname}] -> 准备写入槽位 #{:02}...", s + 1)
+            format!("正在处理静态海报 [{fname}] -> 目标槽位 #{:02}...", s + 1)
         } else {
-            format!("正在裁切海报 [{fname}] 并查询空槽...")
+            format!("正在处理静态海报 [{fname}] -> 自动分配空槽...")
         };
 
         let tx = self.tx.clone();
         let pending = Arc::clone(&self.pending_status);
+        let busy = Arc::clone(&self.gallery_busy);
         let hwnd_raw = self.hwnd.0 as isize;
         thread::spawn(move || {
-            let report = {
+            let finish = {
                 let pending = Arc::clone(&pending);
+                let busy = Arc::clone(&busy);
                 move |msg: String| {
+                    busy.store(false, Ordering::Release);
                     *pending.lock().unwrap_or_else(|e| e.into_inner()) = Some(msg);
+                    let hwnd = HWND(hwnd_raw as *mut _);
                     unsafe {
-                        let _ = PostMessageW(
-                            HWND(hwnd_raw as *mut _),
-                            WM_S_STATUS,
-                            WPARAM(0),
-                            LPARAM(0),
-                        );
+                        if IsWindow(hwnd).as_bool() {
+                            let _ = PostMessageW(hwnd, WM_S_STATUS, WPARAM(0), LPARAM(0));
+                        }
                     }
                 }
             };
@@ -1635,7 +1855,7 @@ impl StudioRuntime {
                 match crate::gallery_upload::convert_gif_to_mclp_clip(&img_path) {
                     Ok((bin, frames, fps)) => Payload::Clip(bin, frames, fps),
                     Err(e) => {
-                        report(format!("GIF 动态壁纸编码失败: {e}"));
+                        finish(format!("GIF 动态壁纸转换失败: {e}"));
                         return;
                     }
                 }
@@ -1646,7 +1866,7 @@ impl StudioRuntime {
                         slot: target_slot,
                     },
                     Err(e) => {
-                        report(format!("海报转换失败: {e}"));
+                        finish(format!("海报转换失败: {e}"));
                         return;
                     }
                 }
@@ -1660,41 +1880,51 @@ impl StudioRuntime {
                         format!("正在上传海报至槽位 #{:02}... {pct}%", slot + 1)
                     };
                     *pending.lock().unwrap_or_else(|e| e.into_inner()) = Some(msg);
+                    let hwnd = HWND(hwnd_raw as *mut _);
                     unsafe {
-                        let _ = PostMessageW(
-                            HWND(hwnd_raw as *mut _),
-                            WM_S_STATUS,
-                            WPARAM(0),
-                            LPARAM(0),
-                        );
+                        if IsWindow(hwnd).as_bool() {
+                            let _ = PostMessageW(hwnd, WM_S_STATUS, WPARAM(0), LPARAM(0));
+                        }
                     }
                 })
             };
             let res = submit_with_progress(&tx, connection, payload, progress_report);
             match res {
-                Ok(ok_msg) => report(ok_msg),
-                Err(err) => report(format!("画廊上传失败: {err}")),
+                Ok(ok_msg) => finish(ok_msg),
+                Err(err) => finish(format!("画廊上传失败: {err}")),
             }
         });
     }
 
     fn start_clear_gallery(&mut self, connection: u64, port: Arc<str>) {
-        self.status_msg = "正在读取待清空的副屏画廊...".to_string();
+        if self
+            .gallery_busy
+            .compare_exchange(false, true, Ordering::AcqRel, Ordering::Acquire)
+            .is_err()
+        {
+            self.status_msg = "画廊正忙，请等待当前操作完成".to_string();
+            return;
+        }
+        self.status_msg = "正在清空副屏画廊...".to_string();
         let tx = self.tx.clone();
         let pending = Arc::clone(&self.pending_status);
+        let busy = Arc::clone(&self.gallery_busy);
         let hwnd_raw = self.hwnd.0 as isize;
         thread::spawn(move || {
-            let report = |msg: String| {
+            let finish = |msg: String| {
+                busy.store(false, Ordering::Release);
                 *pending.lock().unwrap_or_else(|e| e.into_inner()) = Some(msg);
+                let hwnd = HWND(hwnd_raw as *mut _);
                 unsafe {
-                    let _ =
-                        PostMessageW(HWND(hwnd_raw as *mut _), WM_S_STATUS, WPARAM(0), LPARAM(0));
+                    if IsWindow(hwnd).as_bool() {
+                        let _ = PostMessageW(hwnd, WM_S_STATUS, WPARAM(0), LPARAM(0));
+                    }
                 }
             };
             use crate::serial_link::gallery::{submit, Payload};
             match submit(&tx, connection, Payload::Clear(port)) {
-                Ok(msg) => report(msg),
-                Err(e) => report(format!("清空失败: {e}")),
+                Ok(msg) => finish(msg),
+                Err(e) => finish(format!("清空失败: {e}")),
             }
         });
     }
@@ -1747,9 +1977,10 @@ impl StudioRuntime {
         }
         self.page = page;
         self.dragging = DragSlider::None;
-        let active = unsafe { !IsIconic(self.hwnd).as_bool() };
+        self.confirm_danger = None;
+        let active = unsafe { !self.hwnd.0.is_null() && !IsIconic(self.hwnd).as_bool() };
         self.sync_subscriptions(active);
-        if page.meta().needs_inventory {
+        if page.meta().needs_inventory && !self.hwnd.0.is_null() {
             self.request_async_inventory();
         }
         true
@@ -1817,76 +2048,106 @@ impl StudioRuntime {
         self.tx.send(ControlCmd::SetTaskbarStyle(style % 3)).is_ok()
     }
 
-    pub(super) fn action_upload_poster_dialog(&mut self, connected: bool) -> bool {
-        if !connected {
-            self.status_msg = "请先通过右侧 USB 口连接 ESP32-P4 副屏后再上传海报".to_string();
+    pub(super) fn action_delete_selected_gallery(&mut self, st: &SharedState) -> bool {
+        if self.gallery_busy.load(Ordering::Acquire) {
+            self.status_msg = "画廊正忙，请等待当前操作完成".to_string();
             return true;
         }
-        if let Some(path) = crate::gallery_upload::pick_image_file(self.hwnd) {
-            self.start_poster_upload(path);
-            true
-        } else {
-            false
-        }
-    }
-
-    pub(super) fn action_delete_selected_gallery(&mut self, st: &SharedState) -> bool {
         let Some(port) = &st.connected_port else {
+            self.confirm_danger = None;
             self.status_msg = "副屏未连接，无法删除画廊素材".to_string();
             return true;
         };
         let Some(slot) = self.gallery_slot else {
-            self.status_msg = "请先点击上方要删除的海报槽位 (01..10) 或 LIVE 动图槽".to_string();
+            self.confirm_danger = None;
+            self.status_msg = "请先点击上方要删除的海报槽位 (01–10) 或 LIVE 动图槽".to_string();
             return true;
         };
         let is_clip = slot == monolith_core::wire::GALLERY_CLIP_SLOT as u8;
-        if let Some((mask, clip)) = st.gallery_manifest {
-            let occupied = if is_clip {
-                clip
+        if !st.gallery_manifest.is_some_and(|m| occupied(m, slot)) {
+            self.confirm_danger = None;
+            self.status_msg = if is_clip {
+                "LIVE 动态壁纸槽当前为空，无需删除".to_string()
             } else {
-                mask & (1 << slot) != 0
+                format!("海报槽位 #{:02} 当前为空，无需删除", slot + 1)
             };
-            if !occupied {
-                self.status_msg = if is_clip {
-                    "LIVE 动态壁纸槽当前为空，无需删除".to_string()
-                } else {
-                    format!("海报槽位 #{:02} 当前为空，无需删除", slot + 1)
-                };
-                return true;
-            }
+            return true;
+        }
+        let prompt = if is_clip {
+            "再次点击“确认删除?”将移除 LIVE 动态壁纸（4 秒内有效，切页自动取消）".to_string()
+        } else {
+            format!(
+                "再次点击“确认删除?”将移除槽位 #{:02} 海报（4 秒内有效，切页自动取消）",
+                slot + 1
+            )
+        };
+        if !self.arm_or_confirm_danger(st, DangerConfirm::DeleteSlot(slot), &prompt) {
+            return true;
+        }
+        if self
+            .gallery_busy
+            .compare_exchange(false, true, Ordering::AcqRel, Ordering::Acquire)
+            .is_err()
+        {
+            self.status_msg = "画廊正忙，请等待当前操作完成".to_string();
+            return true;
         }
         self.status_msg = if is_clip {
-            "正在准备删除 LIVE 动态壁纸...".to_string()
+            "正在删除 LIVE 动态壁纸...".to_string()
         } else {
-            format!("正在准备删除槽位 #{:02} 的海报...", slot + 1)
+            format!("正在删除槽位 #{:02} 的海报...", slot + 1)
         };
         let connection = st.connection;
         let port = port.clone();
         let tx = self.tx.clone();
         let pending = Arc::clone(&self.pending_status);
+        let busy = Arc::clone(&self.gallery_busy);
         let hwnd_raw = self.hwnd.0 as isize;
         thread::spawn(move || {
-            let report = |msg: String| {
+            let finish = |msg: String| {
+                busy.store(false, Ordering::Release);
                 *pending.lock().unwrap_or_else(|e| e.into_inner()) = Some(msg);
+                let hwnd = HWND(hwnd_raw as *mut _);
                 unsafe {
-                    let _ =
-                        PostMessageW(HWND(hwnd_raw as *mut _), WM_S_STATUS, WPARAM(0), LPARAM(0));
+                    if IsWindow(hwnd).as_bool() {
+                        let _ = PostMessageW(hwnd, WM_S_STATUS, WPARAM(0), LPARAM(0));
+                    }
                 }
             };
             use crate::serial_link::gallery::{submit, Payload};
             match submit(&tx, connection, Payload::Delete { slot, port }) {
-                Ok(msg) => report(msg),
-                Err(e) => report(format!("删除失败: {e}")),
+                Ok(msg) => finish(msg),
+                Err(e) => finish(format!("删除失败: {e}")),
             }
         });
         true
     }
 
     pub(super) fn action_clear_gallery_confirmed(&mut self, st: &SharedState) -> bool {
+        if self.gallery_busy.load(Ordering::Acquire) {
+            self.status_msg = "画廊正忙，请等待当前操作完成".to_string();
+            return true;
+        }
         let Some(port) = &st.connected_port else {
+            self.confirm_danger = None;
             self.status_msg = "副屏未连接，无法清空画廊".to_string();
             return true;
         };
+        if !st
+            .gallery_manifest
+            .is_some_and(|(mask, clip)| mask != 0 || clip)
+        {
+            self.confirm_danger = None;
+            self.status_msg = "画廊当前已为空，无需清空".to_string();
+            return true;
+        }
+        if !self.arm_or_confirm_danger(
+            st,
+            DangerConfirm::ClearGallery,
+            "再次点击“确认清空?”将移除副屏全部静态海报与动态壁纸（4 秒内有效）",
+        ) {
+            return true;
+        }
         // Use the snapshot from the click. The serial worker validates this generation again.
         self.start_clear_gallery(st.connection, port.clone());
         true
@@ -2027,16 +2288,13 @@ impl StudioRuntime {
                     }
                     return act;
                 }
-                if BTN_UPLOAD_POSTER.contains(lx, ly) && st.connected_port.is_some() {
-                    act.invalidate = self.action_upload_poster_dialog(true);
-                    return act;
-                }
-                if BTN_CLEAR_GALLERY.contains(lx, ly) && st.connected_port.is_some() {
-                    act.invalidate = self.action_clear_gallery_confirmed(&st);
-                    return act;
-                }
             }
             StudioPage::Maintenance => {
+                if MAINTENANCE_BUSY.load(Ordering::Acquire)
+                    || self.gallery_busy.load(Ordering::Acquire)
+                {
+                    return act;
+                }
                 if BTN_REFRESH_PORTS.contains(lx, ly) {
                     self.request_async_inventory();
                     self.status_msg = "正在后台刷新串口与备份清单...".to_string();
@@ -2120,7 +2378,7 @@ impl StudioRuntime {
                     act.invalidate = true;
                     return act;
                 }
-                if BTN_FLASH_MONOLITH.contains(lx, ly) {
+                if BTN_FLASH_MONOLITH.contains(lx, ly) && self.firmware_kb.is_some() {
                     if let Some(port) = self.selected_port.clone() {
                         let flash_script =
                             self.project_root.join("tools").join("flash_monolith.ps1");
@@ -2235,6 +2493,10 @@ struct StudioView<'a> {
     install_status: &'a InstallStatus,
     status_msg: &'a str,
     gallery_slot: Option<u8>,
+    gallery_busy: bool,
+    gallery_source: Option<&'a str>,
+    danger_confirm: Option<DangerConfirm>,
+    maintenance_busy: bool,
 }
 
 unsafe fn apply_studio_action(hwnd: HWND, act: StudioWinAction) {
@@ -2302,6 +2564,12 @@ unsafe extern "system" fn studio_wnd_proc(
                             install_status: &rt.install_status,
                             status_msg: &rt.status_msg,
                             gallery_slot: rt.gallery_slot,
+                            gallery_busy: rt.gallery_busy.load(Ordering::Acquire)
+                                || MAINTENANCE_BUSY.load(Ordering::Acquire),
+                            gallery_source: rt.gallery_source.as_deref().and_then(Path::to_str),
+                            danger_confirm: rt.active_danger(&st),
+                            maintenance_busy: MAINTENANCE_BUSY.load(Ordering::Acquire)
+                                || rt.gallery_busy.load(Ordering::Acquire),
                         };
                         rt.renderer.draw_view(rt.hwnd, w, h, &view, &st);
                     }
@@ -2350,11 +2618,18 @@ unsafe extern "system" fn studio_wnd_proc(
                         .ok()
                         .and_then(|mut g| {
                             let rt = g.as_mut()?;
+                            let expired_confirm = rt.confirm_danger.is_some_and(|d| {
+                                !d.matches(&rt.state.lock().unwrap_or_else(|e| e.into_inner()))
+                            });
+                            if expired_confirm {
+                                rt.confirm_danger = None;
+                                rt.status_msg = "确认已失效，请重新核对目标".into();
+                            }
                             let key = {
                                 let st = rt.state.lock().unwrap_or_else(|e| e.into_inner());
                                 StudioDisplayKey::from_state(rt.page, &st)
                             };
-                            if rt.last_display_key.as_ref() != Some(&key) {
+                            if expired_confirm || rt.last_display_key.as_ref() != Some(&key) {
                                 rt.last_display_key = Some(key);
                                 Some(true)
                             } else {
@@ -2573,7 +2848,7 @@ unsafe extern "system" fn studio_wnd_proc(
                 STUDIO_RT.with(|cell| {
                     if let Ok(mut g) = cell.try_borrow_mut() {
                         if let Some(rt) = g.as_mut() {
-                            rt.start_poster_upload(path);
+                            rt.select_source(path);
                         }
                     }
                 });
@@ -2741,9 +3016,12 @@ fn run_studio_thread(
         install_status: InstallStatus::default(),
         inv_box: Arc::new(Mutex::new(InventorySnapshot::default())),
         inv_busy: Arc::new(AtomicBool::new(false)),
+        gallery_busy: Arc::new(AtomicBool::new(false)),
+        gallery_source: None,
+        gallery_animated: false,
+        confirm_danger: None,
         pending_status: Arc::new(Mutex::new(None)),
-        status_msg: "READY · 所有更改均实时生效并持久化保存（支持直接拖拽图片上传海报）"
-            .to_string(),
+        status_msg: "已就绪 · 可拖入图片或 GIF，核对后点击上传".to_string(),
         gallery_slot: None,
         last_display_key: None,
     };
@@ -2846,5 +3124,257 @@ mod deploy_tests {
             },
         );
         assert!(st.update_available());
+    }
+
+    #[test]
+    fn gallery_confirmation_expires_on_reconnect_or_inventory_change() {
+        let mut st = SharedState::default();
+        st.connected_port = Some(Arc::from("COM6"));
+        st.connection = 12;
+        st.gallery_manifest = Some((1, false));
+        let mut pending = PendingGalleryAction {
+            action: DangerConfirm::DeleteSlot(0),
+            connection: 12,
+            manifest: (1, false),
+            since: Instant::now(),
+        };
+        assert!(pending.matches(&st));
+        assert!(occupied((1, false), 0));
+        assert!(!occupied((1, false), 1));
+        assert!(occupied(
+            (0, true),
+            monolith_core::wire::GALLERY_CLIP_SLOT as u8
+        ));
+        st.connection += 1;
+        assert!(!pending.matches(&st));
+        st.connection -= 1;
+        st.connected_port = None;
+        assert!(!pending.matches(&st));
+        st.connected_port = Some(Arc::from("COM6"));
+        st.gallery_manifest = None;
+        assert!(!pending.matches(&st));
+        st.gallery_manifest = Some((3, false));
+        assert!(!pending.matches(&st));
+        st.gallery_manifest = Some(pending.manifest);
+        pending.since -= DANGER_CONFIRM_TTL + Duration::from_secs(1);
+        assert!(!pending.matches(&st));
+    }
+
+    #[test]
+    fn studio_keys_and_action_regions_are_unambiguous() {
+        for (idx, meta) in StudioPage::ALL.iter().enumerate() {
+            assert_eq!(StudioPage::from_vk(0x31 + idx as u32), Some(meta.page));
+            let r = meta.page.rail_rect();
+            assert!(r.y >= TOP_H && r.y + r.h <= STUDIO_H);
+            if idx > 0 {
+                let prev = StudioPage::ALL[idx - 1].page.rail_rect();
+                assert!(prev.y + prev.h <= r.y);
+            }
+        }
+        for (page, n) in [(StudioPage::Gallery, 5), (StudioPage::Overview, 6)] {
+            let mut right = RAIL_W;
+            for i in 0..n {
+                let r = dashboard::page_action_rect(page, i, n);
+                assert!(r.x >= right && r.x + r.w <= STUDIO_W && r.y + r.h <= STUDIO_H);
+                right = r.x + r.w;
+            }
+        }
+    }
+
+    #[test]
+    fn studio_offscreen_render_and_optional_export() -> windows::core::Result<()> {
+        use windows::Win32::Graphics::Imaging::{
+            CLSID_WICImagingFactory, GUID_ContainerFormatPng, GUID_WICPixelFormat32bppPBGRA,
+            IWICBitmapEncoder, IWICImagingFactory, WICBitmapCacheOnLoad, WICBitmapEncoderNoCache,
+        };
+        use windows::Win32::System::Com::{
+            CoCreateInstance, CoInitializeEx, CLSCTX_INPROC_SERVER, COINIT_APARTMENTTHREADED,
+        };
+        use windows::Win32::System::Com::{STGM_CREATE, STGM_READWRITE, STGM_SHARE_EXCLUSIVE};
+        use windows::Win32::UI::Shell::SHCreateStreamOnFileEx;
+
+        unsafe {
+            let _ = CoInitializeEx(None, COINIT_APARTMENTTHREADED);
+        }
+        let renderer = StudioRenderer::new().expect("StudioRenderer");
+        let wic: IWICImagingFactory =
+            unsafe { CoCreateInstance(&CLSID_WICImagingFactory, None, CLSCTX_INPROC_SERVER)? };
+
+        let mut st = SharedState::default();
+        st.connected_port = Some(Arc::from("COM6"));
+        st.device_firmware = Some(Arc::from("v3.0-esp32p4"));
+        st.preview_supported = true;
+        st.reported = Some(monolith_core::Target {
+            preferred: 0,
+            mode: 0,
+            face: 0,
+            dim: false,
+        });
+        st.gallery_manifest = Some((0b00_0010_0101, true));
+        st.cpu_short = Arc::from("9850X3D");
+        st.gpu_short = Arc::from("RX 7800 XT");
+        st.cpu_full = Arc::from("AMD Ryzen 7 9850X3D");
+        st.gpu_full = Arc::from("AMD Radeon RX 7800 XT");
+        st.cpu_source = Arc::from("PawnIO");
+        st.gpu_source = Arc::from("ADL");
+        st.metrics.valid = crate::metrics::CPU_USAGE
+            | crate::metrics::CPU_TEMP
+            | crate::metrics::CPU_CLOCK_MHZ
+            | crate::metrics::CPU_POWER_W
+            | crate::metrics::GPU_USAGE
+            | crate::metrics::GPU_TEMP
+            | crate::metrics::GPU_CLOCK_MHZ
+            | crate::metrics::GPU_POWER_W
+            | crate::metrics::RAM_USED_GB
+            | crate::metrics::RAM_TOTAL_GB
+            | crate::metrics::VRAM_USED_GB
+            | crate::metrics::VRAM_TOTAL_GB;
+        st.metrics.cpu_usage = 24.0;
+        st.metrics.cpu_temp = 53.0;
+        st.metrics.cpu_clock_mhz = 5150.0;
+        st.metrics.cpu_power_w = 58.0;
+        st.metrics.gpu_usage = 18.0;
+        st.metrics.gpu_temp = 45.0;
+        st.metrics.gpu_clock_mhz = 2420.0;
+        st.metrics.gpu_power_w = 72.0;
+        st.metrics.ram_used_gb = 16.4;
+        st.metrics.ram_total_gb = 32.0;
+        st.metrics.vram_used_gb = 4.2;
+        st.metrics.vram_total_gb = 16.0;
+        st.tx_packets = 1280;
+        st.sample_count = 1280;
+        st.brightness = 75;
+        st.accent_rgb = 0x38BDF8;
+
+        let ports = vec![("COM6".to_string(), true)];
+        let install = InstallStatus::default();
+        let export_dir = std::env::var_os("MONOLITH_EXPORT_STUDIO").map(PathBuf::from);
+
+        let regular = StudioPage::ALL.iter().map(|m| (m.page, ""));
+        for (page, variant) in regular.chain([
+            (StudioPage::Gallery, "upload"),
+            (StudioPage::Gallery, "failure"),
+            (StudioPage::Gallery, "confirm"),
+            (StudioPage::Maintenance, "busy"),
+            (StudioPage::Overview, "offline"),
+            (StudioPage::Gallery, "offline"),
+        ]) {
+            let mut st = st.clone();
+            if variant == "offline" {
+                st.connected_port = None;
+                st.gallery_manifest = None;
+                st.reported = None;
+                st.device_firmware = None;
+            }
+            let bmp = unsafe {
+                wic.CreateBitmap(
+                    STUDIO_W as u32,
+                    STUDIO_H as u32,
+                    &GUID_WICPixelFormat32bppPBGRA,
+                    WICBitmapCacheOnLoad,
+                )?
+            };
+            let props = D2D1_RENDER_TARGET_PROPERTIES {
+                r#type: D2D1_RENDER_TARGET_TYPE_SOFTWARE,
+                pixelFormat: D2D1_PIXEL_FORMAT {
+                    format: DXGI_FORMAT_B8G8R8A8_UNORM,
+                    alphaMode: D2D1_ALPHA_MODE_PREMULTIPLIED,
+                },
+                dpiX: 96.0,
+                dpiY: 96.0,
+                ..Default::default()
+            };
+            let rt = unsafe { renderer.d2d.CreateWicBitmapRenderTarget(&bmp, &props)? };
+            let brush = unsafe { rt.CreateSolidColorBrush(&COL_WHITE, None)? };
+            unsafe {
+                rt.SetAntialiasMode(D2D1_ANTIALIAS_MODE_PER_PRIMITIVE);
+                rt.SetTextAntialiasMode(D2D1_TEXT_ANTIALIAS_MODE_GRAYSCALE);
+                rt.BeginDraw();
+                rt.Clear(Some(&COL_BG));
+            }
+            let view = StudioView {
+                page,
+                hover: None,
+                is_admin: true,
+                com_ports: &ports,
+                selected_port: Some("COM6"),
+                project_root: Path::new(r"D:\Project\Monolith"),
+                backup_count: 1,
+                latest_backup: Some(("factory_16mb.bin", 16.0)),
+                firmware_kb: Some(1340.5),
+                firmware_tag: Some("SHA 4e0922a0"),
+                autostart_enabled: true,
+                install_status: &install,
+                status_msg: match variant {
+                    "upload" => "正在上传海报至槽位 #01... 42%",
+                    "failure" => "画廊上传失败，设备已断开",
+                    "confirm" => "将覆盖槽位 #01，请在 4 秒内再次点击确认覆盖",
+                    "busy" => "正在等待维护任务结束",
+                    "offline" => "USB 未连接",
+                    _ => "已就绪 · 模拟离线审查状态",
+                },
+                gallery_slot: Some(0),
+                gallery_busy: variant == "upload",
+                gallery_source: Some(if variant == "upload" {
+                    r"D:\Gallery\wallpapers\long-folder-name-for-layout-coverage\midnight.png"
+                } else {
+                    "midnight.png"
+                }),
+                danger_confirm: (variant == "confirm").then_some(DangerConfirm::ReplaceSlot(0)),
+                maintenance_busy: variant == "busy",
+            };
+            renderer.paint_target(&rt, &brush, &view, &st);
+            unsafe {
+                rt.EndDraw(None, None)?;
+            }
+
+            if let Some(ref dir) = export_dir {
+                fs::create_dir_all(dir).expect("create Studio preview directory");
+                let name = match page {
+                    StudioPage::Overview => "studio-overview.png",
+                    StudioPage::Gallery => "studio-gallery.png",
+                    StudioPage::Monitor => "studio-monitor.png",
+                    StudioPage::Maintenance => "studio-maintenance.png",
+                    StudioPage::Audio => "studio-audio.png",
+                    StudioPage::Display => "studio-display.png",
+                    StudioPage::AiHub => "studio-ai.png",
+                    StudioPage::Automation => "studio-automation.png",
+                    StudioPage::Taskbar => "studio-taskbar.png",
+                };
+                let out_path = if variant.is_empty() {
+                    dir.join(name)
+                } else {
+                    dir.join(name.replace(".png", &format!("-{variant}.png")))
+                };
+                let wide: Vec<u16> = out_path
+                    .to_string_lossy()
+                    .encode_utf16()
+                    .chain(std::iter::once(0))
+                    .collect();
+                unsafe {
+                    let stream = SHCreateStreamOnFileEx(
+                        PCWSTR(wide.as_ptr()),
+                        (STGM_CREATE | STGM_READWRITE | STGM_SHARE_EXCLUSIVE).0,
+                        0x80,
+                        true,
+                        None,
+                    )?;
+                    let enc: IWICBitmapEncoder =
+                        wic.CreateEncoder(&GUID_ContainerFormatPng, std::ptr::null())?;
+                    enc.Initialize(&stream, WICBitmapEncoderNoCache)?;
+                    let mut frame = None;
+                    enc.CreateNewFrame(&mut frame, std::ptr::null_mut())?;
+                    let frame = frame.unwrap();
+                    frame.Initialize(None)?;
+                    frame.SetSize(STUDIO_W as u32, STUDIO_H as u32)?;
+                    let mut fmt = GUID_WICPixelFormat32bppPBGRA;
+                    frame.SetPixelFormat(&mut fmt)?;
+                    frame.WriteSource(&bmp, std::ptr::null())?;
+                    frame.Commit()?;
+                    enc.Commit()?;
+                }
+            }
+        }
+        Ok(())
     }
 }

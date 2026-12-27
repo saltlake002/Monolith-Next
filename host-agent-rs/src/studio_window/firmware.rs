@@ -3,22 +3,27 @@ use super::*;
 impl StudioRenderer {
     pub(super) fn draw_tab_firmware(
         &self,
-        rt: &ID2D1HwndRenderTarget,
+        rt: &ID2D1RenderTarget,
         b: &ID2D1SolidColorBrush,
         rt_state: &StudioView<'_>,
         _st: &SharedState,
         accent: D2D1_COLOR_F,
-        accent_soft: D2D1_COLOR_F,
+        _accent_soft: D2D1_COLOR_F,
     ) {
         let hover = rt_state.hover;
+        let busy = rt_state.maintenance_busy;
 
         // 01 TARGET UART PORT
         self.draw_section_header(
             rt,
             b,
             66.0,
-            "01 · TARGET UART PORT / 选择 ESP32-P4 烧录串口",
-            "ESP32-P4 · 460800 BAUD",
+            "01 · 选择 ESP32-P4 维护串口",
+            if busy {
+                "维护进行中 · 串口已锁定"
+            } else {
+                "ESP32-P4 · 460800 BAUD"
+            },
         );
 
         if rt_state.com_ports.is_empty() {
@@ -29,7 +34,7 @@ impl StudioRenderer {
                 rt,
                 b,
                 &self.fonts.small,
-                "未发现 COM 串口 — 副屏到货后插入数据线并点击右侧 REFRESH",
+                "未发现 COM 串口 — 连接副屏数据线后点击右侧“刷新串口”",
                 RectF::new(252.0, 94.0, 520.0, 34.0),
                 COL_MUTED,
                 Align::Left,
@@ -39,22 +44,30 @@ impl StudioRenderer {
             for (i, (port, is_usb)) in rt_state.com_ports.iter().take(5).enumerate() {
                 let r = port_pill_rect(i);
                 let sel = rt_state.selected_port == Some(port.as_str());
-                let hov = hover.map(|(x, y)| r.contains(x, y)).unwrap_or(false);
+                let hov = !busy && hover.map(|(x, y)| r.contains(x, y)).unwrap_or(false);
                 self.fill_rect(
                     rt,
                     b,
                     r,
                     if sel {
-                        accent_soft
+                        COL_SELECTED
                     } else if hov {
                         COL_HOVER
                     } else {
                         COL_SURFACE
                     },
                 );
-                self.stroke_rect(rt, b, r, if sel { accent } else { COL_RULE }, 1.0);
+                self.stroke_rect(rt, b, r, if sel { COL_SILVER } else { COL_RULE }, 1.0);
+                if sel {
+                    self.fill_rect(
+                        rt,
+                        b,
+                        RectF::new(r.x + 18.0, r.y + r.h - 2.5, r.w - 36.0, 2.5),
+                        accent,
+                    );
+                }
                 let lbl = if *is_usb {
-                    format!("{}*", port)
+                    format!("{port} · USB")
                 } else {
                     port.clone()
                 };
@@ -64,22 +77,29 @@ impl StudioRenderer {
                     &self.fonts.mono_sm,
                     &lbl,
                     r,
-                    if sel { COL_WHITE } else { COL_SILVER },
+                    if busy {
+                        COL_DIM
+                    } else if sel || hov {
+                        COL_WHITE
+                    } else {
+                        COL_SILVER
+                    },
                     Align::Center,
                     true,
                 );
             }
         }
-        self.draw_button(
+        self.draw_button_styled(
             rt,
             b,
             BTN_REFRESH_PORTS,
-            "REFRESH PORTS",
+            "刷新串口",
             hover
                 .map(|(x, y)| BTN_REFRESH_PORTS.contains(x, y))
                 .unwrap_or(false),
-            true,
-            None,
+            !busy,
+            ButtonKind::Normal,
+            accent,
         );
 
         // 02 FACTORY FLASH BACKUP & RESTORE
@@ -87,17 +107,23 @@ impl StudioRenderer {
             rt,
             b,
             154.0,
-            "02 · FACTORY FLASH BACKUP & RESTORE / 原厂固件整片备份与恢复",
-            "16 MB FULL DUMP",
+            "02 · 原厂固件整片备份与恢复",
+            "16 MB 完整镜像",
         );
         let backup_summary = match rt_state.latest_backup {
-            Some((name, mb)) => format!(
-                "已保存 {} 份原厂备份  ·  最新: {} ({:.1} MB)",
-                rt_state.backup_count, name, mb
+            Some((name, mb)) => shorten_middle(
+                &format!(
+                    "已保存 {} 份原厂备份  ·  最新: {} ({:.1} MB)",
+                    rt_state.backup_count, name, mb
+                ),
+                74,
             ),
-            None => format!(
-                "尚无备份文件  ·  目录: {}",
-                rt_state.project_root.join("backups").display()
+            None => shorten_middle(
+                &format!(
+                    "尚无备份文件  ·  目录: {}",
+                    rt_state.project_root.join("backups").display()
+                ),
+                74,
             ),
         };
         self.text(
@@ -114,33 +140,36 @@ impl StudioRenderer {
             rt,
             b,
             &self.fonts.small,
-            "首次刷机前请先执行「原厂整片备份」，刷入前会自动暂停串口监控防止端口占用。",
+            "首次刷机前请先执行原厂备份；写操作执行前会自动暂停串口监控并在独立终端二次确认。",
             RectF::new(240.0, 208.0, 690.0, 20.0),
             COL_MUTED,
             Align::Left,
             true,
         );
-        self.draw_button(
+        self.draw_button_styled(
             rt,
             b,
             BTN_BACKUP_FLASH,
-            "BACKUP FACTORY FLASH / 备份原厂固件",
+            "备份原厂固件（只读）",
             hover
                 .map(|(x, y)| BTN_BACKUP_FLASH.contains(x, y))
                 .unwrap_or(false),
-            rt_state.selected_port.is_some(),
-            Some(accent),
+            rt_state.selected_port.is_some() && !busy,
+            ButtonKind::Primary,
+            accent,
         );
-        self.draw_button(
+        self.line(rt, b, 585.0, 246.0, 585.0, 276.0, COL_RULE, 1.0);
+        self.draw_button_styled(
             rt,
             b,
             BTN_RESTORE_FLASH,
-            "SELECT BACKUP / 选择备份恢复",
+            "选择备份并恢复（覆写闪存）",
             hover
                 .map(|(x, y)| BTN_RESTORE_FLASH.contains(x, y))
                 .unwrap_or(false),
-            rt_state.selected_port.is_some(),
-            None,
+            rt_state.selected_port.is_some() && !busy,
+            ButtonKind::Danger { armed: false },
+            accent,
         );
 
         // 03 MONOLITH FIRMWARE FLASH
@@ -148,17 +177,17 @@ impl StudioRenderer {
             rt,
             b,
             304.0,
-            "03 · MONOLITH FIRMWARE FLASH / 一键刷入 5 页 Monolith 固件",
-            "ESP-IDF 6.1 USB OTA",
+            "03 · 刷写 Monolith 副屏固件",
+            "ESP-IDF 6.1 · USB / OTA",
         );
         let fw_line = match rt_state.firmware_kb {
             Some(kb) => match rt_state.firmware_tag {
                 Some(tag) => format!(
-                    "固件已就绪: case_subscreen_monitor.bin  ({:.1} KB · {})",
+                    "本地固件已就绪: case_subscreen_monitor.bin  ({:.1} KB · {})",
                     kb, tag
                 ),
                 None => format!(
-                    "固件已就绪: firmware/build/case_subscreen_monitor.bin  ({:.1} KB · 0 ERRORS)",
+                    "本地固件已就绪: firmware/build/case_subscreen_monitor.bin  ({:.1} KB)",
                     kb
                 ),
             },
@@ -178,11 +207,15 @@ impl StudioRenderer {
             Align::Left,
             true,
         );
-        let target_lbl = match rt_state.selected_port {
-            Some(p) => format!("FLASH MONOLITH FIRMWARE  →  {}  (打开终端显示烧录进度)", p),
-            None => "FLASH MONOLITH FIRMWARE  (请先连接 ESP32-P4 并选择 COM 串口)".to_string(),
+        let target_lbl = if busy {
+            "设备维护终端运行中 · 请在终端完成后继续".to_string()
+        } else {
+            match rt_state.selected_port {
+                Some(p) => format!("刷写 Monolith 固件至 {p}（打开终端确认并查看进度）"),
+                None => "刷写 Monolith 固件（请先连接副屏并选择上方 COM 串口）".to_string(),
+            }
         };
-        self.draw_button(
+        self.draw_button_styled(
             rt,
             b,
             BTN_FLASH_MONOLITH,
@@ -190,8 +223,9 @@ impl StudioRenderer {
             hover
                 .map(|(x, y)| BTN_FLASH_MONOLITH.contains(x, y))
                 .unwrap_or(false),
-            rt_state.selected_port.is_some() && rt_state.firmware_kb.is_some(),
-            Some(accent),
+            rt_state.selected_port.is_some() && rt_state.firmware_kb.is_some() && !busy,
+            ButtonKind::Danger { armed: false },
+            accent,
         );
 
         // 04 WINDOWS AUTOSTART & DEPLOY
@@ -199,13 +233,13 @@ impl StudioRenderer {
             rt,
             b,
             462.0,
-            "04 · AUTOSTART & DEPLOY / 开机自启与安装件更新",
-            "PROGRAM FILES · SHA-256",
+            "04 · 副屏服务自启任务与安装件维护",
+            "Program Files · SHA-256",
         );
         let auto_txt = if rt_state.autostart_enabled {
-            "自启任务: 已启用 (MonolithAgent · 独立高权限采集)"
+            "开机任务: 已启用 (MonolithAgent · 独立高权限硬件采集)"
         } else {
-            "自启任务: 未启用（桌面自带普通权限采集）"
+            "开机任务: 未启用（由桌面按普通权限拉起副屏服务）"
         };
         self.text(
             rt,
@@ -228,7 +262,7 @@ impl StudioRenderer {
             rt,
             b,
             &self.fonts.mono_sm,
-            &deploy_txt,
+            &shorten_middle(&deploy_txt, 82),
             RectF::new(240.0, 515.0, 690.0, 18.0),
             deploy_col,
             Align::Left,
@@ -236,17 +270,19 @@ impl StudioRenderer {
         );
         let update_lbl = if update_ready {
             if deploy.installed_hash.is_none() {
-                "INSTALL TO PROGRAM FILES".to_string()
+                "部署到 Program Files".to_string()
             } else {
                 format!(
-                    "UPDATE & RESTART ({})",
+                    "更新安装件 ({})",
                     short_hash(deploy.candidate_hash.as_deref())
                 )
             }
+        } else if deploy.installed_hash.is_none() || deploy.candidate_hash.is_none() {
+            "暂无可用安装件".to_string()
         } else {
-            "UP TO DATE / 已是最新".to_string()
+            "安装件已是最新".to_string()
         };
-        self.draw_button(
+        self.draw_button_styled(
             rt,
             b,
             BTN_UPDATE_INSTALL,
@@ -254,38 +290,42 @@ impl StudioRenderer {
             hover
                 .map(|(x, y)| BTN_UPDATE_INSTALL.contains(x, y))
                 .unwrap_or(false),
-            update_ready,
-            if update_ready { Some(accent) } else { None },
+            update_ready && !busy,
+            ButtonKind::Primary,
+            accent,
         );
-        self.draw_button(
+        self.draw_button_styled(
             rt,
             b,
             BTN_AUTOSTART_ON,
             if rt_state.autostart_enabled {
-                "AUTOSTART ON / 已启用自启"
+                "已启用开机自启"
             } else {
-                "ENABLE AUTOSTART / 启用自启"
+                "启用开机自启"
             },
             hover
                 .map(|(x, y)| BTN_AUTOSTART_ON.contains(x, y))
                 .unwrap_or(false),
-            !rt_state.autostart_enabled,
-            if !rt_state.autostart_enabled && !update_ready {
-                Some(accent)
+            !rt_state.autostart_enabled && !busy,
+            if rt_state.autostart_enabled {
+                ButtonKind::Selected
             } else {
-                None
+                ButtonKind::Normal
             },
+            accent,
         );
-        self.draw_button(
+        self.line(rt, b, 699.0, 550.0, 699.0, 578.0, COL_RULE, 1.0);
+        self.draw_button_styled(
             rt,
             b,
             BTN_AUTOSTART_OFF,
-            "DISABLE / 取消自启",
+            "停用开机自启",
             hover
                 .map(|(x, y)| BTN_AUTOSTART_OFF.contains(x, y))
                 .unwrap_or(false),
-            rt_state.autostart_enabled,
-            None,
+            rt_state.autostart_enabled && !busy,
+            ButtonKind::Danger { armed: false },
+            accent,
         );
 
         // Status line at bottom
@@ -293,10 +333,10 @@ impl StudioRenderer {
         self.text(
             rt,
             b,
-            &self.fonts.mono_sm,
-            &rt_state.status_msg,
-            RectF::new(240.0, 648.0, 690.0, 22.0),
-            accent,
+            &self.fonts.small,
+            &shorten_middle(rt_state.status_msg, 78),
+            RectF::new(240.0, 646.0, 690.0, 24.0),
+            if busy { COL_AMBER } else { COL_SILVER },
             Align::Left,
             true,
         );

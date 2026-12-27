@@ -599,7 +599,9 @@ fn disconnected(
         st.connected_port = None;
         st.reported = None;
         st.device_perf = None;
-        st.preview = None;
+        if st.preview.take().is_some() {
+            st.preview_revision = st.preview_revision.wrapping_add(1);
+        }
         st.gallery_manifest = None;
         st.preview_supported = false;
         st.device_firmware = None;

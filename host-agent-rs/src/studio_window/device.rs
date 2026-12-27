@@ -3,7 +3,7 @@ use super::*;
 impl StudioRenderer {
     pub(super) fn draw_tab_device(
         &self,
-        rt: &ID2D1HwndRenderTarget,
+        rt: &ID2D1RenderTarget,
         b: &ID2D1SolidColorBrush,
         rt_state: &StudioView<'_>,
         st: &SharedState,
@@ -18,7 +18,7 @@ impl StudioRenderer {
             rt,
             b,
             66.0,
-            "01 · LIVE TELEMETRY MATRIX / 实时硬件传感器",
+            "01 · 实时硬件传感器",
             &format!(
                 "#{} · {:.1} Hz · {:.0} ms · age {:.0} ms",
                 st.sample_count,
@@ -265,8 +265,8 @@ impl StudioRenderer {
             rt,
             b,
             258.0,
-            "02 · SERIAL PORTS & LINK DIAGNOSTICS / 串口与链路诊断",
-            "AUTO-PROBE 10S · RTS=0 SAFE",
+            "02 · 串口与采集权限诊断",
+            "自动探测 10s · RTS=0",
         );
 
         // Left port list box
@@ -409,35 +409,41 @@ impl StudioRenderer {
             true,
         );
 
-        self.draw_button(
+        self.draw_button_styled(
             rt,
             b,
             BTN_RESCAN_USB,
-            "RE-SCAN USB PORTS / 立即重扫串口",
+            "立即重新扫描 USB 串口",
             hover
                 .map(|(x, y)| BTN_RESCAN_USB.contains(x, y))
                 .unwrap_or(false),
             true,
-            Some(accent),
+            ButtonKind::Primary,
+            accent,
         );
         if rt_state.is_admin {
-            self.draw_button(
+            self.draw_button_styled(
                 rt,
                 b,
                 BTN_ELEVATE_ADMIN,
                 if st.rot180 {
-                    "FLIP 180° (PPA) · 当前: 180° 倒装"
+                    "旋转 180° · 当前: 倒装"
                 } else {
-                    "FLIP 180° (PPA) · 当前: 0° 正装"
+                    "旋转 180° · 当前: 正装"
                 },
                 hover
                     .map(|(x, y)| BTN_ELEVATE_ADMIN.contains(x, y))
                     .unwrap_or(false),
                 true,
-                if st.rot180 { Some(accent) } else { None },
+                if st.rot180 {
+                    ButtonKind::Selected
+                } else {
+                    ButtonKind::Normal
+                },
+                accent,
             );
         } else {
-            self.draw_button(
+            self.draw_button_styled(
                 rt,
                 b,
                 BTN_ELEVATE_ADMIN,
@@ -446,39 +452,18 @@ impl StudioRenderer {
                     .map(|(x, y)| BTN_ELEVATE_ADMIN.contains(x, y))
                     .unwrap_or(false),
                 true,
-                Some(COL_AMBER),
+                ButtonKind::Primary,
+                COL_AMBER,
             );
         }
 
-        // 03 LIVE PROTOCOL FRAME + GALLERY POSTER UPLOADER (drag & drop supported!)
+        // 03 LIVE PROTOCOL FRAME & DEVICE DIAGNOSTICS (gallery buttons moved exclusively to 05 画廊)
         self.draw_section_header(
             rt,
             b,
             474.0,
-            "03 · TELEMETRY & 7MB GALLERY / 协议与画廊传图",
-            "",
-        );
-        self.draw_button(
-            rt,
-            b,
-            BTN_UPLOAD_POSTER,
-            "POSTER / GIF 传图",
-            hover
-                .map(|(x, y)| BTN_UPLOAD_POSTER.contains(x, y))
-                .unwrap_or(false),
-            st.connected_port.is_some(),
-            Some(accent),
-        );
-        self.draw_button(
-            rt,
-            b,
-            BTN_CLEAR_GALLERY,
-            "CLEAR / 清空",
-            hover
-                .map(|(x, y)| BTN_CLEAR_GALLERY.contains(x, y))
-                .unwrap_or(false),
-            st.connected_port.is_some(),
-            None,
+            "03 · 协议帧与副屏性能诊断",
+            "画廊传图与清理请前往 05 画廊",
         );
         let frame_box = RectF::new(240.0, 508.0, 690.0, 123.0);
         self.fill_rect(rt, b, frame_box, COL_RAIL);
