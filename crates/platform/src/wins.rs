@@ -160,6 +160,30 @@ impl Lister {
 pub fn foreground() -> isize {
     unsafe { id(GetForegroundWindow()) }
 }
+/// On some Windows 11 builds the search field receives foreground even
+/// before Start is painted. Search by itself leaves the Start host cloaked.
+pub fn native_start(h: isize) -> bool {
+    const START: &str = "StartMenuExperienceHost.exe";
+    let Some(path) = process_path(pid(hwnd(h))) else { return false };
+    let exe = path.rsplit('\\').next().unwrap_or_default();
+    if exe.eq_ignore_ascii_case(START) {
+        return true;
+    }
+    if !exe.eq_ignore_ascii_case("SearchHost.exe") {
+        return false;
+    }
+    unsafe {
+        let mut after = None;
+        while let Ok(w) = FindWindowExW(None, after, w!("Windows.UI.Core.CoreWindow"), None) {
+            after = Some(w);
+            if w != hwnd(h) && IsWindowVisible(w).as_bool() && !cloaked(w) && process_path(pid(w)).is_some_and(|p| p.rsplit('\\').next().is_some_and(|name| name.eq_ignore_ascii_case(START))) {
+                return true;
+            }
+        }
+    }
+    false
+}
+
 /// The window itself, or the main one if it is a dialog of it.
 pub fn root_owner(h: isize) -> isize {
     unsafe { id(GetAncestor(hwnd(h), GA_ROOTOWNER)) }

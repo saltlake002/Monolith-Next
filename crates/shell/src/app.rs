@@ -78,6 +78,7 @@ pub enum Tick {
     TrayClick,
     /// Give a tray app time to take focus or finish exiting.
     TrayMenu,
+    StartReturn,
 }
 
 struct TrayMenu {
@@ -122,6 +123,63 @@ pub struct Services {
     pub stats: Option<Sender<StatsReq>>,
     pub clips: Option<Sender<()>>,
     pub loader: Loader,
+}
+
+/// Full-screen games may own input at a higher integrity level than the desktop.
+/// Keep the original target through the brief transition out of exclusive mode.
+#[derive(Default)]
+struct StartHandoff {
+    origin: Option<(isize, isize)>,
+    left: Option<Instant>,
+    redirected: Option<Instant>,
+    pending: Option<StartReturn>,
+}
+
+struct StartReturn {
+    game: isize,
+    monitor: isize,
+    returned: Option<Instant>,
+    until: Instant,
+}
+
+impl StartReturn {
+    // Windows may briefly report the game while its own activation is still
+    // in flight. Taking focus synchronously there can lose it again.
+    fn ready(&mut self, front: isize, now: Instant) -> bool {
+        if front != self.game {
+            self.returned = None;
+            return false;
+        }
+        now < self.until && now.duration_since(*self.returned.get_or_insert(now)) >= Duration::from_millis(30)
+    }
+}
+
+impl StartHandoff {
+    fn observe(&mut self, front: isize, monitor: Option<isize>, now: Instant) {
+        if let Some(m) = monitor {
+            self.origin = Some((front, m));
+            self.left = None;
+            self.redirected = None;
+        } else if self.origin.is_some() && now.duration_since(*self.left.get_or_insert(now)) >= Duration::from_millis(650) {
+            self.origin = None;
+        }
+    }
+
+    fn redirect(&mut self, now: Instant, native: bool, explicit: bool) -> Option<(isize, isize)> {
+        if !native {
+            return None;
+        }
+        let origin = self.origin.take()?;
+        if explicit {
+            return None;
+        }
+        self.redirected = Some(now);
+        Some(origin)
+    }
+
+    fn duplicate(&mut self, now: Instant) -> bool {
+        self.redirected.take().is_some_and(|at| now.duration_since(at) < Duration::from_millis(120))
+    }
 }
 
 /// How it was started.
@@ -190,6 +248,7 @@ pub struct App {
     /// The screen where the pointer called the bar back.
     pub revealed: Option<isize>,
     pub game: bool,
+    start_handoff: StartHandoff,
     visible: bool,
     listening: bool,
     used: (String, i64),
@@ -295,6 +354,7 @@ impl App {
             reached: vec![],
             revealed: None,
             game: false,
+            start_handoff: StartHandoff::default(),
             visible: true,
             listening: false,
             used: (String::new(), util::now()),
@@ -715,6 +775,10 @@ impl App {
             }
             Tick::TrayClick => self.tray_click = None,
             Tick::TrayMenu => self.tray_foreground(true),
+            Tick::StartReturn => {
+                let front = wins::foreground();
+                self.follow_start(front, wins::fullscreen(front));
+            }
         }
     }
 
@@ -910,7 +974,12 @@ impl App {
                     self.say("Monolith", &e.to_string());
                 }
             }
-            Msg::Key(k) => self.key(k),
+            Msg::Key(k) => {
+                // The hook and the shell notification may report the same tap in either order.
+                if k != keys::Key::Win || self.panel() != Some(&What::Start) || !self.start_handoff.duplicate(Instant::now()) {
+                    self.key(k);
+                }
+            }
             Msg::Players(players) => {
                 st.players = players;
                 self.dirty |= topic::PLAYERS;
@@ -965,7 +1034,11 @@ impl App {
             Msg::Notes(e) => self.notes(e),
             Msg::Tray(e) => self.tray(e),
             Msg::Windows(wins::Change::List) => self.after(Tick::Windows, 40),
-            Msg::Windows(wins::Change::Foreground) => self.tray_foreground(false),
+            Msg::Windows(wins::Change::Foreground) => {
+                self.tray_foreground(false);
+                let front = wins::foreground();
+                self.follow_start(front, wins::fullscreen(front));
+            }
             Msg::Windows(wins::Change::Moved) => self.after(Tick::Look, 60),
             Msg::Windows(wins::Change::Taskbar) => {
                 if !self.run.trial {
@@ -1391,10 +1464,47 @@ impl App {
         }
     }
 
+    /// Some games keep the hook from seeing the tap. Native Start holds the
+    /// foreground until its closing animation ends, so resume on focus return.
+    fn follow_start(&mut self, front: isize, full: Option<isize>) {
+        let cfg = &self.st.cfg;
+        if self.run.trial || self.run.hands_off || !self.visible || !cfg.general.win_key || cfg.games.release_keys || self.screens.is_empty() {
+            self.start_handoff = StartHandoff::default();
+            return;
+        }
+        let now = Instant::now();
+        if let Some(mut p) = self.start_handoff.pending.take() {
+            self.cancel(Tick::StartReturn);
+            if now < p.until && wins::exists(p.game) && self.screen(p.monitor).is_some() {
+                if p.ready(front, now) {
+                    self.open(What::Start, Some(p.monitor), None);
+                    self.before = p.game;
+                } else if !self.screens.iter().any(|s| s.input == front) {
+                    self.start_handoff.pending = Some(p);
+                    self.after(Tick::StartReturn, 32);
+                }
+                return;
+            }
+        }
+        self.start_handoff.observe(front, full, now);
+        if full.is_some() || front == 0 || self.start_handoff.origin.is_none() {
+            return;
+        }
+        let Some((game, monitor)) = self.start_handoff.redirect(now, wins::native_start(front), keys::system_start_requested()) else { return };
+        if !wins::exists(game) || self.screen(monitor).is_none() || wins::foreground() != front {
+            return;
+        }
+        if keys::dismiss_start(front) {
+            self.start_handoff.pending = Some(StartReturn { game, monitor, returned: None, until: now + Duration::from_millis(700) });
+            self.after(Tick::StartReturn, 32);
+        }
+    }
+
     /// Step aside on screens where something covers everything; let go of the keys during games.
     pub fn look_around(&mut self) {
         let front = wins::foreground();
         let front_screen = wins::fullscreen(front);
+        self.follow_start(front, front_screen);
         let mut covered: Vec<isize> = vec![];
         self.reached.clear();
         for s in &self.screens {
@@ -2151,4 +2261,51 @@ pub fn start(run: Run) -> Result<()> {
     unsafe { windows::Win32::System::Ole::OleInitialize(None)? };
     App::new(run)?.main_loop();
     Ok(())
+}
+
+#[cfg(test)]
+mod start_tests {
+    use super::*;
+
+    #[test]
+    fn native_start_after_exclusive_game_is_handled_once() {
+        let t = Instant::now();
+        let mut route = StartHandoff::default();
+        route.observe(12, Some(2), t);
+        let later = t + Duration::from_secs(600);
+        route.observe(0, None, later);
+        assert_eq!(route.redirect(later, false, false), None);
+        let menu = later + Duration::from_millis(100);
+        assert_eq!(route.redirect(menu, true, false), Some((12, 2)));
+        assert_eq!(route.redirect(menu, true, false), None);
+        assert!(route.duplicate(menu));
+        assert!(!route.duplicate(menu));
+    }
+
+    #[test]
+    fn activation_waits_for_a_stable_return_and_expires() {
+        let t = Instant::now();
+        let at = |ms| t + Duration::from_millis(ms);
+        let mut p = StartReturn { game: 42, monitor: 1, returned: None, until: at(700) };
+        assert!(!p.ready(42, at(100)));
+        assert!(!p.ready(0, at(111)));
+        assert!(!p.ready(9, at(145)));
+        assert!(!p.ready(42, at(215)));
+        assert!(p.ready(42, at(248)));
+        assert!(!p.ready(42, at(720)));
+    }
+
+    #[test]
+    fn desktop_and_explicit_windows_start_are_left_alone() {
+        let t = Instant::now();
+        let mut route = StartHandoff::default();
+        assert_eq!(route.redirect(t, true, false), None);
+        route.observe(12, Some(2), t);
+        assert_eq!(route.redirect(t, true, true), None);
+        assert_eq!(route.redirect(t, true, false), None);
+        route.observe(13, Some(1), t);
+        route.observe(14, None, t);
+        route.observe(15, None, t + Duration::from_secs(1));
+        assert_eq!(route.redirect(t + Duration::from_secs(1), true, false), None);
+    }
 }

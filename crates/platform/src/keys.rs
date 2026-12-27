@@ -40,6 +40,13 @@ pub static SWITCHING: AtomicBool = AtomicBool::new(false);
 static THREAD: AtomicU32 = AtomicU32::new(0);
 /// When keys for a screenshot were pressed last, in milliseconds since the start of Windows; 0 for never.
 static SNIP: AtomicU64 = AtomicU64::new(0);
+static CTRL_ESC: AtomicU64 = AtomicU64::new(0);
+
+/// Ctrl+Esc is an explicit request for Windows Start, including over a game.
+pub fn system_start_requested() -> bool {
+    let at = CTRL_ESC.load(Relaxed);
+    unsafe { GetAsyncKeyState(VK_CONTROL.0 as i32) < 0 || at != 0 && GetTickCount64().saturating_sub(at) < 750 }
+}
 
 /// Seconds since keys for a screenshot were pressed: Print Screen or Win+Shift+S.
 pub fn since_snip() -> Option<u64> {
@@ -205,7 +212,8 @@ impl Machine {
                     return Verdict { swallow: true, mask: false, key: (down && !was).then_some(k) };
                 }
             }
-            if down {
+            // Auto-repeat from a movement key held before Win is not a new chord.
+            if down && !was {
                 self.used = true;
             }
         }
@@ -229,6 +237,18 @@ fn mask_key() {
 fn press(v: VIRTUAL_KEY, up: bool) -> INPUT {
     INPUT { r#type: INPUT_KEYBOARD, Anonymous: INPUT_0 { ki: KEYBDINPUT { wVk: v, dwFlags: if up { KEYEVENTF_KEYUP } else { Default::default() }, dwExtraInfo: OURS, ..Default::default() } } }
 }
+/// Windows locks the foreground while Start is up. Send one paired Escape
+/// only to a confirmed Start transition, never to an arbitrary foreground app.
+pub fn dismiss_start(front: isize) -> bool {
+    let pair = [press(VK_ESCAPE, false), press(VK_ESCAPE, true)];
+    unsafe {
+        if [VK_LWIN, VK_RWIN, VK_CONTROL, VK_MENU, VK_ESCAPE].iter().any(|k| GetAsyncKeyState(k.0 as i32) < 0) {
+            return false;
+        }
+        crate::wins::native_start(front) && crate::wins::foreground() == front && SendInput(&pair, size_of::<INPUT>() as i32) == 2
+    }
+}
+
 /// Press Ctrl+V for the user.
 pub fn paste() {
     unsafe {
@@ -250,6 +270,9 @@ unsafe extern "system" fn hook(code: i32, w: WPARAM, l: LPARAM) -> LRESULT {
                 let v = STATE.with_borrow_mut(|(m, post)| {
                     let held = |v: VIRTUAL_KEY| GetAsyncKeyState(v.0 as i32) < 0;
                     let v = VIRTUAL_KEY(k.vkCode as u16);
+                    if down && v == VK_ESCAPE && held(VK_CONTROL) {
+                        CTRL_ESC.store(GetTickCount64(), Relaxed);
+                    }
                     if v == VK_SNAPSHOT || down && v == VK_S && held(VK_SHIFT) && (held(VK_LWIN) || held(VK_RWIN)) {
                         SNIP.store(GetTickCount64(), Relaxed);
                     }
@@ -343,6 +366,15 @@ mod tests {
         // Win+E, Win+Shift+S
         for keys in [&[(LWIN, true), (0x45, true), (0x45, false), (LWIN, false)][..], &[(LWIN, true), (VK_LSHIFT.0, true), (0x53, true), (0x53, false), (VK_LSHIFT.0, false), (LWIN, false)]] {
             assert!(run(&mut Machine::default(), &ALL, keys).iter().all(|v| *v == Verdict::default()));
+        }
+    }
+    #[test]
+    fn held_movement_does_not_consume_the_first_win_tap() {
+        for win in [LWIN, VK_RWIN.0] {
+            let taps = run(&mut Machine::default(), &ALL, &[(0x57, true), (win, true), (0x57, true), (win, false), (0x57, false)]);
+            assert_eq!(taps[3].key, Some(Key::Win));
+            assert!(taps[3].mask);
+            assert!(taps.iter().all(|tap| !tap.swallow));
         }
     }
     #[test]
