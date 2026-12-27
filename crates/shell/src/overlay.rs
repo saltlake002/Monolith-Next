@@ -236,13 +236,18 @@ impl Overlay {
             kept_off: false,
             hide_at: None,
         };
+        win::exclude_from_capture(show, st.cfg.bar.island);
         win::visible(show, true);
         win::visible(input, true);
         Ok(o)
     }
     fn shadow(st: &State) -> f32 {
         if st.cfg.bar.island {
-            0.48
+            if st.pal.dark {
+                0.85
+            } else {
+                0.65
+            }
         } else if st.pal.dark {
             1.0
         } else {
@@ -256,6 +261,7 @@ impl Overlay {
 
     /// Glass made of a blurred picture of the wallpaper; `None` for live blur or a plain colour.
     pub fn restyle(&mut self, st: &State, motion: Motion, solid: bool, wall: Option<&Rc<Bitmap>>) -> Result<()> {
+        win::exclude_from_capture(self.show, st.cfg.bar.island && !solid && wall.is_none());
         let backdrop = match wall {
             _ if solid => Backdrop::Solid,
             Some(b) => {
@@ -440,6 +446,20 @@ impl Overlay {
             self.pictures(motion);
         }
         self.mask(st);
+        if st.cfg.bar.island {
+            let now = Instant::now();
+            let origin = (self.m.x, self.m.y);
+            if self.side.shows(Island::Pill) {
+                if let Some(p) = self.surface(Slot::Bar(Island::Pill)) {
+                    let _ = p.glass.refract(now, origin);
+                }
+            }
+            for slot in [Slot::Pop, Slot::Sheet, Slot::Menu] {
+                if let Some(p) = self.surface(slot) {
+                    let _ = p.glass.refract(now, origin);
+                }
+            }
+        }
         Ok(())
     }
 
@@ -628,6 +648,12 @@ impl Overlay {
     pub fn island(&self, i: Island) -> Option<Rect> {
         self.bar.iter().find(|b| b.0 == i).map(|b| b.1.rect)
     }
+    /// Whether the island-mode glass has finished folding back into the compact pill. A sheet
+    /// grows and shrinks by morphing the same glass, so it must not leave halfway through that
+    /// retreat.
+    pub fn island_at_rest(&self, now: Instant) -> bool {
+        self.bar.iter().find(|(i, _)| *i == Island::Pill).is_none_or(|(_, s)| matches!(s.what, What::Island(_)) && s.glass.settled(now))
+    }
 
     /// The pointer is over the apps, at `x` in units of the interface, or no longer there.
     pub fn magnify(&self, x: Option<f32>, motion: Motion) {
@@ -698,13 +724,24 @@ impl Overlay {
             self.unseen |= !was.shows(Island::Pill) && self.alone != alone;
             self.alone = alone;
         }
+        let now = Instant::now();
         let time = self.carry(st, motion, from, |i| Some(side.shows(i)).filter(|on| *on != was.shows(i)));
         if side == Side::Gone {
-            if let Some(s) = self.surface(Slot::Bar(Island::Pill)) {
-                s.glass.clear_refraction();
+            // Keep the last optical frame on the way out instead of snapping to the flat tint
+            // before the fade starts. After a shrink the target has already been reached, so
+            // take a fresh pill-sized sample; an abrupt hide (a full-screen app took the
+            // screen) still falls back until the glass comes to rest again.
+            if st.cfg.bar.island {
+                if let Some(s) = self.surface(Slot::Bar(Island::Pill)) {
+                    if s.glass.settled(now) {
+                        let _ = s.glass.refract(now, (self.m.x, self.m.y));
+                    } else {
+                        s.glass.clear_refraction();
+                    }
+                }
             }
             // Gone from the screen altogether, so the system can hand it to the video or the game.
-            self.hide_at = Some(Instant::now() + time + Duration::from_millis(60));
+            self.hide_at = Some(now + time + Duration::from_millis(60));
             if !self.kept_off {
                 win::raise(self.input);
             }
@@ -855,6 +892,9 @@ impl Overlay {
         if self.hide_at.is_some_and(|t| now >= t) {
             self.hide_at = None;
             win::visible(self.show, false);
+            for (_, s) in &self.bar {
+                s.glass.clear_refraction();
+            }
         }
         soon(self.hide_at);
         next

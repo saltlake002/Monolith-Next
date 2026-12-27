@@ -132,7 +132,7 @@ pub fn key(st: &State, w: &What) -> Key {
 pub fn size(st: &State, sh: &Shared, ctx: Ctx, w: &What) -> (f32, f32) {
     match w {
         What::Island(i) => bar::size(st, sh, ctx, *i),
-        What::Control => (416., 428.),
+        What::Control => (420., 428.),
         What::Home => home::size(st, ctx),
         What::Start => start::size(st, ctx),
         What::Code => bar::CODE_SIZE,
@@ -161,12 +161,20 @@ fn swatch(t: &str) -> Option<smooth_core::color::Color> {
 pub fn radius(w: &What, h: f32) -> f32 {
     match w {
         What::Island(_) => (h / 2.0).min(24.0),
-        What::Control => 32.0,
+        What::Control => 36.0,
         What::Menu(_) => 18.0,
         What::Carried(_) => 15.0,
         What::Tip(_) => 11.0,
         What::Widget(_) | What::Weather | What::Windows(_) => 24.0,
         _ => 28.0,
+    }
+}
+
+/// Inner secondary liquid-glass lenses inside a panel (in panel-local DIPs).
+pub fn sub_lenses(w: &What, area: smooth_core::Rect) -> Vec<smooth_compose::Shape> {
+    match w {
+        What::Control => island::sub_lenses(area),
+        _ => Vec::new(),
     }
 }
 

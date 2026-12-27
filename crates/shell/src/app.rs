@@ -57,6 +57,8 @@ pub enum Tick {
     Level,
     Reveal,
     IslandEdge,
+    /// The island has finished folding back; let it leave if it should hide.
+    IslandRest,
     /// Is the window on the pointer still wanted there?
     Haul,
     /// Icons of what is being started hop again.
@@ -188,6 +190,7 @@ impl StartHandoff {
 pub struct Run {
     pub desktop_only: bool,
     pub display: bool,
+    pub island: bool,
     /// Beside the Windows taskbar: no keys taken, nothing hidden.
     pub trial: bool,
     /// Never take the keyboard; for automatic checks.
@@ -284,10 +287,19 @@ pub fn file(name: &str) -> PathBuf {
     util::data_dir().join(name)
 }
 
+/// An island that is still folding back into its pill must finish the retreat before the
+/// carrier may fade it away. A full-screen takeover still leaves at once.
+fn island_waits_for_retreat(island: bool, side: Side, full: bool, game: bool, at_rest: bool) -> bool {
+    island && side == Side::Gone && !full && !game && !at_rest
+}
+
 impl App {
     pub fn new(run: Run) -> Result<App> {
         let _ = std::fs::create_dir_all(util::data_dir());
-        let cfg = Config::load(&file("config.toml"));
+        let mut cfg = Config::load(&file("config.toml"));
+        if run.island {
+            cfg.bar.island = true;
+        }
         let look = util::system_look();
         win::register()?;
         let host = win::host()?;
@@ -536,7 +548,8 @@ impl App {
             _ => None,
         };
         if self.st.cfg.bar.island && self.visible && !self.game && !self.run.hands_off && self.screens.iter().any(|s| !self.covered.contains(&s.m.id)) {
-            self.after(Tick::IslandEdge, 70);
+            let cadence = if self.panel().is_some() || self.shown.menu.is_some() { 33 } else { 65 };
+            self.after(Tick::IslandEdge, cadence);
         } else {
             self.edge_since = None;
             self.cancel(Tick::IslandEdge);
@@ -703,6 +716,7 @@ impl App {
                 }
             }
             Tick::IslandEdge => self.island_edge(),
+            Tick::IslandRest => self.aside(),
             Tick::Reveal => {
                 if let Some(s) = self.screens.iter().find(|s| s.side != Side::Here && !self.covered.contains(&s.m.id) && self.at_edge(s)) {
                     self.revealed = Some(s.m.id);
@@ -1597,6 +1611,7 @@ impl App {
     }
     /// Show as much of the bar on each screen as is wanted there.
     pub fn aside(&mut self) {
+        let now = Instant::now();
         for n in 0..self.screens.len() {
             let id = self.screens[n].m.id;
             let full = self.covered.contains(&id);
@@ -1628,9 +1643,20 @@ impl App {
                 })
             };
             if s.side != side {
-                let from = self.along(&self.screens[n]);
-                self.screens[n].step_aside(&self.st, self.motion, side, from);
-                self.dirty |= topic::CLOCK;
+                // Closing the control centre folds the same glass back into the pill. Let that
+                // spring finish before the carrier starts fading it out; otherwise the retreat
+                // is cut off halfway and the island never visibly returns to its compact shape.
+                // A full-screen takeover still leaves at once.
+                let folding = island_waits_for_retreat(self.st.cfg.bar.island, side, full, self.game, self.screens[n].island_at_rest(now));
+                if folding {
+                    if !self.waiting(Tick::IslandRest) {
+                        self.after(Tick::IslandRest, 16);
+                    }
+                } else {
+                    let from = self.along(&self.screens[n]);
+                    self.screens[n].step_aside(&self.st, self.motion, side, from);
+                    self.dirty |= topic::CLOCK;
+                }
             }
             if pointed {
                 self.after(Tick::Look, 400);
@@ -1672,12 +1698,20 @@ impl App {
         if !self.st.cfg.bar.island || !self.visible || self.game || self.run.hands_off {
             return;
         }
-        self.after(Tick::IslandEdge, 70);
+        let cadence = if self.panel().is_some() || self.shown.menu.is_some() { 33 } else { 65 };
+        self.after(Tick::IslandEdge, cadence);
         let now = Instant::now();
         for s in &self.screens {
-            if s.side.shows(Island::Pill) && !self.covered.contains(&s.m.id) {
-                if let Some(p) = s.surface(Slot::Bar(Island::Pill)).filter(|p| matches!(p.what, What::Island(Island::Pill) | What::Control)) {
-                    let _ = p.glass.refract(now, (s.m.x, s.m.y));
+            if !self.covered.contains(&s.m.id) {
+                if s.side.shows(Island::Pill) {
+                    if let Some(p) = s.surface(Slot::Bar(Island::Pill)) {
+                        let _ = p.glass.refract(now, (s.m.x, s.m.y));
+                    }
+                }
+                for slot in [Slot::Pop, Slot::Sheet, Slot::Menu] {
+                    if let Some(p) = s.surface(slot) {
+                        let _ = p.glass.refract(now, (s.m.x, s.m.y));
+                    }
                 }
             }
         }
@@ -2414,5 +2448,15 @@ mod start_tests {
         route.observe(14, None, t);
         route.observe(15, None, t + Duration::from_secs(1));
         assert_eq!(route.redirect(t + Duration::from_secs(1), true, false), None);
+    }
+
+    #[test]
+    fn island_finishes_folding_before_it_leaves() {
+        assert!(island_waits_for_retreat(true, Side::Gone, false, false, false));
+        assert!(!island_waits_for_retreat(true, Side::Gone, false, false, true));
+        assert!(!island_waits_for_retreat(false, Side::Gone, false, false, false));
+        assert!(!island_waits_for_retreat(true, Side::Pill, false, false, false));
+        assert!(!island_waits_for_retreat(true, Side::Gone, true, false, false));
+        assert!(!island_waits_for_retreat(true, Side::Gone, false, true, false));
     }
 }

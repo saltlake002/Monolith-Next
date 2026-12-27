@@ -46,10 +46,11 @@ pub struct GlassStyle {
 
 impl GlassStyle {
     pub fn new(gfx: &Rc<Gfx>, backdrop: Backdrop, scale: f32, strength: f32) -> Result<GlassStyle> {
-        let (reach, corner) = ((34.0 * scale).round(), (22.0 * scale).round());
+        // Keep `2 * corner <= 38 * scale` so NineGrid insets never collide even on a 38 DIP capsule!
+        let (reach, corner) = ((40.0 * scale).round(), (18.0 * scale).round());
         let inset = reach + corner;
         let n = (inset * 2.0) as u32 + 2;
-        let px = shadow_pixels(n, reach, corner, strength);
+        let px = shadow_pixels(n, reach, corner, scale, strength);
         let layer = gfx.layer()?;
         layer.paint(n as f32, n as f32, 1.0, |p| p.raw(n, n, &px))?;
         layer.stretch()?;
@@ -60,19 +61,33 @@ impl GlassStyle {
     }
 }
 
-fn shadow_pixels(n: u32, reach: f32, corner: f32, strength: f32) -> Vec<u8> {
+/// Smooth Gaussian complementary error function `0.5 * erfc(x / sqrt(2))` (normal CDF `Phi(-x)`).
+#[inline]
+fn gaussian_step(x: f32) -> f32 {
+    let z = (x * std::f32::consts::FRAC_1_SQRT_2).abs();
+    let t = 1.0 / (1.0 + 0.3275911 * z);
+    let poly = t * (0.2548296 + t * (-0.28449674 + t * (1.4214137 + t * (-1.453152 + t * 1.0614054))));
+    let erfc_z = poly * (-z * z).exp();
+    0.5 * if x >= 0.0 { erfc_z } else { 2.0 - erfc_z }
+}
+
+fn shadow_pixels(n: u32, reach: f32, corner: f32, scale: f32, strength: f32) -> Vec<u8> {
     let half = n as f32 / 2.0;
     let edge = half - reach;
+    let sigma = (12.0 * scale).max(2.0);
+    let ao_sigma = (2.0 * scale).max(1.0);
     let mut out = Vec::with_capacity((n * n * 4) as usize);
     for y in 0..n {
         for x in 0..n {
             let (px, py) = ((x as f32 + 0.5 - half).abs(), (y as f32 + 0.5 - half).abs());
             let (qx, qy) = (px - edge + corner, py - edge + corner);
             let d = qx.max(0.0).hypot(qy.max(0.0)) + qx.max(qy).min(0.0) - corner;
-            // A wide soft fall-off plus a tight contact shadow.
-            let soft = (1.0 - (d / reach + 0.12).clamp(0.0, 1.0)).powi(3) * 0.62;
-            let tight = (1.0 - (d / (reach * 0.22)).clamp(0.0, 1.0)).powi(2) * 0.30;
-            let a = ((soft + tight) * strength).clamp(0.0, 1.0);
+            // True Quartz-style 2D Gaussian convolution (`gaussian_step` has NO flat `d.max(0)` plateau!)
+            // plus a whisper-light contact AO right at the boundary, tapering cleanly to 0 at `reach`.
+            let window = 1.0 - ((d / reach).clamp(0.0, 1.0)).powi(4);
+            let penumbra = gaussian_step(d / sigma) * 0.42;
+            let contact = gaussian_step(d / ao_sigma) * 0.05;
+            let a = ((penumbra + contact) * window * strength).clamp(0.0, 1.0);
             out.extend_from_slice(&[0, 0, 0, (a * 255.0).round() as u8]);
         }
     }
@@ -92,13 +107,14 @@ pub struct Glass {
     pub root: ContainerVisual,
     props: CompositionPropertySet,
     backdrop: SpriteVisual,
+    refract_layer: SpriteVisual,
     tint: SpriteVisual,
-    sheen: SpriteVisual,
     reflection: SpriteVisual,
     lens: SpriteVisual,
-    rays: RefCell<Option<crate::optics::Refraction>>,
-    material: Cell<Option<(f32, bool)>>,
-    profile: Cell<Option<(f32, f32, f32)>>,
+    rays: RefCell<Option<(Shape, crate::optics::Refraction)>>,
+    sub_lenses: RefCell<Vec<Shape>>,
+    material: Cell<Option<(f32, bool, crate::optics::Tone)>>,
+    profile: Cell<Option<(f32, f32, f32, bool)>>,
     light: RefCell<Option<CompositionRadialGradientBrush>>,
     shadow: SpriteVisual,
     rim: ShapeVisual,
@@ -112,6 +128,9 @@ pub struct Glass {
     pressed: Cell<bool>,
     lifted: Cell<f32>,
     fade_until: Cell<Option<Instant>>,
+    /// The current target is a smaller outline than the previous one (the island closing into
+    /// its pill), so its optical bitmap would not fit the still larger live glass.
+    shrinking: Cell<bool>,
     /// Blurs what other glass of the same window shows underneath.
     frost: RefCell<Option<SpriteVisual>>,
 }
@@ -146,11 +165,11 @@ impl Glass {
         let body = c.CreateContainerVisual()?;
         body.SetSize(Vector2 { X: overlay.0, Y: overlay.1 })?;
         body.SetClip(&c.CreateGeometricClipWithGeometry(&geo)?)?;
-        let (backdrop, tint) = (c.CreateSpriteVisual()?, c.CreateSpriteVisual()?);
-        let sheen = c.CreateSpriteVisual()?;
+        let (backdrop, refract_layer, tint) = (c.CreateSpriteVisual()?, c.CreateSpriteVisual()?, c.CreateSpriteVisual()?);
         let reflection = c.CreateSpriteVisual()?;
         let lens = c.CreateSpriteVisual()?;
-        for v in [&backdrop, &tint, &lens, &sheen, &reflection] {
+        // Physical optical order: backdrop -> refracted outer meniscus -> crystal volume tint -> bevel caustics -> surface reflection.
+        for v in [&backdrop, &refract_layer, &tint, &lens, &reflection] {
             v.StartAnimation(h!("Offset"), &pos3)?;
             v.StartAnimation(h!("Size"), &size)?;
             body.Children()?.InsertAtTop(v)?;
@@ -164,18 +183,17 @@ impl Glass {
         let line = c.CreateRoundedRectangleGeometry()?;
         line.StartAnimation(h!("Offset"), &expr(h!("Vector2(g.px - g.w * g.ax + 0.5, g.py - g.h * g.ay + 0.5)"))?)?;
         line.StartAnimation(h!("Size"), &expr(h!("Vector2(Max(g.w - 1, 0), Max(g.h - 1, 0))"))?)?;
-        line.StartAnimation(h!("CornerRadius"), &expr(h!("Vector2(Min(g.r, g.h / 2) - 0.5, Min(g.r, g.h / 2) - 0.5)"))?)?;
+        line.StartAnimation(h!("CornerRadius"), &expr(h!("Vector2(Max(Min(g.r, g.h / 2) - 0.5, 0), Max(Min(g.r, g.h / 2) - 0.5, 0))"))?)?;
         let shape = c.CreateSpriteShapeWithGeometry(&line)?;
         shape.SetStrokeThickness(1.0)?;
         rim.Shapes()?.Append(&shape)?;
-        // A second, softer reflection just inside the edge. Both contours follow the
-        // compositor spring, including while the capsule changes its corner radius.
+        // Contiguous inner meniscus cushion (1.0..2.4px, zero gap so it never reads as a double border).
         let bevel = c.CreateRoundedRectangleGeometry()?;
-        bevel.StartAnimation(h!("Offset"), &expr(h!("Vector2(g.px - g.w * g.ax + 2, g.py - g.h * g.ay + 2)"))?)?;
-        bevel.StartAnimation(h!("Size"), &expr(h!("Vector2(Max(g.w - 4, 0), Max(g.h - 4, 0))"))?)?;
-        bevel.StartAnimation(h!("CornerRadius"), &expr(h!("Vector2(Max(Min(g.r, g.h / 2) - 2, 0), Max(Min(g.r, g.h / 2) - 2, 0))"))?)?;
+        bevel.StartAnimation(h!("Offset"), &expr(h!("Vector2(g.px - g.w * g.ax + 1.4, g.py - g.h * g.ay + 1.4)"))?)?;
+        bevel.StartAnimation(h!("Size"), &expr(h!("Vector2(Max(g.w - 2.8, 0), Max(g.h - 2.8, 0))"))?)?;
+        bevel.StartAnimation(h!("CornerRadius"), &expr(h!("Vector2(Max(Min(g.r, g.h / 2) - 1.4, 0), Max(Min(g.r, g.h / 2) - 1.4, 0))"))?)?;
         let inner = c.CreateSpriteShapeWithGeometry(&bevel)?;
-        inner.SetStrokeThickness(2.)?;
+        inner.SetStrokeThickness(1.4)?;
         rim.Shapes()?.Append(&inner)?;
 
         let kids = root.Children()?;
@@ -189,11 +207,12 @@ impl Glass {
             root,
             props,
             backdrop,
+            refract_layer,
             tint,
-            sheen,
             reflection,
             lens,
             rays: RefCell::new(None),
+            sub_lenses: RefCell::new(Vec::new()),
             material: Cell::new(None),
             profile: Cell::new(None),
             light: RefCell::new(None),
@@ -207,6 +226,7 @@ impl Glass {
             pressed: Cell::new(false),
             lifted: Cell::new(0.0),
             fade_until: Cell::new(None),
+            shrinking: Cell::new(false),
             frost: RefCell::new(None),
         })
     }
@@ -230,29 +250,49 @@ impl Glass {
 
     pub fn style(&self, s: &GlassStyle, p: &Palette, crystal: bool) -> Result<()> {
         let c = &self.gfx.compositor;
+        let clear = crystal && !matches!(s.backdrop, Backdrop::Solid);
+        let density = p.tint.0.a.clamp(0.30, 0.95);
+        let tone = crate::optics::Tone::new(p.dark, density);
+        let apply_backdrop = |source: &CompositionBrush| -> Result<CompositionBrush> {
+            let src = CompositionEffectSourceParameter::Create(h!("behind"))?;
+            let sat = Effect::saturation(
+                src.cast::<IGraphicsEffectSource>()?,
+                if clear {
+                    tone.sat
+                } else if p.dark {
+                    1.55
+                } else {
+                    1.35
+                },
+            );
+            if clear {
+                let toned = Effect::color_matrix(sat.cast::<IGraphicsEffectSource>()?, tone.scale, tone.bias);
+                if let Ok(factory) = c.CreateEffectFactory(&toned) {
+                    let brush = factory.CreateBrush()?;
+                    brush.SetSourceParameter(h!("behind"), source)?;
+                    return brush.cast();
+                }
+            }
+            let brush = c.CreateEffectFactory(&sat)?.CreateBrush()?;
+            brush.SetSourceParameter(h!("behind"), source)?;
+            brush.cast()
+        };
         match &s.backdrop {
             Backdrop::Live => {
                 if let Ok(behind) = c.CreateHostBackdropBrush() {
-                    // Raw blur washes colours out; put some life back.
-                    let src = CompositionEffectSourceParameter::Create(h!("behind"))?;
-                    let fx = Effect::saturation(
-                        src.cast::<IGraphicsEffectSource>()?,
-                        if crystal {
-                            1.25
-                        } else if p.dark {
-                            1.55
-                        } else {
-                            1.35
-                        },
-                    );
-                    let brush = c.CreateEffectFactory(&fx)?.CreateBrush()?;
-                    brush.SetSourceParameter(h!("behind"), &behind)?;
-                    self.backdrop.SetBrush(&brush)?;
+                    let behind: CompositionBrush = behind.cast()?;
+                    self.backdrop.SetBrush(&apply_backdrop(&behind)?)?;
                 } else {
                     self.backdrop.SetBrush(&c.CreateColorBrushWithColor(ui_color(p.solid))?)?;
                 }
             }
-            Backdrop::Wallpaper(b) => self.backdrop.SetBrush(b)?,
+            Backdrop::Wallpaper(b) => {
+                if clear {
+                    self.backdrop.SetBrush(&apply_backdrop(b)?)?;
+                } else {
+                    self.backdrop.SetBrush(b)?;
+                }
+            }
             Backdrop::Solid => self.backdrop.SetBrush(&c.CreateColorBrushWithColor(ui_color(p.solid))?)?,
         }
         if let Some(f) = &*self.frost.borrow() {
@@ -287,44 +327,39 @@ impl Glass {
         };
         let outline = self.rim.Shapes()?.GetAt(0)?.cast::<CompositionSpriteShape>()?;
         let bevel = self.rim.Shapes()?.GetAt(1)?.cast::<CompositionSpriteShape>()?;
-        let clear = crystal && !matches!(s.backdrop, Backdrop::Solid);
         self.profile.set(None);
-        self.rays.replace(None);
-        self.material.set(clear.then_some((s.scale, matches!(s.backdrop, Backdrop::Live))));
+        self.clear_refraction();
+        self.material.set(clear.then_some((s.scale, matches!(s.backdrop, Backdrop::Live), tone)));
+        self.refract_layer.SetIsVisible(clear)?;
         self.lens.SetIsVisible(clear)?;
         self.lens.Children()?.RemoveAll()?;
+        // Never drop backdrop opacity below 1.0: raw unblurred background text must never bleed through.
         self.backdrop.SetOpacity(1.)?;
         self.tint.SetOpacity(1.)?;
-        self.sheen.SetIsVisible(clear)?;
-        self.reflection.SetIsVisible(clear)?;
+        self.reflection.SetIsVisible(false)?;
         self.light.replace(None);
         if clear {
             let white = Color::WHITE;
+            let black = rgb(0x030305);
             self.rebuild_lens(self.target())?;
-            let ice = rgb(0xdaf4ff);
-            let (a, b) = p.tint;
-            let base = if p.dark { rgb(0x101823) } else { rgb(0xeff8ff) };
-            let body = |tone: Color, factor: f32| tone.mix(base, 0.55).alpha(tone.a * factor);
-            self.tint.SetBrush(&gradient(0.0, &[(0., body(a, 0.73)), (0.45, body(a, 0.68)), (1., body(b, 0.76))])?)?;
-            // Specular highlights arrive from the upper left and return at the lower right.
-            self.sheen.SetBrush(&gradient(1., &[(0., white.alpha(0.15)), (0.24, ice.alpha(0.032)), (0.52, ice.alpha(0.0)), (0.81, white.alpha(0.018)), (1., ice.alpha(0.115))])?)?;
-            outline.SetStrokeBrush(&gradient(
-                1.,
-                &[(0., white.alpha(0.52)), (0.13, white.alpha(0.23)), (0.32, ice.alpha(0.08)), (0.48, ice.alpha(0.025)), (0.76, white.alpha(0.08)), (1., white.alpha(0.45))],
-            )?)?;
-            // Move the reflection independently of the backdrop and the text. There
-            // is no need to redraw the text when the pointer crosses the glass.
+            // Transitional & wallpaper-fallback brushes match the iOS 27 Top-Obsidian -> Bottom-Liquid-Glass curve 1:1.
+            self.tint.SetBrush(&gradient(0.0, &[(0.0, black.alpha(0.98)), (0.16, black.alpha(0.94)), (0.46, black.alpha(0.56)), (0.76, black.alpha(0.18)), (1.0, black.alpha(0.06))])?)?;
+            outline.SetStrokeBrush(&gradient(0.15, &[(0.0, white.alpha(0.05)), (0.35, white.alpha(0.09)), (0.75, white.alpha(0.15)), (1.0, white.alpha(0.20))])?)?;
+            bevel.SetStrokeBrush(&c.CreateColorBrushWithColor(ui_color(white.alpha(0.0)))?)?;
+            // Interactive pointer sheen: subtle achromatic crystal reflection on hover.
             if let Ok(light) = c.CreateRadialGradientBrush() {
-                light.SetEllipseRadius(Vector2 { X: 0.67, Y: 0.76 })?;
-                for (at, color) in [(0., rgb(0xc1edff).alpha(0.13)), (0.58, rgb(0x93c9ff).alpha(0.04)), (1., ice.alpha(0.))] {
+                light.SetEllipseRadius(Vector2 { X: 0.72, Y: 0.82 })?;
+                let peak = 0.065;
+                for (at, color) in [(0.0, white.alpha(peak)), (0.50, white.alpha(peak * 0.32)), (1.0, white.alpha(0.0))] {
                     light.ColorStops()?.Append(&c.CreateColorGradientStopWithOffsetAndColor(at, ui_color(color))?)?;
                 }
                 self.reflection.SetBrush(&light)?;
                 self.light.replace(Some(light));
                 self.reflect(None)?;
             }
-            bevel.SetStrokeBrush(&gradient(0., &[(0., white.alpha(0.16)), (0.18, ice.alpha(0.015)), (0.56, white.alpha(0.)), (0.94, ice.alpha(0.025)), (1., ice.alpha(0.13))])?)?;
         } else {
+            self.rim.SetIsVisible(true)?;
+            self.tint.SetIsVisible(true)?;
             self.tint.SetBrush(&gradient(0., &[(0., p.tint.0), (1., p.tint.1)])?)?;
             outline.SetStrokeBrush(&gradient(0., &[(0., p.rim), (1., p.rim.alpha(p.rim.a * 0.3))])?)?;
             bevel.SetStrokeBrush(&c.CreateColorBrushWithColor(ui_color(Color::WHITE.alpha(0.)))?)?;
@@ -332,14 +367,23 @@ impl Glass {
 
         self.shadow.SetBrush(&s.shadow)?;
         let r = s.shadow_reach;
-        self.shadow.StartAnimation(h!("Offset"), &expr(&HSTRING::from(format!("Vector3(g.px - g.w * g.ax - {r}, g.py - g.h * g.ay - {r} + {}, 0)", (r * 0.18).round())))?)?;
+        // Subtle Apple Quartz vertical elevation offset (~3.8 DIP in clear mode, never a detached 12 DIP ghost silhouette!).
+        let drop_y = (r * if clear { 0.09 } else { 0.14 }).round();
+        self.shadow.StartAnimation(h!("Offset"), &expr(&HSTRING::from(format!("Vector3(g.px - g.w * g.ax - {r}, g.py - g.h * g.ay - {r} + {drop_y}, 0)")))?)?;
         self.shadow.StartAnimation(h!("Size"), &expr(&HSTRING::from(format!("Vector2(g.w + {}, g.h + {})", r * 2.0, r * 2.0)))?)
     }
 
     pub fn reflect(&self, point: Option<(f32, f32)>) -> Result<()> {
         if let Some(brush) = self.light.borrow().as_ref() {
-            let (x, y) = point.unwrap_or((0.18, 0.));
-            brush.SetEllipseCenter(Vector2 { X: x, Y: y })?;
+            match point {
+                Some((x, y)) => {
+                    brush.SetEllipseCenter(Vector2 { X: x, Y: y })?;
+                    self.reflection.SetIsVisible(true)?;
+                }
+                None => {
+                    self.reflection.SetIsVisible(false)?;
+                }
+            }
         }
         Ok(())
     }
@@ -378,42 +422,74 @@ impl Glass {
     }
 
     fn rebuild_lens(&self, s: Shape) -> Result<()> {
-        let Some((scale, _)) = self.material.get() else { return Ok(()) };
+        let Some((scale, _, tone)) = self.material.get() else { return Ok(()) };
         let (w, h, r) = (s.rect.w, s.rect.h, s.radius);
-        if w < 2. || h < 2. || self.profile.get() == Some((w, h, r)) {
+        // Compact capsules float closer to the desktop (~62% airy shadow opacity) than large expanded sheets.
+        let _ = self.shadow.SetOpacity(if h <= 64.0 * scale { 0.62 } else { 1.0 });
+        let min_half = (w.min(h) * 0.5 - 1.0).max(2.0);
+        if w < 2. || h < 2. || self.profile.get() == Some((w, h, r, tone.dark)) {
             return Ok(());
         }
-        self.profile.set(Some((w, h, r)));
-        let small = h < 65. * scale;
-        self.backdrop.SetOpacity(if small { 0.81 } else { 0.966 })?;
-        self.tint.SetOpacity(if small { 0.87 } else { 1. })?;
-        self.rays.replace(None);
-        crate::optics::prepare(&self.gfx, &self.lens, r, scale)
+        self.profile.set(Some((w, h, r, tone.dark)));
+        self.clear_refraction();
+        crate::optics::prepare(&self.gfx, &self.lens, r, min_half, scale, tone.dark)
+    }
+
+    pub fn set_sub_lenses(&self, subs: Vec<Shape>) {
+        if *self.sub_lenses.borrow() != subs {
+            self.sub_lenses.replace(subs);
+            self.clear_refraction();
+        }
     }
 
     pub fn clear_refraction(&self) {
-        if let Some(rays) = self.rays.take() {
-            rays.detach(&self.lens);
+        if let Some((_, rays)) = self.rays.take() {
+            rays.detach(&self.refract_layer);
+        }
+        if self.material.get().is_some() {
+            let _ = self.lens.SetIsVisible(true);
+            let _ = self.tint.SetIsVisible(true);
+            let _ = self.rim.SetIsVisible(true);
         }
     }
 
     pub fn refract(&self, now: Instant, origin: (i32, i32)) -> Result<()> {
-        let Some((k, true)) = self.material.get() else { return Ok(()) };
-        if !self.settled(now) || !self.visible() {
+        let Some((k, true, tone)) = self.material.get() else { return Ok(()) };
+        if !self.visible() {
             return Ok(());
         }
         let shape = self.target();
-        let r = shape.rect;
-        if r.y < 2. || r.x < 20. * k || r.w * r.h > 2_000_000. {
+        // The optical bitmap is rendered for the resting outline. While a sheet is closing into
+        // the pill, the current glass is still larger than that target; drawing the small bitmap
+        // inside it would show only a cut-off part of the glass. Let the regular backdrop, tint
+        // and rim carry a shrinking morph and bring the optical layer back as soon as the
+        // silhouette reaches its target. Growth is fine: the larger target bitmap is simply
+        // revealed through the still smaller live clip.
+        let live = self.shape(now);
+        if self.shrinking.get() && is_shrinking(live, shape) {
+            self.clear_refraction();
             return Ok(());
         }
-        let mut rays = self.rays.borrow_mut();
-        if rays.is_none() {
-            *rays = Some(crate::optics::Refraction::new(&self.gfx, &self.lens, shape, k)?);
+        let r = shape.rect;
+        if r.w < 4.0 || r.h < 4.0 || r.w * r.h > 2_200_000.0 {
+            return Ok(());
         }
-        if let Some(sample) = rays.as_mut() {
+        let mut slot = self.rays.borrow_mut();
+        if slot.as_ref().is_none_or(|(for_shape, _)| *for_shape != shape) {
+            if let Some((_, old)) = slot.take() {
+                old.detach(&self.refract_layer);
+            }
+            let subs = self.sub_lenses.borrow();
+            *slot = Some((shape, crate::optics::Refraction::new(&self.gfx, &self.refract_layer, shape, &subs, k, tone)?));
+            let _ = self.lens.SetIsVisible(false);
+            let _ = self.tint.SetIsVisible(false);
+            // The optical layer carries its own anti-aliased Fresnel crest; only the vector
+            // outline is needed while that layer is absent during a morph.
+            let _ = self.rim.SetIsVisible(false);
+        }
+        if let Some((_, sample)) = slot.as_mut() {
             if let Err(e) = sample.update(now, origin.0 + r.x.round() as i32, origin.1 + (r.y + self.lifted.get()).round() as i32) {
-                drop(rays);
+                drop(slot);
                 self.clear_refraction();
                 return Err(e);
             }
@@ -424,6 +500,10 @@ impl Glass {
     /// Head for a shape. `None` jumps there.
     pub fn move_to(&self, s: Shape, spring: Option<Spring>) -> Result<()> {
         let now = Instant::now();
+        let was = self.target();
+        if (s.rect.w, s.rect.h) != (was.rect.w, was.rect.h) {
+            self.shrinking.set(s.rect.w * s.rect.h < was.rect.w * was.rect.h);
+        }
         self.rebuild_lens(s)?;
         let target = self.numbers(s);
         let mut vals = self.values.borrow_mut();
@@ -523,6 +603,13 @@ impl Glass {
     }
 }
 
+/// The optical bitmap is rendered for the target outline, so while a sheet is closing into its
+/// smaller target the bitmap would show only its top-left corner. Growth, where the target is
+/// larger, can reveal the bitmap through the live clip.
+fn is_shrinking(live: Shape, target: Shape) -> bool {
+    live.rect.w * live.rect.h > target.rect.w * target.rect.h + 1.0
+}
+
 /// Run one number on a spring in the compositor, starting from where it is and how fast it moves.
 pub fn drive(c: &Compositor, props: &CompositionPropertySet, name: &HSTRING, a: &mut Animated, target: f32, spring: Option<Spring>, now: Instant) -> Result<()> {
     let from = a.value(now);
@@ -620,4 +707,21 @@ pub fn scale(v: &impl Interface, from: Option<f32>, to: f32, on: Option<Spring>,
 /// Quick start, long soft landing.
 pub fn ease(c: &Compositor) -> Result<CubicBezierEasingFunction> {
     c.CreateCubicBezierEasingFunction(Vector2 { X: 0.16, Y: 1.0 }, Vector2 { X: 0.3, Y: 1.0 })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn shape(w: f32, h: f32) -> Shape {
+        Shape { rect: rect(0.0, 0.0, w, h), radius: h.min(w) / 2.0 }
+    }
+
+    #[test]
+    fn shrinking_sheet_waits_for_its_pill_outline_before_refracting() {
+        assert!(is_shrinking(shape(420.0, 428.0), shape(178.0, 38.0)));
+        assert!(is_shrinking(shape(179.0, 38.5), shape(178.0, 38.0)));
+        assert!(!is_shrinking(shape(178.0, 38.0), shape(178.0, 38.0)));
+        assert!(!is_shrinking(shape(178.0, 38.0), shape(420.0, 428.0)));
+    }
 }

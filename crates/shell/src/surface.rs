@@ -809,12 +809,17 @@ impl Surface {
         glass.style(style, &cx.st.pal, cx.st.cfg.bar.island)?;
         glass.set_anchor(anchor.0, anchor.1)?;
         let mut s = Surface { what: what.clone(), key: views::key(cx.st, what), swapped: false, page: Page::new(cx, &glass)?, glass, old: vec![], rect: r };
+        s.sync_sub_lenses(cx, what, r);
         s.glass.move_to(s.shape(cx, r), None)?;
         s.page.paint(cx, &s.glass, what, r, false)?;
         Ok(s)
     }
     fn shape(&self, cx: &Cx, r: Rect) -> Shape {
         Shape { rect: px(r, cx.scale), radius: views::radius(&self.what, r.h) * cx.scale }
+    }
+    fn sync_sub_lenses(&self, cx: &Cx, what: &What, r: Rect) {
+        let subs = views::sub_lenses(what, Rect { x: 0.0, y: 0.0, w: r.w, h: r.h }).into_iter().map(|s| Shape { rect: px(s.rect.offset(r.x, r.y), cx.scale), radius: s.radius * cx.scale }).collect();
+        self.glass.set_sub_lenses(subs);
     }
     /// Show `what` at `r`. Paints only when `dirty` touches what is shown.
     pub fn update(&mut self, cx: &Cx, what: &What, r: Rect, dirty: u32, spring: Option<Spring>) -> Result<()> {
@@ -863,11 +868,13 @@ impl Surface {
             self.page.paint(cx, &self.glass, what, r, false)?;
         }
         self.rect = r;
+        self.sync_sub_lenses(cx, what, r);
         self.glass.move_to(self.shape(cx, r), spring)
     }
     /// Colours or sizes changed: start over, without a transition.
     pub fn redo(&mut self, cx: &Cx, style: &GlassStyle) -> Result<()> {
         self.glass.style(style, &cx.st.pal, cx.st.cfg.bar.island)?;
+        self.sync_sub_lenses(cx, &self.what, self.rect);
         for (p, _) in self.old.drain(..) {
             p.remove(&self.glass);
         }

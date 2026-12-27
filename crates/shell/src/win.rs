@@ -451,6 +451,10 @@ pub fn control_hotkey(host: isize, on: bool) -> bool {
     }
 }
 
+pub fn exclude_from_capture(h: isize, on: bool) -> bool {
+    unsafe { SetWindowDisplayAffinity(hwnd(h), if on { WDA_EXCLUDEFROMCAPTURE } else { WDA_NONE }).is_ok() }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -461,5 +465,45 @@ mod tests {
         assert_eq!(utf16_to_char_offset("a😀b", 3), 2);
         assert_eq!(utf16_to_char_offset("a😀b", 4), 3);
         assert_eq!(utf16_to_char_offset("a😀b", 99), 3);
+    }
+
+    #[test]
+    fn exclude_from_capture_hides_composition_overlay_from_bitblt() -> Result<()> {
+        use windows::Win32::System::WinRT::Composition::ICompositorDesktopInterop;
+        use windows::Win32::System::WinRT::{CreateDispatcherQueueController, DispatcherQueueOptions, DQTAT_COM_NONE, DQTYPE_THREAD_CURRENT};
+        use windows::UI::Composition::Compositor;
+
+        let _ = register();
+        let opts = DispatcherQueueOptions { dwSize: size_of::<DispatcherQueueOptions>() as u32, threadType: DQTYPE_THREAD_CURRENT, apartmentType: DQTAT_COM_NONE };
+        let _dq = unsafe { std::mem::ManuallyDrop::new(CreateDispatcherQueueController(opts)?) };
+        let (show, input) = pair(80, 80, 120, 120)?;
+        let c = Compositor::new()?;
+        let target = unsafe { c.cast::<ICompositorDesktopInterop>()?.CreateDesktopWindowTarget(hwnd(show), false)? };
+        let root = c.CreateSpriteVisual()?;
+        root.SetSize(windows_numerics::Vector2 { X: 120.0, Y: 120.0 })?;
+        root.SetBrush(&c.CreateColorBrushWithColor(windows::UI::Color { A: 255, R: 255, G: 0, B: 255 })?)?;
+        target.SetRoot(&root)?;
+        let ok = exclude_from_capture(show, true);
+        visible(show, true);
+        unsafe {
+            let mut m = MSG::default();
+            while PeekMessageW(&mut m, None, 0, 0, PM_REMOVE).as_bool() {
+                let _ = DispatchMessageW(&m);
+            }
+        }
+        std::thread::sleep(std::time::Duration::from_millis(90));
+        let px = unsafe {
+            let src = GetDC(None);
+            let col = GetPixel(src, 140, 140);
+            ReleaseDC(None, src);
+            col.0
+        };
+        destroy(input);
+        destroy(show);
+        println!("exclude_from_capture ok={ok}, sampled pixel=0x{px:06x}");
+        assert!(ok);
+        // Pure magenta #FF00FF in COLORREF (0x00BBGGRR) is 0x00ff00ff; excluded window must NOT self-capture!
+        assert_ne!(px, 0x00ff_00ff);
+        Ok(())
     }
 }
