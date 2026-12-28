@@ -180,3 +180,63 @@ fn bound_worker_recovers_to_software() -> Result<()> {
     assert_eq!(gfx.optics_stats().unwrap().reserved_bytes, 0);
     Ok(())
 }
+
+#[test]
+#[ignore = "D3D11 ripple parity and presentation, synthetic backdrop"]
+fn ripple_matches_cpu() -> Result<()> {
+    use super::super::ripple::*;
+    use smooth_shapes::rect;
+    let g = Waves::new()?;
+    let (w, h) = (440, 124);
+    let patch = rect(0., 0., 440., 124.);
+    let bg = BackdropPatch { w, h, bgra: (0..w * h).flat_map(|i| if i % 13 < 6 { [240, 210, 230, 255] } else { [10, 20, 50, 255] }).collect() };
+    let mut sw = vec![0; (w * h * 4) as usize];
+    let mut hw = sw.clone();
+    let mut s = g.surface(w, h, Some(&bg.bgra))?;
+    let mut desc = Default::default();
+    let mut staging = None;
+    unsafe {
+        s.output.texture.GetDesc(&mut desc);
+        desc.Usage = D3D11_USAGE_STAGING;
+        desc.BindFlags = 0;
+        desc.CPUAccessFlags = D3D11_CPU_ACCESS_READ.0 as u32;
+        g.device.dev.CreateTexture2D(&desc, None, Some(&mut staging))?;
+    }
+    let staging = staging.unwrap();
+    for kind in 0..4 {
+        for t in [0.08, 0.35, 0.75] {
+            let mut params = [440., 124., kind as f32, t, 220., 0., 240., 0., 0., 1., 0., 1.];
+            match kind {
+                0 => render_edge_wave(&mut sw, Some(&bg), patch, w, h, 220., 190., 80., t, 1.),
+                1 => render_edge_dwell(&mut sw, Some(&bg), patch, w, h, 220., 240., t),
+                2 => render_edge_wave(&mut sw, Some(&bg), patch, w, h, 220., 211.2, 76., t, 1.),
+                _ => {
+                    params[5] = 30.;
+                    params[7] = 40.;
+                    params[8] = 20.;
+                    render_pill_land(&mut sw, Some(&bg), patch, w, h, rect(100., 10., 240., 40.), 20., t);
+                }
+            }
+            let start = std::time::Instant::now();
+            g.draw(&mut s, params, || true)?;
+            let ctx = &g.device.ctx;
+            unsafe {
+                ctx.CopyResource(&staging, &s.output.texture);
+                let mut data = Default::default();
+                ctx.Map(&staging, 0, D3D11_MAP_READ, 0, Some(&mut data))?;
+                for (y, dst) in hw.chunks_exact_mut((w * 4) as usize).enumerate() {
+                    dst.copy_from_slice(std::slice::from_raw_parts(data.pData.cast::<u8>().add(y * data.RowPitch as usize), dst.len()));
+                }
+                ctx.Unmap(&staging, 0);
+            }
+            let elapsed = start.elapsed();
+            for pixel in hw.as_chunks_mut::<4>().0 {
+                pixel.swap(0, 2);
+            }
+            let worst = hw.iter().zip(&sw).map(|(a, b)| a.abs_diff(*b)).max().unwrap();
+            eprintln!("wave {kind}, t={t}: max error {worst} incl. readback {elapsed:?}");
+            assert!(worst <= 2);
+        }
+    }
+    Ok(())
+}

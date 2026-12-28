@@ -91,6 +91,10 @@ impl Desktop<'_> {
 #[derive(Default)]
 pub struct Edge {
     entered: Option<(isize, Instant)>,
+    last: Option<(isize, Instant, f32, f32)>,
+    anchor: Option<f32>,
+    exit_drift: f32,
+    impact: f32,
 }
 
 #[derive(Debug, Default, PartialEq, Eq)]
@@ -106,6 +110,46 @@ impl Edge {
 
     pub fn reset(&mut self) {
         self.entered = None;
+        self.anchor = None;
+        self.last = None;
+        self.exit_drift = 0.;
+        self.impact = 0.;
+    }
+
+    /// Track lateral motion in screen-local DIPs. A quick pass along a
+    /// tab strip should not open the panel or start a preview timer.
+    pub fn track(&mut self, now: Instant, monitor: isize, x: f32, depth: f32, overhang: f32) -> Intent {
+        let mut dx = 0.;
+        let mut impact = 0.;
+        let mut sweeping = false;
+        if let Some((_, at, px, py)) = self.last.filter(|(id, at, ..)| *id == monitor && now.saturating_duration_since(*at) < Duration::from_millis(180)) {
+            let dt = now.saturating_duration_since(at).as_secs_f32().max(0.008);
+            dx = x - px;
+            impact = ((py - depth) / dt / 1400.).clamp(0., 1.);
+            sweeping = dx.abs() > 9. && dx.abs() / dt > 330. && dx.abs() > (py - depth).abs() * 1.3;
+        }
+        if sweeping || self.anchor.is_some_and(|a| (a - x).abs() > 15.) {
+            self.reset();
+        }
+        let intent = if sweeping { Intent::default() } else { self.sample(now, monitor, depth, overhang) };
+        if intent.dwelling {
+            if self.anchor.is_none() {
+                self.impact = impact;
+            }
+            self.anchor.get_or_insert(x);
+        } else {
+            self.anchor = None;
+            self.impact = impact;
+        }
+        self.exit_drift = dx.clamp(-18., 18.);
+        self.last = Some((monitor, now, x, depth));
+        intent
+    }
+    pub fn drift(&self) -> f32 {
+        self.exit_drift
+    }
+    pub fn impact(&self) -> f32 {
+        self.impact
     }
 
     pub fn is_dwelling(&self) -> bool {
@@ -255,6 +299,23 @@ mod tests {
         assert_eq!(edge.sample(at(191), 1, 6.1, 0.), Intent::default());
         assert!(Side::Here.shows_pill() && Side::Pill.shows_pill());
         assert!(!Side::Panel.shows_pill() && !Side::Gone.shows_pill());
+    }
+
+    #[test]
+    fn a_tab_sweep_needs_a_fresh_dwell_but_a_direct_approach_has_momentum() {
+        let mut e = Edge::default();
+        let t = Instant::now();
+        let at = |ms| t + Duration::from_millis(ms);
+        e.track(t, 1, 100., 110., -30.);
+        assert!(e.track(at(65), 1, 104., 0., -30.).dwelling);
+        assert!(e.impact() > 0.9);
+        for i in 1..8 {
+            let x = 104. + 24. * i as f32;
+            assert_eq!(e.track(at(65 + 33 * i), 1, x, 1., -10.), Intent::default());
+        }
+        assert!(e.track(at(340), 1, 272., 1., -10.).dwelling);
+        assert!(!e.track(at(529), 1, 273., 0., -10.).preview);
+        assert!(e.track(at(530), 1, 273., 0., -10.).preview);
     }
 
     #[test]

@@ -249,6 +249,7 @@ impl App {
         if id != 0 {
             let _ = self.to.notes.send(notify::Cmd::Remove(id));
             self.st.notes.retain(|n| n.id != id);
+            self.st.discard_note(id);
         }
         if self.st.toast.as_ref().is_some_and(|t| t.note.id == id) {
             self.st.toast = None;

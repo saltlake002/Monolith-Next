@@ -31,6 +31,8 @@ use windows::core::Result;
 use windows::Win32::System::WinRT::*;
 use windows::Win32::UI::WindowsAndMessaging::*;
 
+mod profile;
+
 /// Things that happen at a time.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Tick {
@@ -113,6 +115,7 @@ pub struct Run {
 }
 
 pub struct App {
+    pub(crate) perf: Option<profile::Profile>,
     bar_lease: Option<monolith_bridge::BarLease>,
     synced_display: Option<(u32, monolith_bridge::Choice)>,
     pub gfx: Rc<Gfx>,
@@ -271,6 +274,7 @@ impl App {
             apps_at: None,
             apps_again: vec![],
             quit: false,
+            perf: profile::Profile::open(),
         };
         a.look();
         a.windows();
@@ -327,7 +331,11 @@ impl App {
 
     pub fn main_loop(&mut self) {
         while !self.quit {
+            let start = self.perf.as_ref().map(|_| Instant::now());
             let next = self.settle();
+            if let (Some(perf), Some(start)) = (&mut self.perf, start) {
+                perf.settled(start, &self.gfx, self.game, !self.visible);
+            }
             // The compositor sends what was changed from inside `GetMessageW`. Waiting in any
             // other way, however similar, leaves its changes lying around until something else happens.
             unsafe {
@@ -362,6 +370,9 @@ impl App {
             let due: Vec<Tick> = self.timers.iter().filter(|t| t.1 <= now).map(|t| t.0).collect();
             for t in due {
                 self.cancel(t);
+                if let Some(perf) = &mut self.perf {
+                    perf.timer(t);
+                }
                 self.tick(t);
             }
         }
@@ -381,7 +392,7 @@ impl App {
             && wins::fullscreen(wins::foreground()) != Some(id)
             && !top.is_some_and(|w| wins::fullscreen(w.hwnd) == Some(id))
         {
-            if let Some(m) = util::monitors().into_iter().find(|m| m.id == id) {
+            if let Some(m) = self.screen(id).map(|s| s.m.clone()).or_else(|| util::monitors().into_iter().find(|m| m.id == id)) {
                 self.start_capture(m);
             }
         }
@@ -431,6 +442,7 @@ impl App {
         }
         self.sync_input();
         if self.dirty != 0 {
+            self.st.schedule_pill(Instant::now());
             self.aside();
             let dirty = std::mem::take(&mut self.dirty);
             self.refresh(dirty);
@@ -450,6 +462,12 @@ impl App {
     fn refresh(&mut self, dirty: u32) {
         let mut failed = false;
         for s in &mut self.screens {
+            if s.defer_refresh(!self.visible || self.game || self.capture.editing(), dirty) {
+                continue;
+            }
+            if let Some(perf) = &mut self.perf {
+                perf.refreshes += 1;
+            }
             failed |= s.refresh(&self.st, self.motion, &self.shown, dirty).is_err();
         }
         // The graphics device can be taken away at any time: a driver update, a crash, sleep.
@@ -494,7 +512,7 @@ impl App {
         if control && !self.waiting(Tick::Device) {
             self.after(Tick::Device, 0);
         }
-        let stats = control || widget.is_some_and(|i| measured(&i)) || bar;
+        let stats = self.visible && !self.game && !self.capture.editing() && (control || widget.is_some_and(|i| measured(&i)) || bar);
         if stats && !self.waiting(Tick::Stats) {
             // Real numbers as soon as possible: the processor's load needs two looks.
             self.after(
@@ -527,7 +545,7 @@ impl App {
             self.cancel(Tick::Pill);
             self.at(Tick::Pill, t);
         }
-        let dance = self.visible && !self.game && playing && !self.motion.reduced && self.screens.iter().any(|s| s.has_wave());
+        let dance = self.visible && !self.game && !self.capture.editing() && playing && !self.motion.reduced && self.screens.iter().any(|s| s.has_wave());
         if dance != self.listening {
             self.listening = dance;
             if dance {
@@ -578,6 +596,7 @@ impl App {
                     self.after(Tick::Device, 500);
                 }
             }
+            Tick::Stats if !self.visible || self.game || self.capture.editing() => {}
             Tick::Stats => {
                 let bar = self.visible && !self.game && self.screens.iter().any(|s| s.side.shows_pill());
                 let widget = match self.shown.panel.as_ref().map(|p| &p.what) {
@@ -764,6 +783,7 @@ impl App {
                 if !on {
                     self.capture.reset();
                     self.drop_shot();
+                    self.st.clear_notifications();
                 }
                 if on {
                     self.after(Tick::Look, 0);
@@ -1117,6 +1137,9 @@ impl App {
             now.len() == self.screens.len() && now.iter().zip(&self.screens).all(|(a, b)| *a == b.m)
         };
         if same {
+            for screen in &mut self.screens {
+                screen.refresh_hz = util::refresh_hz(&screen.m.name);
+            }
             if self.gfx.recover() {
                 self.restyle();
             }
@@ -1279,7 +1302,7 @@ impl App {
         let now = Instant::now();
         for n in 0..self.screens.len() {
             let id = self.screens[n].m.id;
-            let full = self.covered.contains(&id);
+            let full = self.game || self.covered.contains(&id);
             self.screens[n].keep_off(&self.st, full);
             let s = &self.screens[n];
             let away = full || self.st.cfg.bar.hide == Hide::Always || self.reached.contains(&id);
@@ -1397,7 +1420,7 @@ impl App {
             self.reset_edge(true);
             return;
         };
-        let intent = self.edge.sample(Instant::now(), id, y, (x - r.cx()).abs() - r.w / 2.);
+        let intent = self.edge.track(Instant::now(), id, x, y, (x - r.cx()).abs() - r.w / 2.);
         let was_hidden = !side.shows_pill();
         if intent.reveal && side != Side::Here {
             self.revealed = Some(id);
@@ -1410,7 +1433,8 @@ impl App {
                 }
             }
             if !self.screens[idx].edge_dwelling() {
-                self.screens[idx].edge_dwell(self.motion, r.cx(), r.w, Edge::DWELL);
+                let contact = r.cx() + (x - r.cx()).clamp(-100., 100.) * 0.14;
+                self.screens[idx].edge_dwell(self.motion, contact, r.w, Edge::DWELL.mul_f32(1. - 0.18 * self.edge.impact()));
             }
         } else if intent.preview && self.desktop().available(id) {
             for (i, s) in self.screens.iter_mut().enumerate() {
@@ -1422,11 +1446,12 @@ impl App {
             }
             self.open_soft(What::Control, id, r);
         } else {
+            self.screens[idx].drift(self.edge.drift());
             for s in &mut self.screens {
                 s.edge_dwell_end(self.motion, true);
             }
             if intent.reveal && was_hidden && self.screens[idx].side.shows_pill() {
-                self.screens[idx].edge_wake(self.motion, x);
+                self.screens[idx].edge_wake(self.motion, x, self.edge.impact());
             }
         }
     }
@@ -1655,14 +1680,14 @@ impl App {
             }
         }
         if self.st.cfg.alerts.in_pill && !self.quiet() {
-            self.st.toast = Some(Toast { note: n, until: Instant::now() + secs, to: To::Sender });
+            self.st.notify_pill(Toast { note: n, until: Instant::now() + secs, to: To::Sender });
             self.dirty |= topic::NOTES;
         }
     }
     /// A message of our own.
     pub fn say(&mut self, title: &str, body: &str) {
         let n = notify::Note { id: 0, app: smooth_core::APP.into(), aumid: String::new(), title: title.into(), body: body.into(), at: util::now(), face: None, link: None };
-        self.st.toast = Some(Toast { note: n, until: Instant::now() + Duration::from_secs(self.st.cfg.alerts.seconds as u64), to: To::Sender });
+        self.st.notify_pill(Toast { note: n, until: Instant::now() + Duration::from_secs(self.st.cfg.alerts.seconds as u64), to: To::Sender });
         self.dirty |= topic::NOTES;
     }
     /// Say when a limit is nearly used up, and when it is back.
@@ -1710,10 +1735,9 @@ impl App {
             return;
         }
         let body = [crate::views::bar::doing(a.phase), a.project.as_str()].into_iter().filter(|t| !t.is_empty()).collect::<Vec<_>>().join(" · ");
-        self.say(&a.title, &body);
-        if let Some(t) = &mut self.st.toast {
-            (t.note.app, t.note.aumid, t.to) = ("T3 Code".into(), app, To::Thread(a.id));
-        }
+        let note = notify::Note { id: 0, app: "T3 Code".into(), aumid: app, title: a.title, body, at: util::now(), face: None, link: None };
+        self.st.notify_pill(Toast { note, until: Instant::now() + Duration::from_secs(self.st.cfg.alerts.seconds as u64), to: To::Thread(a.id) });
+        self.dirty |= topic::NOTES;
     }
     // New versions.
 
@@ -1863,6 +1887,32 @@ pub fn start(run: Run) -> Result<()> {
 #[cfg(test)]
 mod start_tests {
     use super::*;
+
+    #[test]
+    fn screenshot_and_volume_do_not_lose_or_retarget_agent_notices() {
+        let look = smooth_platform::util::SystemLook { dark: true, transparency: true, animations: true, h24: true, locale: smooth_core::i18n::Locale::En, accent: None };
+        let mut st = State::new(Default::default(), look);
+        let now = Instant::now();
+        let until = now + Duration::from_secs(2);
+        st.shot = Some(Shot { id: 1, until, away: true });
+        st.volume_until = Some(until);
+        for id in ["a", "b", "b"] {
+            let note = notify::Note { id: 0, app: "T3 Code".into(), aumid: String::new(), title: id.into(), body: String::new(), at: 0, face: None, link: None };
+            st.notify_pill(Toast { note, until, to: To::Thread(id.into()) });
+        }
+        st.schedule_pill(now);
+        assert_eq!(st.pill(), Pill::Volume);
+        st.volume_until = None;
+        assert_eq!(st.pill(), Pill::Shot);
+        assert!(st.toast.as_ref().unwrap().until > st.shot.unwrap().until);
+        st.shot = None;
+        assert_eq!(st.pill(), Pill::Toast);
+        assert_eq!(st.toast.take().unwrap().to, To::Thread("a".into()));
+        st.schedule_pill(now);
+        assert_eq!(st.toast.take().unwrap().to, To::Thread("b".into()));
+        st.schedule_pill(now);
+        assert!(st.toast.is_none());
+    }
 
     #[test]
     fn island_finishes_folding_before_it_leaves() {

@@ -43,7 +43,7 @@ profile_software_lens 使用 25 次纯色变化的合成输入，缩放系数为
 
 ## 可选硬件路径
 
-在进程启动前设置环境变量 MONOLITH_GPU_GLASS=1 可试用硬件路径。没有设置时走现有软件路径。仅对高度超过 64 DIP 且物理像素数至少 65536 的实时玻璃表面启用。小胶囊继续使用软件，避免为常驻小表面持续占用独显资源。运行下方验证命令不需要设置此变量。
+默认启用 D3D11，硬件不可用时回退到软件。进程启动前设置 MONOLITH_GPU_GLASS=0 可强制使用软件。大面板使用 GPU 的条件是高度超过 64 DIP 且物理像素数至少 65536。涟漪单独使用 GPU 计算着色器，在后台按当前屏幕刷新率调度，上限为 144 Hz，软件回退上限为 60 Hz。小胶囊继续使用软件，避免为常驻小表面持续占用独显资源。运行下方验证命令不需要设置此变量。
 
 ~~~powershell
 powershell.exe -NoProfile -ExecutionPolicy Bypass -File .\scripts\build.ps1 -ProbeGlass -CheckGlass -Check -DebugBuild -StageOnly

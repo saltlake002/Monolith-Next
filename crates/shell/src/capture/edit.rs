@@ -100,12 +100,15 @@ impl Editor {
             return Err(windows::core::Error::empty());
         }
         let canvas = window.canvas(layout.bounds.w, layout.bounds.h)?;
-        let mut shade = frame.0.clone();
-        for q in shade.bgra.as_chunks_mut::<4>().0 {
-            for c in &mut q[..3] {
-                *c = (*c >> 1) + (*c >> 3);
-            }
+        // Build the dimmed image in one pass instead of copying a whole
+        // monitor and then walking it again. Alpha stays fully opaque.
+        let mut bytes = Vec::with_capacity(frame.0.bgra.len());
+        for &pixel in frame.0.bgra.as_chunks::<4>().0 {
+            let word = u32::from_le_bytes(pixel);
+            let dim = ((word >> 1) & 0x007f7f7f) + ((word >> 3) & 0x001f1f1f);
+            bytes.extend_from_slice(&(0xff000000 | dim).to_le_bytes());
         }
+        let shade = Pixels { w: frame.0.w, h: frame.0.h, bgra: bytes };
         Ok(Self {
             gfx,
             window,
@@ -286,6 +289,7 @@ impl Editor {
             Input::Interrupted => return Action::Close(false),
             Input::Cancel => return Action::Close(true),
             Input::Lost if self.drag.is_some() => return Action::Close(true),
+            Input::Lost => return Action::None,
             Input::Down(p) if self.drag.is_none() => {
                 let bar = self.toolbar();
                 if self.selection.valid() && bar.contains(p) {
@@ -299,7 +303,9 @@ impl Editor {
                     self.begin(p)
                 }
             }
+            Input::Down(_) => return Action::None,
             Input::Double(p) if self.drag.is_none() && self.tool == Tool::Select && self.selection.contains(p) && !self.toolbar().contains(p) => result = self.action(Action::Copy),
+            Input::Double(_) => return Action::None,
             Input::Move(p) if self.drag.is_some() => self.move_to(p),
             Input::Move(p) if self.selection.valid() => {
                 let hover = self.toolbar().button(p);
@@ -308,6 +314,7 @@ impl Editor {
                 }
                 self.hover = hover;
             }
+            Input::Move(_) => return Action::None,
             Input::Up(p) if self.drag.is_some() => {
                 self.move_to(p);
                 if let Some(Drag::Stroke(mark)) = self.drag.take() {
@@ -318,6 +325,7 @@ impl Editor {
                 }
                 window::release(self.window.0);
             }
+            Input::Up(_) => return Action::None,
             Input::Key(k, false) if self.drag.is_none() && self.selection.valid() && self.marks.is_empty() && matches!(VIRTUAL_KEY(k), VK_LEFT | VK_RIGHT | VK_UP | VK_DOWN) => {
                 let (dx, dy) = match VIRTUAL_KEY(k) {
                     VK_LEFT => (-1, 0),
@@ -330,7 +338,7 @@ impl Editor {
             }
             Input::Key(k, ctrl) if self.drag.is_none() => result = self.action(Action::key(k, ctrl)),
             Input::Key(k, _) if k == VK_ESCAPE.0 => return Action::Close(true),
-            _ => return Action::None,
+            Input::Key(_, _) | Input::Wheel(_, _, _) => return Action::None,
         }
         if result == Action::None {
             self.paint()

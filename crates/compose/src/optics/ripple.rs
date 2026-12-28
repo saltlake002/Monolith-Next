@@ -15,7 +15,9 @@ use windows::Win32::Graphics::Gdi::*;
 use windows::UI::Composition::ContainerVisual;
 use windows_numerics::{Vector2, Vector3};
 
-const FRAME_INTERVAL: Duration = Duration::from_millis(16);
+fn cadence(hz: u32) -> Duration {
+    Duration::from_secs_f64(1.0 / hz.clamp(30, 144) as f64)
+}
 const MAX_BUF_W: u32 = 540;
 const MAX_BUF_H: u32 = 180;
 
@@ -33,18 +35,21 @@ pub struct Screen {
     pub size_dip: (f32, f32),
     pub scale: f32,
     pub capture: bool,
+    pub hz: u32,
 }
 
 #[derive(Clone, Copy)]
 enum Mode {
     EdgeWake { origin_x: f32, started: Instant, duration: Duration },
     EdgeDwell { center_x: f32, pill_w: f32, started: Instant, duration: Duration },
-    DwellRelax { center_x: f32, pill_w: f32, peak_p: f32, started: Instant, duration: Duration },
+    DwellRelax { drift: f32, center_x: f32, pill_w: f32, peak_p: f32, started: Instant, duration: Duration },
     DwellBurst { center_x: f32, pill_w: f32, started: Instant, duration: Duration },
     PillLand { pill_local: Rect, radius: f32, started: Instant, duration: Duration },
 }
 
 struct Frame {
+    hardware: Option<Box<super::gpu::WaveSurface>>,
+    software_only: bool,
     source: Option<OutputBounds>,
     patch_dip: Rect,
     scale: f32,
@@ -58,6 +63,7 @@ struct Frame {
 // so a late capture can never paint over a new ripple or a suspended display.
 type Mailbox = Mutex<Option<Frame>>;
 struct Job {
+    due: Instant,
     frame: Frame,
     mode: Mode,
     ready: Weak<Mailbox>,
@@ -70,7 +76,15 @@ impl Worker {
     pub(crate) fn start(wake: impl Fn() + Send + 'static) -> std::io::Result<Self> {
         let (tx, rx) = mpsc::sync_channel::<Job>(8);
         std::thread::Builder::new().name("ripple".into()).spawn(move || {
-            for Job { mut frame, mode, ready } in rx {
+            let mut gpu = if super::gpu_requested() && !cfg!(test) { super::gpu::Waves::new().ok() } else { None };
+            for Job { mut frame, mode, ready, due } in rx {
+                // Pace only active animations. Win32 SetTimer has a 10 ms floor.
+                if ready.strong_count() == 0 {
+                    continue;
+                }
+                if let Some(wait) = due.checked_duration_since(Instant::now()) {
+                    std::thread::sleep(wait);
+                }
                 if ready.strong_count() == 0 {
                     continue;
                 }
@@ -80,8 +94,17 @@ impl Worker {
                 if ready.strong_count() == 0 {
                     continue;
                 }
-                frame.out.resize((frame.buf_w * frame.buf_h * 4) as usize, 0);
-                render_active(&mut frame, mode, Instant::now());
+                let now = Instant::now();
+                if let Some(g) = gpu.as_ref().filter(|_| !frame.software_only) {
+                    if frame.draw_gpu(g, mode, now, || ready.strong_count() > 0).is_err() {
+                        gpu = None;
+                    }
+                }
+                if gpu.is_none() || frame.software_only {
+                    frame.hardware = None;
+                    frame.out.resize((frame.buf_w * frame.buf_h * 4) as usize, 0);
+                    render_active(&mut frame, mode, now);
+                }
                 if let Some(slot) = ready.upgrade() {
                     *slot.lock().unwrap() = Some(frame);
                     wake();
@@ -97,6 +120,7 @@ struct Active {
     ready: Arc<Mailbox>,
     pending: bool,
     last_paint: Option<Instant>,
+    interval: Duration,
 }
 
 /// One reusable compositor layer driving a single pure-optical refraction ripple.
@@ -104,6 +128,7 @@ pub struct Ripple {
     layer: Layer,
     worker: Option<Worker>,
     active: Option<Active>,
+    drift: f32,
 }
 
 impl Ripple {
@@ -111,11 +136,14 @@ impl Ripple {
         let layer = gfx.layer()?;
         layer.visual.SetIsVisible(false)?;
         parent.Children()?.InsertAtTop(&layer.visual)?;
-        Ok(Self { layer, worker: gfx.ripples.get().cloned(), active: None })
+        Ok(Self { drift: 0., layer, worker: gfx.ripples.get().cloned(), active: None })
     }
 
     pub fn recolor(&mut self, _accent: Color) {}
 
+    pub fn drift(&mut self, dx: f32) {
+        self.drift = dx.clamp(-18., 18.);
+    }
     pub fn dwelling(&self) -> bool {
         matches!(self.active.as_ref().map(|a| &a.mode), Some(Mode::EdgeDwell { .. }))
     }
@@ -127,6 +155,7 @@ impl Ripple {
     pub fn clear(&mut self) {
         if self.active.take().is_some() {
             let _ = self.layer.visual.SetIsVisible(false);
+            self.layer.release_chain();
         }
     }
 
@@ -148,7 +177,20 @@ impl Ripple {
         }
         let w = (pill_w + 180.0).clamp(360.0, 480.0);
         let patch = clamp_patch(rect(center_x - w * 0.5, 0.0, w, 114.0), screen.size_dip);
-        self.start(screen, patch, Mode::EdgeDwell { center_x: center_x - patch.x, pill_w, started: Instant::now(), duration });
+        self.drift = 0.;
+        let now = Instant::now();
+        if let Some(active) = self.active.as_mut() {
+            if let Mode::DwellRelax { center_x: old, pill_w: w, peak_p, started, duration: relax, drift } = active.mode {
+                let t = smooth(now.saturating_duration_since(started).as_secs_f32() / relax.as_secs_f32().max(0.001));
+                let remaining = peak_p * (1. - t);
+                if w == pill_w && (old - center_x + patch.x).abs() < 24. {
+                    active.mode = Mode::EdgeDwell { center_x: old + drift * t, pill_w, started: now - duration.mul_f32(remaining), duration };
+                    active.last_paint = None;
+                    return;
+                }
+            }
+        }
+        self.start(screen, patch, Mode::EdgeDwell { center_x: center_x - patch.x, pill_w, started: now, duration });
     }
 
     /// Release an active dwell meniscus into an outward surface-tension refraction ripple.
@@ -179,7 +221,7 @@ impl Ripple {
             self.clear();
             return;
         }
-        act.mode = Mode::DwellRelax { center_x, pill_w, peak_p, started: now, duration };
+        act.mode = Mode::DwellRelax { drift: self.drift, center_x, pill_w, peak_p, started: now, duration };
         act.last_paint = None;
     }
 
@@ -206,8 +248,8 @@ impl Ripple {
         if self.worker.is_none() {
             return;
         }
-        let frame = Frame { source: screen.capture.then_some(screen.output), patch_dip, scale: screen.scale, buf_w, buf_h, bg: None, out: Vec::new() };
-        self.active = Some(Active { mode, ready: Arc::new(Mutex::new(Some(frame))), pending: false, last_paint: None });
+        let frame = Frame { hardware: None, software_only: false, source: screen.capture.then_some(screen.output), patch_dip, scale: screen.scale, buf_w, buf_h, bg: None, out: Vec::new() };
+        self.active = Some(Active { interval: cadence(screen.hz), mode, ready: Arc::new(Mutex::new(Some(frame))), pending: false, last_paint: None });
     }
 
     pub fn tick(&mut self, now: Instant) -> Option<Instant> {
@@ -220,12 +262,20 @@ impl Ripple {
         if act.pending {
             let frame = act.ready.lock().unwrap().take();
             // Completion wakes the UI. Keep only the expiry alarm while busy.
-            let Some(frame) = frame else { return Some(end) };
+            let Some(mut frame) = frame else { return Some(end) };
             act.pending = false;
             // A transition invalidates a pending frame but reuses its background.
-            if act.last_paint.is_some() && Self::upload(&self.layer, &frame).is_err() {
-                self.clear();
-                return None;
+            if act.last_paint.is_some() && Self::upload(&self.layer, &mut frame).is_err() {
+                if frame.hardware.take().is_none() {
+                    self.clear();
+                    return None;
+                }
+                // A compositor rejection falls back on the same snapshot.
+                frame.software_only = true;
+                act.last_paint = None;
+            }
+            if frame.hardware.is_none() {
+                act.interval = act.interval.max(cadence(60));
             }
             *act.ready.lock().unwrap() = Some(frame);
         }
@@ -235,33 +285,41 @@ impl Ripple {
                     return Some(end);
                 }
             }
-            let next = last + FRAME_INTERVAL;
-            if now < next {
-                return Some(next.min(end));
-            }
+        }
+        let due = act.last_paint.map_or(now, |last| now.max(last + act.interval));
+        if due >= end {
+            return Some(end);
         }
         let frame = act.ready.lock().unwrap().take().expect("idle ripple owns frame");
-        let job = Job { frame, mode: act.mode, ready: Arc::downgrade(&act.ready) };
+        let job = Job { due, frame, mode: act.mode, ready: Arc::downgrade(&act.ready) };
         if self.worker.as_ref()?.0.try_send(job).is_err() {
             self.clear();
             return None;
         }
         act.pending = true;
-        act.last_paint = Some(now);
+        act.last_paint = Some(due);
         Some(end)
     }
 
-    fn upload(layer: &Layer, act: &Frame) -> Result<()> {
+    fn upload(layer: &Layer, act: &mut Frame) -> Result<()> {
         let (bw, bh) = (act.buf_w, act.buf_h);
-        let px = &act.out;
-        let mut uploaded = false;
-        layer.paint(bw as f32, bh as f32, 1.0, |p| {
-            uploaded = p.draw_bgra(bw, bh, px);
-        })?;
-        if !uploaded {
-            return Err(windows::core::Error::empty());
+        if let Some(surface) = act.hardware.as_mut() {
+            if surface.bound || !surface.presented {
+                return Ok(());
+            }
+            layer.bind_chain(&surface.chain, bw as i32, bh as i32)?;
+            surface.bound = true;
+        } else {
+            let px = &act.out;
+            let mut uploaded = false;
+            layer.paint(bw as f32, bh as f32, 1.0, |p| {
+                uploaded = p.draw_bgra(bw, bh, px);
+            })?;
+            if !uploaded {
+                return Err(windows::core::Error::empty());
+            }
+            layer.stretch()?;
         }
-        layer.stretch()?;
         let r = act.patch_dip;
         let k = act.scale;
         layer.visual.SetOffset(Vector3 { X: (r.x * k).round(), Y: (r.y * k).round(), Z: 0.0 })?;
@@ -464,6 +522,39 @@ fn pack_premul(r: f32, g: f32, b: f32, a: f32) -> [u8; 4] {
     [q(b), q(g), q(r), au]
 }
 
+impl Frame {
+    fn draw_gpu(&mut self, g: &super::gpu::Waves, mode: Mode, now: Instant, current: impl Fn() -> bool) -> Result<()> {
+        if self.hardware.is_none() {
+            self.hardware = Some(Box::new(g.surface(self.buf_w, self.buf_h, self.bg.as_ref().map(|b| b.bgra.as_slice()))?));
+        }
+        let patch = self.patch_dip;
+        let elapsed = |start, d: Duration| (now.saturating_duration_since(start).as_secs_f32() / d.as_secs_f32().max(0.001)).min(1.);
+        let mut params = [patch.w, patch.h, 0., 0., 0., 0., 0., 0., 0., 1., 0., if self.bg.is_some() { 1. } else { 0. }];
+        match mode {
+            Mode::EdgeWake { origin_x, started, duration } => {
+                params[3] = elapsed(started, duration);
+                params[4] = origin_x;
+            }
+            Mode::EdgeDwell { center_x, pill_w, started, duration } => {
+                params[2..7].copy_from_slice(&[1., elapsed(started, duration), center_x, 0., pill_w]);
+            }
+            Mode::DwellRelax { center_x, pill_w, started, duration, peak_p, drift } => {
+                params[2..7].copy_from_slice(&[1., peak_p * (1. - smooth(elapsed(started, duration))), center_x + drift * smooth(elapsed(started, duration)), 0., pill_w]);
+            }
+            Mode::DwellBurst { center_x, pill_w, started, duration } => {
+                let t = elapsed(started, duration);
+                params[2..7].copy_from_slice(&[2., t, center_x, 0., pill_w]);
+                params[10] = 1. - smooth(t / 0.22);
+            }
+            Mode::PillLand { pill_local: r, radius, started, duration } => {
+                params[2..9].copy_from_slice(&[3., elapsed(started, duration), r.cx(), r.cy(), r.w, r.h, radius.min(r.w * 0.5).min(r.h * 0.5).max(2.)]);
+                params[10] = if patch.y > 0.5 { 1. } else { 0. };
+            }
+        }
+        g.draw(self.hardware.as_mut().unwrap(), params, current)
+    }
+}
+
 fn render_active(act: &mut Frame, mode: Mode, now: Instant) {
     let patch = act.patch_dip;
     let (bw, bh) = (act.buf_w, act.buf_h);
@@ -478,15 +569,24 @@ fn render_active(act: &mut Frame, mode: Mode, now: Instant) {
             let p = (now.saturating_duration_since(started).as_secs_f32() / duration.as_secs_f32().max(0.001)).clamp(0.0, 1.0);
             render_edge_dwell(out, bg, patch, bw, bh, center_x, pill_w, p);
         }
-        Mode::DwellRelax { center_x, pill_w, peak_p, started, duration } => {
+        Mode::DwellRelax { center_x, pill_w, peak_p, started, duration, drift } => {
             let t = (now.saturating_duration_since(started).as_secs_f32() / duration.as_secs_f32().max(0.001)).clamp(0.0, 1.0);
             let p = peak_p * (1.0 - smooth(t));
+            let center_x = center_x + drift * smooth(t);
             render_edge_dwell(out, bg, patch, bw, bh, center_x, pill_w, p);
         }
         Mode::DwellBurst { center_x, pill_w, started, duration } => {
             let t = (now.saturating_duration_since(started).as_secs_f32() / duration.as_secs_f32().max(0.001)).clamp(0.0, 1.0);
             let rx = (pill_w * 0.56 + 110.0).min(patch.w * 0.48);
             render_edge_wave(out, bg, patch, bw, bh, center_x, rx, 76.0, t, 1.0);
+            let carry = 1. - smooth(t / 0.22);
+            if carry > 0. {
+                let mut previous = vec![0; out.len()];
+                render_edge_dwell(&mut previous, bg, patch, bw, bh, center_x, pill_w, 1.);
+                for (v, last) in out.iter_mut().zip(previous) {
+                    *v = (*v as f32 + (last as f32 - *v as f32) * carry).round() as u8;
+                }
+            }
         }
         Mode::PillLand { pill_local, radius, started, duration } => {
             let t = (now.saturating_duration_since(started).as_secs_f32() / duration.as_secs_f32().max(0.001)).clamp(0.0, 1.0);
@@ -781,6 +881,14 @@ mod tests {
     use super::*;
 
     #[test]
+    fn display_pacing_tracks_high_refresh_and_limits_extremes() {
+        assert!(cadence(144) < Duration::from_millis(7));
+        assert!(cadence(120) < Duration::from_millis(9));
+        assert_eq!(cadence(240), cadence(144));
+        assert!(cadence(60) > Duration::from_millis(16));
+    }
+
+    #[test]
     fn outer_wave_keeps_light_surfaces_clear() {
         let bg = uniform_backdrop(440, 124, [235; 3]);
         let mut out = vec![0; 440 * 124 * 4];
@@ -814,9 +922,9 @@ mod tests {
         })
         .unwrap();
         let enqueue = |ready| {
-            let frame = Frame { source: None, patch_dip: rect(0., 0., 100., 50.), scale: 1., buf_w: 100, buf_h: 50, bg: None, out: Vec::new() };
+            let frame = Frame { hardware: None, software_only: true, source: None, patch_dip: rect(0., 0., 100., 50.), scale: 1., buf_w: 100, buf_h: 50, bg: None, out: Vec::new() };
             let mode = Mode::EdgeDwell { center_x: 50., pill_w: 80., started: Instant::now() - Duration::from_millis(50), duration: Duration::from_millis(190) };
-            worker.0.try_send(Job { frame, mode, ready }).unwrap();
+            worker.0.try_send(Job { frame, mode, ready, due: Instant::now() }).unwrap();
         };
         enqueue(Weak::new());
         let live = Arc::new(Mutex::new(None));

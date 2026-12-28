@@ -94,10 +94,12 @@ pub struct Overlay {
     bars: ContainerVisual,
     panels: ContainerVisual,
     ripples: RippleStage,
+    pub refresh_hz: u32,
     style: GlassStyle,
     optics: monolith_session::OpticalClock,
     live: bool,
     capture_hidden: bool,
+    deferred: u32,
     optical_shapes: [Option<smooth_compose::Shape>; 4],
     wall: Option<Layer>,
     pub bar: Vec<(Island, Surface)>,
@@ -152,9 +154,11 @@ impl Overlay {
             bars,
             panels,
             ripples,
+            refresh_hz: smooth_platform::util::refresh_hz(&m.name),
             optics: Default::default(),
             live: false,
             capture_hidden: false,
+            deferred: 0,
             optical_shapes: [None; 4],
             style: GlassStyle::new(gfx, Backdrop::Solid, scale, Self::shadow(st))?,
             wall: None,
@@ -234,8 +238,23 @@ impl Overlay {
         (center - half, m.y, center + half, m.y + h)
     }
 
+    pub fn excluded_from_capture(&self) -> bool {
+        self.live
+    }
+
+    /// Keep the last layout for hit testing. Repaint once on reveal, merging
+    /// all topics that changed while this output was asleep.
+    pub fn defer_refresh(&mut self, suspended: bool, dirty: u32) -> bool {
+        if !self.bar.is_empty() && (suspended || (self.side == Side::Gone && self.hide_at.is_none() && self.pop.is_none() && self.menu.is_none() && self.sheet.is_none() && self.tip.is_none())) {
+            self.deferred |= dirty;
+            return true;
+        }
+        false
+    }
+
     /// Bring everything on this screen in line with the state.
     pub fn refresh(&mut self, st: &State, motion: Motion, shown: &Shown, dirty: u32) -> Result<()> {
+        let dirty = dirty | std::mem::take(&mut self.deferred);
         let sh = self.gfx.shared.clone();
         let mine = |p: &Option<Panel>| p.clone().filter(|p| p.monitor == self.m.id);
         let (panel, menu, tip) = (mine(&shown.panel), mine(&shown.menu), mine(&shown.picker).or_else(|| mine(&shown.tip)));
@@ -513,11 +532,14 @@ impl Overlay {
         smooth_compose::optics::OutputBounds { left: self.m.x, top: self.m.y, width: self.m.w, height: self.m.h }
     }
     fn ripple_screen(&self) -> RippleScreen {
-        RippleScreen { output: self.output_bounds(), size_dip: (self.ctx.w, self.ctx.h), scale: self.scale, capture: self.live }
+        RippleScreen { hz: self.refresh_hz, output: self.output_bounds(), size_dip: (self.ctx.w, self.ctx.h), scale: self.scale, capture: self.live }
     }
     /// One-shot refracting Siri prism ripple along the top edge when waking a hidden island.
-    pub fn edge_wake(&mut self, motion: Motion, x: f32) {
-        let time = motion.bloom().mul_f32(1.24);
+    pub fn drift(&mut self, dx: f32) {
+        self.ripples.edge.drift(dx);
+    }
+    pub fn edge_wake(&mut self, motion: Motion, x: f32, impact: f32) {
+        let time = motion.bloom().mul_f32(1.30 - impact * 0.23);
         let screen = self.ripple_screen();
         self.ripples.edge.edge_wake(screen, x, time);
     }
@@ -751,7 +773,7 @@ mod tests {
         });
         let parent = gfx.compositor.CreateContainerVisual()?;
         let mut stage = RippleStage::new(&gfx, &parent, smooth_core::color::Color::WHITE)?;
-        let screen = RippleScreen { output: smooth_compose::optics::OutputBounds { left: 0, top: 0, width: 800, height: 600 }, size_dip: (800., 600.), scale: 1., capture: false };
+        let screen = RippleScreen { hz: 144, output: smooth_compose::optics::OutputBounds { left: 0, top: 0, width: 800, height: 600 }, size_dip: (800., 600.), scale: 1., capture: false };
         let duration = Duration::from_secs(3);
         stage.edge.edge_dwell(screen, 400., 240., duration);
         assert!(stage.tick(Instant::now()).is_some());

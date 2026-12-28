@@ -2,9 +2,11 @@
 mod desktop;
 mod edit;
 mod ink;
+mod pin;
 use desktop::Layout;
 use edit::{Action, Mark};
 use ink::Tool;
+use pin::PinState;
 mod window;
 use crate::{app::App, win};
 use smooth_compose::Gfx;
@@ -84,7 +86,7 @@ pub enum Input {
     Interrupted,
     Cancel,
     Key(u16, bool),
-    Wheel(i16),
+    Wheel(i16, Point, bool),
 }
 #[derive(Clone, Copy)]
 enum Drag {
@@ -115,8 +117,19 @@ struct Editor {
 struct Pin {
     window: Window,
     image: Arc<CommittedImage>,
-    rect: Area,
-    grab: Option<Point>,
+    state: PinState,
+}
+impl Pin {
+    fn new(window: Window, image: Arc<CommittedImage>, rect: Area) -> Self {
+        let state = PinState::new(rect, image.0.w, image.0.h);
+        Self { window, image, state }
+    }
+}
+impl Drop for Pin {
+    fn drop(&mut self) {
+        self.state.end_drag();
+        window::release(self.window.0);
+    }
 }
 const MAX_BYTES: usize = 128 * 1024 * 1024;
 #[derive(Default)]
@@ -160,7 +173,7 @@ impl Capture {
             }
             return Err(err);
         }
-        editor.paint();
+        editor.first_frame();
         self.editor = Some(editor);
         Ok(())
     }
@@ -174,7 +187,7 @@ impl Capture {
         if window.show(false).is_err() {
             return false;
         }
-        let pin = Pin { window, image, rect, grab: None };
+        let pin = Pin::new(window, image, rect);
         pin.paint();
         self.pins.push(pin);
         true
@@ -183,45 +196,53 @@ impl Capture {
         let Some(i) = self.pins.iter().position(|p| p.window.0 == h) else { return };
         let pin = &mut self.pins[i];
         match e {
-            Input::Cancel | Input::Double(_) => {
+            Input::Cancel => {
                 self.pins.remove(i);
             }
+            Input::Double(p) => {
+                if pin.state.end_drag() {
+                    window::release(h);
+                }
+                if pin.state.reset_zoom(p) {
+                    pin.window.place(pin.state.rect);
+                    pin.paint();
+                }
+            }
             Input::Down(p) => {
-                pin.grab = Some(p);
+                pin.state.begin_drag(p, util::monitors());
                 win::capture(Some(h));
             }
-            Input::Lost => pin.grab = None,
+            Input::Lost => {
+                pin.state.end_drag();
+            }
             Input::Interrupted => {
-                pin.grab = None;
+                pin.state.end_drag();
                 window::release(h);
             }
             Input::Up(_) => {
-                if pin.grab.take().is_some() {
+                if pin.state.end_drag() {
                     window::release(h);
                 }
             }
-            Input::Move(_) if pin.grab.is_some() => {
-                let (x, y) = util::cursor();
-                let (a, b) = pin.grab.unwrap();
-                pin.rect.x = x - a;
-                pin.rect.y = y - b;
-                pin.window.place(pin.rect);
+            Input::Move(_) if pin.state.grab.is_some() => {
+                if pin.state.drag_to(util::cursor()) {
+                    pin.window.place(pin.state.rect);
+                }
             }
-            Input::Wheel(d) => {
-                let (x, y) = util::cursor();
-                let r = &mut pin.rect;
-                let p = &pin.image.0;
-                let scale = (r.w as f32 / p.w as f32 * if d > 0 { 1.12 } else { 1. / 1.12 }).clamp(0.15, 3.);
-                let w = ((p.w as f32 * scale).round() as i32).max(2);
-                let h = ((p.h as f32 * scale).round() as i32).max(2);
-                if w <= 16384 && h <= 16384 && w as i64 * h as i64 <= 32_000_000 {
-                    *r = Area { x: x - (x - r.x) * w / r.w, y: y - (y - r.y) * h / r.h, w, h };
-                    pin.window.place(*r);
+            Input::Move(_) => {}
+            Input::Wheel(d, _, true) => {
+                if let Some(alpha) = pin.state.adjust_opacity(d) {
+                    pin.window.set_opacity(alpha);
+                }
+            }
+            Input::Wheel(d, at, false) => {
+                if pin.state.zoom(d, at) {
+                    pin.window.place(pin.state.rect);
                     pin.paint();
                 }
             }
             Input::Paint => pin.paint(),
-            _ => {}
+            Input::Key(_, _) => {}
         }
     }
 }
@@ -241,6 +262,7 @@ impl App {
         if self.capture.editing() || win::captured() || self.taking.is_some() {
             return;
         }
+        let began = std::time::Instant::now();
         self.close(true);
         self.reset_edge(false);
         self.cancel(crate::app::Tick::Tip);
@@ -252,12 +274,16 @@ impl App {
         self.capture.set_pins_visible(false);
         // Solid and wallpaper overlays are normally visible to GDI. Wait for their
         // removal before reading the desktop, including when invoked from settings.
-        unsafe {
-            let _ = windows::Win32::Graphics::Dwm::DwmFlush();
+        if !self.capture.pins.is_empty() || self.screens.iter().any(|s| !s.excluded_from_capture()) {
+            unsafe {
+                let _ = windows::Win32::Graphics::Dwm::DwmFlush();
+            }
         }
         if self.capture.start(monitor, wins::foreground(), self.gfx.clone()).is_err() {
             self.capture.set_pins_visible(true);
             self.say("截图未启动", "无法冻结当前屏幕或取得焦点");
+        } else if let Some(perf) = &mut self.perf {
+            perf.capture_us = began.elapsed().as_micros();
         }
     }
     pub fn capture_event(&mut self, h: isize, e: Input) {

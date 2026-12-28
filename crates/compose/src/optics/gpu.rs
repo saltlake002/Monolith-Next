@@ -14,15 +14,15 @@ use windows::Win32::Graphics::{
     Dxgi::{Common::*, *},
 };
 
-fn compile(entry: PCSTR) -> Result<Vec<u8>> {
-    let source = include_bytes!("glass.hlsl");
+fn compile(entry: PCSTR, ripple: bool) -> Result<Vec<u8>> {
+    let source: &[u8] = if ripple { include_bytes!("ripple.hlsl") } else { include_bytes!("glass.hlsl") };
     let (mut code, mut diagnostic) = (None, None);
-    // Both entry names are static NUL-terminated strings. No includes or runtime input.
+    // Entry names are static NUL-terminated strings. No includes or runtime input.
     unsafe {
         let result = D3DCompile(
             source.as_ptr().cast(),
             source.len(),
-            s!("glass.hlsl"),
+            if ripple { s!("ripple.hlsl") } else { s!("glass.hlsl") },
             None,
             None,
             entry,
@@ -72,7 +72,7 @@ impl Device {
             let ctx = dev.GetImmediateContext()?;
             let shader = |cache: &OnceLock<Vec<u8>>, entry| -> Result<ID3D11ComputeShader> {
                 if cache.get().is_none() {
-                    let _ = cache.set(compile(entry)?);
+                    let _ = cache.set(compile(entry, false)?);
                 }
                 let mut result = None;
                 dev.CreateComputeShader(cache.get().unwrap(), None, Some(&mut result))?;
@@ -220,7 +220,7 @@ impl Gpu {
                 src = dst;
             }
         }
-        let t = self.tone;
+        let t = self.tone.adapted(raw, self.raw.w as usize, self.raw.h as usize);
         let mut params = [0u32; 12];
         params[4..9].copy_from_slice(&[t.sat, t.scale, t.bias, t.knee, t.ceiling].map(f32::to_bits));
         let src = [self.raw.read.clone(), self.levels[0].read.clone(), self.levels[1].read.clone(), self.map.read.clone()];
@@ -267,3 +267,57 @@ impl Gpu {
 #[cfg(test)]
 #[path = "gpu_probe.rs"]
 mod probe;
+
+// Kept on the animation thread. Only the textures and presentation chain
+// travel with the reusable frame. The UI never maps the GPU output.
+pub(super) struct Waves {
+    device: Rc<Device>,
+    shader: ID3D11ComputeShader,
+}
+pub(super) struct WaveSurface {
+    raw: Texture,
+    output: Texture,
+    pub(super) chain: IDXGISwapChain1,
+    pub(super) bound: bool,
+    pub(super) presented: bool,
+}
+impl Waves {
+    pub(super) fn new() -> Result<Self> {
+        let device = Device::get()?;
+        let mut shader = None;
+        unsafe {
+            device.dev.CreateComputeShader(&compile(s!("ripple"), true)?, None, Some(&mut shader))?;
+        }
+        Ok(Self { device, shader: shader.ok_or_else(Error::empty)? })
+    }
+    pub(super) fn surface(&self, w: u32, h: u32, bg: Option<&[u8]>) -> Result<WaveSurface> {
+        let dev = &self.device.dev;
+        let raw = Texture::new(dev, w, h, DXGI_FORMAT_R8G8B8A8_UINT, false)?;
+        if let Some(pixels) = bg {
+            if pixels.len() != (w * h * 4) as usize {
+                return Err(Error::empty());
+            }
+            unsafe {
+                self.device.ctx.UpdateSubresource(&raw.texture, 0, None, pixels.as_ptr().cast(), w * 4, 0);
+            }
+        }
+        let output = Texture::new(dev, w, h, DXGI_FORMAT_R8G8B8A8_UINT, true)?;
+        Ok(WaveSurface { raw, output, chain: self.device.chain(w, h)?, bound: false, presented: false })
+    }
+    pub(super) fn draw(&self, s: &mut WaveSurface, params: [f32; 12], current: impl Fn() -> bool) -> Result<()> {
+        self.device.dispatch(&self.shader, std::slice::from_ref(&s.raw.read), &s.output, params.map(f32::to_bits));
+        unsafe {
+            let buffer = s.chain.GetBuffer::<ID3D11Texture2D>(0)?;
+            self.device.ctx.CopyResource(&buffer, &s.output.texture);
+            drop(buffer);
+            if current() {
+                let status = s.chain.Present(0, DXGI_PRESENT_DO_NOT_WAIT);
+                if status != DXGI_ERROR_WAS_STILL_DRAWING {
+                    status.ok()?;
+                    s.presented = true;
+                }
+            }
+            self.device.dev.GetDeviceRemovedReason()
+        }
+    }
+}

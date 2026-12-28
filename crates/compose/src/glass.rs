@@ -112,6 +112,7 @@ pub struct Glass {
     reflection: SpriteVisual,
     lens: SpriteVisual,
     rays: RefCell<Option<(Shape, crate::optics::Refraction)>>,
+    carried: RefCell<Option<SpriteVisual>>,
     retry_after: Cell<Option<Instant>>,
     sub_lenses: RefCell<Vec<Shape>>,
     material: Cell<Option<(f32, bool, crate::optics::Tone)>>,
@@ -212,6 +213,7 @@ impl Glass {
             reflection,
             lens,
             rays: RefCell::new(None),
+            carried: RefCell::new(None),
             retry_after: Cell::new(None),
             sub_lenses: RefCell::new(Vec::new()),
             material: Cell::new(None),
@@ -432,14 +434,14 @@ impl Glass {
             return Ok(());
         }
         self.profile.set(Some((w, h, r, tone.dark)));
-        self.clear_refraction();
+        self.carry_refraction();
         crate::optics::prepare(&self.gfx, &self.lens, r, min_half, scale, tone.dark)
     }
 
     pub fn set_sub_lenses(&self, subs: Vec<Shape>) {
         if *self.sub_lenses.borrow() != subs {
             self.sub_lenses.replace(subs);
-            self.clear_refraction();
+            self.carry_refraction();
         }
     }
 
@@ -448,7 +450,7 @@ impl Glass {
     }
 
     pub fn has_refraction(&self) -> bool {
-        self.rays.borrow().is_some()
+        self.rays.borrow().is_some() || self.carried.borrow().is_some()
     }
 
     /// Keep the displayed pixels for a fade, but revoke in-flight work.
@@ -459,7 +461,37 @@ impl Glass {
         }
     }
 
+    fn release_carry(&self) {
+        if let Some(v) = self.carried.take() {
+            let _ = self.refract_layer.Children().and_then(|c| c.Remove(&v));
+        }
+    }
+
+    // Preserve only the last composited picture. The capture ticket, tables
+    // and CPU buffers can retire immediately, including mid-reversal.
+    fn carry_refraction(&self) {
+        let Some((_, sample)) = self.rays.take() else { return };
+        if let Some(v) = sample.visual() {
+            self.release_carry();
+            self.carried.replace(Some(v.clone()));
+        } else {
+            sample.detach(&self.refract_layer);
+        }
+    }
+
+    pub(crate) fn follow_outline(&self, v: &SpriteVisual, shape: Shape) -> Result<()> {
+        // Re-evaluate on the compositor clock, including between UI samples.
+        // A changing edge radius adds a slight optical squeeze. Fade extreme
+        // aspect ratios into the native live backdrop instead of stretching text.
+        let (w, h, r) = (shape.rect.w, shape.rect.h, shape.radius);
+        let scale = self.expr(&HSTRING::from(format!("Vector3(g.w / {w}, g.h / {h}, 1) * (1 + Clamp((g.r - {r}) / {h}, 0, 0.25) * 0.08)")))?;
+        let opacity = self.expr(&HSTRING::from(format!("Clamp(1.15 - Max(Abs(g.w / {w} - 1), Abs(g.h / {h} - 1)) * 1.1, 0, 1)")))?;
+        v.StartAnimation(h!("Scale"), &scale)?;
+        v.StartAnimation(h!("Opacity"), &opacity)
+    }
+
     pub fn clear_refraction(&self) {
+        self.release_carry();
         if let Some((_, rays)) = self.rays.take() {
             rays.detach(&self.refract_layer);
         }
@@ -486,15 +518,9 @@ impl Glass {
             return Ok(());
         }
         let shape = self.target();
-        // The optical bitmap is rendered for the resting outline. While a sheet is closing into
-        // the pill, the current glass is still larger than that target; drawing the small bitmap
-        // inside it would show only a cut-off part of the glass. Let the regular backdrop, tint
-        // and rim carry a shrinking morph and bring the optical layer back as soon as the
-        // silhouette reaches its target. Growth is fine: the larger target bitmap is simply
-        // revealed through the still smaller live clip.
-        let live = self.shape(now);
-        if self.shrinking.get() && is_shrinking(live, shape) {
-            self.clear_refraction();
+        // The outgoing lens follows the reversible spring while a large
+        // sheet folds. Do not sample a cropped pill until it fits.
+        if self.shrinking.get() && is_shrinking(self.shape(now), shape) {
             return Ok(());
         }
         let r = shape.rect;
@@ -511,6 +537,10 @@ impl Glass {
         }
         if let Some((_, sample)) = slot.as_mut() {
             if sample.update(output, output.left + r.x.round() as i32, output.top + r.y.round() as i32, request)? {
+                if let Some(v) = sample.visual() {
+                    self.follow_outline(v, shape)?;
+                }
+                self.release_carry();
                 // Keep the system backdrop, tint and rim until a real frame is painted.
                 self.lens.SetIsVisible(false)?;
                 self.tint.SetIsVisible(false)?;

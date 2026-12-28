@@ -3,7 +3,7 @@ use super::*;
 use smooth_platform::util::{hwnd, id};
 use windows::{
     core::{w, Error, Result, PCWSTR},
-    Win32::{Foundation::*, Graphics::Gdi::*, System::LibraryLoader::GetModuleHandleW, UI::WindowsAndMessaging::*},
+    Win32::{Foundation::*, Graphics::Gdi::*, System::LibraryLoader::GetModuleHandleW, System::SystemServices::MK_CONTROL, UI::WindowsAndMessaging::*},
 };
 
 const CLASS: PCWSTR = w!("MonolithSnip");
@@ -17,6 +17,9 @@ fn register() -> Result<()> {
     }
     Ok(())
 }
+unsafe fn is_pin(h: HWND) -> bool {
+    unsafe { GetWindowLongW(h, GWL_EXSTYLE) as u32 & WS_EX_NOACTIVATE.0 != 0 }
+}
 unsafe extern "system" fn proc(h: HWND, m: u32, w: WPARAM, l: LPARAM) -> LRESULT {
     unsafe {
         let p = (l.0 as i16 as i32, (l.0 >> 16) as i16 as i32);
@@ -26,11 +29,16 @@ unsafe extern "system" fn proc(h: HWND, m: u32, w: WPARAM, l: LPARAM) -> LRESULT
                 Input::Paint
             }
             WM_ERASEBKGND => return LRESULT(1),
+            WM_MOUSEACTIVATE if is_pin(h) => return LRESULT(MA_NOACTIVATE as isize),
             WM_LBUTTONDOWN => Input::Down(p),
             WM_LBUTTONDBLCLK => Input::Double(p),
             WM_LBUTTONUP => Input::Up(p),
             WM_MOUSEMOVE => Input::Move(p),
-            WM_MOUSEWHEEL => Input::Wheel((w.0 >> 16) as i16),
+            WM_MOUSEWHEEL => {
+                let delta = (w.0 >> 16) as i16;
+                let ctrl = (w.0 as u32 & MK_CONTROL.0) != 0 || win::held(VK_CONTROL);
+                Input::Wheel(delta, p, ctrl)
+            }
             WM_KEYDOWN if !win::held(VK_MENU) && !win::held(VK_SHIFT) && (l.0 & (1 << 30) == 0 || matches!(VIRTUAL_KEY(w.0 as u16), VK_LEFT | VK_RIGHT | VK_UP | VK_DOWN)) => {
                 Input::Key(w.0 as u16, win::held(VK_CONTROL))
             }
@@ -42,8 +50,13 @@ unsafe extern "system" fn proc(h: HWND, m: u32, w: WPARAM, l: LPARAM) -> LRESULT
                 win::push(win::Ev::Display);
                 return LRESULT(0);
             }
-            WM_DPICHANGED if GetWindowLongW(h, GWL_EXSTYLE) as u32 & WS_EX_NOACTIVATE.0 == 0 => Input::Cancel,
-            WM_SETCURSOR if GetWindowLongW(h, GWL_EXSTYLE) as u32 & WS_EX_NOACTIVATE.0 != 0 => {
+            WM_DPICHANGED => {
+                if is_pin(h) {
+                    return LRESULT(0);
+                }
+                Input::Cancel
+            }
+            WM_SETCURSOR if is_pin(h) => {
                 if let Ok(c) = LoadCursorW(None, IDC_SIZEALL) {
                     SetCursor(Some(c));
                 }
@@ -70,10 +83,14 @@ impl Window {
         unsafe {
             let mut ex = WS_EX_TOPMOST | WS_EX_TOOLWINDOW;
             if pin {
-                ex |= WS_EX_NOACTIVATE;
+                ex |= WS_EX_NOACTIVATE | WS_EX_LAYERED;
             }
             let h = CreateWindowExW(ex, CLASS, w!(""), WS_POPUP, a.x, a.y, a.w, a.h, None, None, Some(GetModuleHandleW(None)?.into()), None)?;
-            Ok(Self(id(h)))
+            let window = Self(id(h));
+            if pin {
+                SetLayeredWindowAttributes(h, COLORREF(0), 255, LWA_ALPHA)?;
+            }
+            Ok(window)
         }
     }
     pub(super) fn canvas(&self, w: i32, h: i32) -> Result<Buffer> {
@@ -83,6 +100,11 @@ impl Window {
     pub(super) fn place(&self, r: Area) {
         unsafe {
             let _ = SetWindowPos(hwnd(self.0), None, r.x, r.y, r.w, r.h, SWP_NOACTIVATE | SWP_NOZORDER);
+        }
+    }
+    pub(super) fn set_opacity(&self, alpha: u8) {
+        unsafe {
+            let _ = SetLayeredWindowAttributes(hwnd(self.0), COLORREF(0), alpha, LWA_ALPHA);
         }
     }
     pub(super) fn show(&self, focus: bool) -> Result<()> {
@@ -423,6 +445,18 @@ impl Editor {
         pill(dc, badge, 0x231c16);
         text(dc, badge, self.error.unwrap_or(&format!("{} × {} px", a.w, a.h)), 0xffffff);
     }
+    /// Make the frozen desktop interactive before doing any toolbar optics.
+    /// WM_PAINT draws the controls from the latest state (possibly a drag).
+    pub(super) fn first_frame(&self) {
+        let h = hwnd(self.window.0);
+        if let Ok(dc) = Dc::get(Some(h)) {
+            let b = self.layout.bounds;
+            paint_image(dc.1, &self.shade, b.w, b.h);
+        }
+        unsafe {
+            let _ = InvalidateRect(Some(h), None, false);
+        }
+    }
     pub(super) fn paint(&self) {
         let Ok(dc) = Dc::get(Some(hwnd(self.window.0))) else { return };
         let b = self.layout.bounds;
@@ -459,7 +493,7 @@ impl Editor {
 impl Pin {
     pub(super) fn paint(&self) {
         if let Ok(dc) = Dc::get(Some(hwnd(self.window.0))) {
-            paint_image(dc.1, &self.image.0, self.rect.w, self.rect.h);
+            paint_image(dc.1, &self.image.0, self.state.rect.w, self.state.rect.h);
         }
     }
 }
@@ -467,6 +501,39 @@ impl Pin {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    #[ignore = "release-only hidden editor benchmark with synthetic pixels"]
+    fn profile_editor_open() -> Result<()> {
+        let gfx = crate::test_gfx()?;
+        for (w, h) in [(2560, 1440), (3840, 2160)] {
+            let mut first = Vec::new();
+            let mut samples = Vec::new();
+            for _ in 0..9 {
+                let monitor = Monitor { id: 1, name: String::new(), x: 0, y: 0, w, h, scale: 1.5, primary: true };
+                let layout = Layout::new(vec![monitor]).unwrap();
+                let frame = FrozenFrame(Pixels { w: w as u32, h: h as u32, bgra: vec![180; (w * h * 4) as usize] });
+                let start = std::time::Instant::now();
+                let window = Window::new(layout.bounds, false)?;
+                let ed = Editor::new(window, layout, frame, 0, gfx.clone())?;
+                ed.first_frame();
+                unsafe {
+                    GdiFlush().ok()?;
+                }
+                first.push(start.elapsed());
+                ed.paint();
+                unsafe {
+                    GdiFlush().ok()?;
+                }
+                samples.push(start.elapsed());
+            }
+            first.sort();
+            eprintln!("frozen desktop {w}x{h} median {:?} worst {:?}", first[4], first[8]);
+            samples.sort();
+            eprintln!("hidden editor {w}x{h} median {:?} worst {:?}", samples[4], samples[8]);
+        }
+        Ok(())
+    }
 
     #[test]
     fn crossing_a_dpi_boundary_keeps_buttons_on_one_output_and_exports_only_flattened_ink() -> Result<()> {
@@ -572,13 +639,79 @@ mod tests {
         let window = Window::new(rect, true)?;
         let h = window.0;
         let mut capture = Capture::default();
-        capture.pins.push(Pin { window, image: p.clone(), rect, grab: Some((8, 12)) });
+        let mut pin = Pin::new(window, p.clone(), rect);
+        pin.state.begin_drag((8, 12), vec![]);
+        capture.pins.push(pin);
         capture.pin_event(h, Input::Interrupted);
         assert_eq!(capture.pins.len(), 1);
-        assert!(capture.pins[0].grab.is_none());
+        assert!(capture.pins[0].state.grab.is_none());
         capture.pin_event(h, Input::Cancel);
         assert_eq!(Arc::strong_count(&p), 1);
         assert!(!unsafe { IsWindow(Some(hwnd(h))) }.as_bool());
+        Ok(())
+    }
+
+    #[test]
+    fn pin_native_interactions_preserve_noactivate_opacity_scale_pixels_and_cleanup() -> Result<()> {
+        let orig_pixels = Pixels { w: 200, h: 100, bgra: (0..200 * 100 * 4).map(|i| ((i * 37 + 11) % 251) as u8).collect() };
+        let snapshot = orig_pixels.clone();
+        let image = Arc::new(CommittedImage(orig_pixels));
+        let rect = Area { x: -960, y: -240, w: 200, h: 100 };
+        let window = Window::new(rect, true)?;
+        let h = window.0;
+        let hw = hwnd(h);
+
+        // Pin must stay non-activating, topmost, tool-window, and layered at full opacity.
+        let ex = unsafe { GetWindowLongW(hw, GWL_EXSTYLE) as u32 };
+        assert_ne!(ex & WS_EX_NOACTIVATE.0, 0);
+        assert_ne!(ex & WS_EX_LAYERED.0, 0);
+        assert_ne!(ex & WS_EX_TOPMOST.0, 0);
+        assert_ne!(ex & WS_EX_TOOLWINDOW.0, 0);
+        assert_eq!(unsafe { SendMessageW(hw, WM_MOUSEACTIVATE, None, None) }, LRESULT(MA_NOACTIVATE as isize));
+        assert_eq!(unsafe { SendMessageW(hw, WM_DPICHANGED, None, None) }, LRESULT(0));
+
+        let read_alpha = || -> Result<u8> {
+            let mut alpha = 0u8;
+            unsafe { GetLayeredWindowAttributes(hw, None, Some(&mut alpha), None)? };
+            Ok(alpha)
+        };
+        let read_rect = || -> Result<Area> {
+            let mut r = RECT::default();
+            unsafe { GetWindowRect(hw, &mut r)? };
+            Ok(Area { x: r.left, y: r.top, w: r.right - r.left, h: r.bottom - r.top })
+        };
+        assert_eq!(read_alpha()?, 255);
+        assert_eq!(read_rect()?, rect);
+
+        let mut capture = Capture::default();
+        capture.pins.push(Pin::new(window, image.clone(), rect));
+
+        // Ctrl + wheel adjusts layered opacity without resizing or touching backing pixels.
+        let anchor = (-860, -190);
+        capture.pin_event(h, Input::Wheel(-240, anchor, true));
+        assert_eq!(read_alpha()?, 204);
+        assert_eq!(read_rect()?, rect);
+
+        // Plain wheel zooms around cursor in negative screen coordinates without mutating backing pixels.
+        capture.pin_event(h, Input::Wheel(120, anchor, false));
+        let zoomed = read_rect()?;
+        assert_eq!(zoomed, Area { x: -972, y: -246, w: 224, h: 112 });
+        assert_eq!((zoomed.x + zoomed.w / 2, zoomed.y + zoomed.h / 2), anchor);
+        assert_eq!(capture.pins[0].image.pixels(), &snapshot);
+
+        // Double-click restores exact 1:1 size while keeping the pin open and opacity intact.
+        capture.pin_event(h, Input::Double((zoomed.w / 2, zoomed.h / 2)));
+        assert_eq!(capture.pins.len(), 1);
+        assert_eq!(read_rect()?, rect);
+        assert_eq!(read_alpha()?, 204);
+        assert_eq!(capture.pins[0].image.pixels(), &snapshot);
+
+        // Right-click (Cancel) closes the pin, destroys the HWND, and leaves exported pixels untouched.
+        capture.pin_event(h, Input::Cancel);
+        assert!(capture.pins.is_empty());
+        assert!(!unsafe { IsWindow(Some(hw)) }.as_bool());
+        assert_eq!(Arc::strong_count(&image), 1);
+        assert_eq!(image.pixels(), &snapshot);
         Ok(())
     }
 }

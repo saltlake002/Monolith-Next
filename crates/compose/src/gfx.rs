@@ -209,6 +209,7 @@ impl Layer {
         let interop = self.gfx.compositor.cast::<ICompositorInterop>()?;
         let surface = unsafe { interop.CreateCompositionSurfaceForSwapChain(chain)? };
         self.brush.SetSurface(&surface)?;
+        self.surface.borrow_mut().take();
         self.brush.SetStretch(CompositionStretch::Fill)?;
         self.visual.SetSize(Vector2 { X: w as f32, Y: h as f32 })?;
         self.visual.SetBrush(&self.brush)?;
@@ -216,6 +217,11 @@ impl Layer {
         Ok(())
     }
 
+    pub(crate) fn release_chain(&self) {
+        if self.surface.borrow().is_none() {
+            let _ = self.brush.SetSurface(None);
+        }
+    }
     /// Pixels that scale with the visual, for things that get magnified.
     pub fn stretch(&self) -> Result<()> {
         self.brush.SetStretch(CompositionStretch::Fill)

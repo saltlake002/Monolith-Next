@@ -12,6 +12,10 @@ use std::{
 };
 mod gpu;
 pub mod ripple;
+
+fn gpu_requested() -> bool {
+    std::env::var_os("MONOLITH_GPU_GLASS").is_none_or(|s| s != "0")
+}
 mod worker;
 use windows::core::*;
 use windows::Win32::Graphics::Gdi::*;
@@ -37,6 +41,30 @@ impl Tone {
         // Rich color saturation (crimson, gold, emerald, warm cream paper all transmit vividly),
         // while pure #FFFFFF pages softly roll off around ~0.78..0.86 so white bottom controls stay crisp.
         Self { sat: 1.34, scale: (0.90 - 0.10 * d).clamp(0.78, 0.88), bias: if dark { 0.020 } else { 0.032 }, knee: 0.56, ceiling: if dark { 0.82 } else { 0.86 }, dark }
+    }
+
+    // A sparse grid captures large bright regions and local text contrast.
+    // Work on the sampled frame only, never on foreground text or UI colours.
+    fn adapted(mut self, raw: &[u8], stride: usize, height: usize) -> Self {
+        let mut light = 0.;
+        let mut detail = 0.;
+        let pixels = raw.as_chunks::<4>().0;
+        let luma = |p: [u8; 4]| (p[2] as f32 * 0.2126 + p[1] as f32 * 0.7152 + p[0] as f32 * 0.0722) / 255.;
+        for y in 0..12 {
+            let row = ((y * 2 + 1) * height / 24) * stride;
+            for x in 0..24 {
+                let col = (x * 2 + 1) * stride / 48;
+                let l = luma(pixels[row + col]);
+                light += l;
+                detail += (l - luma(pixels[row + (col + 3).min(stride - 1)])).abs();
+            }
+        }
+        let bright = smooth((light / 288. - 0.42) / 0.50);
+        let busy = smooth((detail / 288. - 0.025) / 0.18);
+        self.scale *= 1. - 0.095 * bright - 0.065 * busy;
+        self.ceiling -= 0.095 * bright + 0.045 * busy;
+        self.sat *= 1. - 0.06 * busy;
+        self
     }
 
     #[inline]
@@ -383,7 +411,11 @@ fn lens_rows(frame: FullFrame, radius: f32, sub_lenses: &[Shape], k: f32, start:
             let rim_taper = smooth(d_outer / (0.85 * k.max(0.5)));
             let meniscus_band = 1.0 - smooth((z_dip - if small_capsule { 11.0 } else { 20.0 }) / 6.5);
             let disp_gain = if small_capsule { 0.33 } else { 0.28 };
-            let disp_scale = disp_gain * rim_taper * meniscus_band * smooth((slope - 0.08) / 0.24);
+            // Curvature from the same height field as the surface normal. Keep
+            // planar slopes achromatic and avoid over-separation in tight bends.
+            let curvature = ((z_map[gi - 1] + z_map[gi + 1] - 2. * z_here).abs() + (z_map[gi - gw] + z_map[gi + gw] - 2. * z_here).abs()) * k;
+            let angular_gain = 0.82 + 0.18 * smooth(curvature / 0.75);
+            let disp_scale = angular_gain * disp_gain * rim_taper * meniscus_band * smooth((slope - 0.08) / 0.24);
             let cx16 = (dx * disp_scale * 16.0).round().clamp(-92.0, 92.0) as i8;
             let cy16 = (dy * disp_scale * 16.0).round().clamp(-92.0, 92.0) as i8;
 
@@ -855,7 +887,8 @@ impl Lens {
         let (r_mid, r_deep) = self.radii;
         blur_rgb_gaussian(raw, sw, sh, r_mid, 3, &mut self.mid, &mut self.work_a, &mut self.work_b, &mut self.sums);
         blur_rgb_gaussian(&self.mid, sw, sh, r_deep, 2, &mut self.deep, &mut self.work_a, &mut self.work_b, &mut self.sums);
-        let changed = eval_lens_pixels(&self.taps, raw, &self.mid, &self.deep, self.frame.stride(), self.frame.height(), self.tone, Arc::make_mut(&mut self.pixels).as_mut_slice());
+        let changed =
+            eval_lens_pixels(&self.taps, raw, &self.mid, &self.deep, self.frame.stride(), self.frame.height(), self.tone.adapted(raw, sw, sh), Arc::make_mut(&mut self.pixels).as_mut_slice());
         (changed || fresh).then(|| self.pixels.clone())
     }
 }
@@ -935,6 +968,10 @@ impl Refraction {
         let surface = gfx.layer()?;
         parent.Children()?.InsertAtBottom(&surface.visual)?;
         Ok(Self { ticket, surface, frame, view: None, generation: gfx.generation(), painted: false })
+    }
+
+    pub(crate) fn visual(&self) -> Option<&SpriteVisual> {
+        self.painted.then_some(&self.surface.visual)
     }
 
     pub(crate) fn quiet(&self) -> bool {
@@ -1155,12 +1192,27 @@ mod tests {
         recv.recv_timeout(std::time::Duration::from_secs(5)).expect("missing compositor wake");
         assert!(first || lens.update(output, 0, 0, false)?);
         assert!(!lens.surface.stale());
+        let glass = crate::Glass::new(&gfx, (800., 600.))?;
+        glass.move_to(shape, None)?;
+        glass.follow_outline(lens.visual().unwrap(), shape)?;
         assert_eq!(gfx.optics_stats().unwrap().submitted, 1);
         assert_eq!(gfx.optics_stats().unwrap().rendered, 1);
         lens.detach(&parent);
         assert_eq!(gfx.optics_stats().unwrap().reserved_bytes, 0);
         assert_eq!(parent.Children()?.Count()?, 0);
         Ok(())
+    }
+
+    #[test]
+    fn transmission_adapts_to_light_and_clutter_without_dimming_dark_surfaces() {
+        let t = Tone::new(true, 0.6);
+        let dark = t.adapted(&[0; 64 * 32 * 4], 64, 32);
+        let bright = t.adapted(&[255; 64 * 32 * 4], 64, 32);
+        let stripe: Vec<_> = (0..64 * 32).flat_map(|i| [if i % 2 == 0 { 0 } else { 255 }; 4]).collect();
+        let busy = t.adapted(&stripe, 64, 32);
+        assert_eq!(dark.scale, t.scale);
+        assert!(bright.ceiling < t.ceiling && bright.scale < t.scale);
+        assert!(busy.sat < t.sat && busy.scale < t.scale);
     }
 
     #[test]

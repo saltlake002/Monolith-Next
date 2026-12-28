@@ -251,6 +251,7 @@ pub struct State {
     pub notes: Vec<os::notify::Note>,
     pub notes_denied: bool,
     pub toast: Option<Toast>,
+    pending_toasts: VecDeque<Toast>,
     /// The threads of T3 Code, once they are known.
     pub agents: Option<Vec<Agent>>,
     pub code: Option<Code>,
@@ -324,6 +325,7 @@ impl State {
             notes: vec![],
             notes_denied: false,
             toast: None,
+            pending_toasts: VecDeque::new(),
             code: None,
             shot: None,
             native: None,
@@ -390,14 +392,68 @@ impl State {
     pub fn app(&self, id: &str) -> Option<&os::apps::App> {
         self.apps.iter().find(|a| a.id == id)
     }
+    // Keep notifications actionable during a screenshot or volume gesture.
+    // Coalesce repeat updates by source, bound retention and never replay after lock.
+    pub fn notify_pill(&mut self, next: Toast) {
+        let same = |t: &Toast| match (&t.to, &next.to) {
+            (To::Thread(a), To::Thread(b)) => a == b,
+            (To::Sender, To::Sender) => t.note.id == next.note.id,
+            _ => false,
+        };
+        self.pending_toasts.retain(|t| !same(t));
+        if self.toast.as_ref().is_none_or(|t| same(t) || t.until <= Instant::now()) {
+            self.toast = Some(next);
+        } else {
+            if self.pending_toasts.len() >= 3 {
+                self.pending_toasts.pop_front();
+            }
+            self.pending_toasts.push_back(next);
+        }
+    }
+    pub fn clear_notifications(&mut self) {
+        self.pending_toasts.clear();
+        self.toast = None;
+        self.volume_until = None;
+        self.code = None;
+    }
+    pub fn discard_note(&mut self, id: u32) {
+        self.pending_toasts.retain(|t| t.note.id != id);
+    }
+    pub fn schedule_pill(&mut self, now: Instant) {
+        // End timestamps are lifetimes, not priority. Keep the screenshot
+        // through its landing, then allow a displaced notification to finish.
+        let floor = Duration::from_millis(1500);
+        if let Some(v) = self.volume_until.filter(|&t| t > now) {
+            if let Some(s) = self.shot.as_mut().filter(|s| s.until > now) {
+                s.until = s.until.max(v + floor);
+            }
+        }
+        if self.toast.as_ref().is_some_and(|t| t.until <= now) {
+            self.toast = None;
+        }
+        if self.toast.is_none() {
+            while let Some(mut t) = self.pending_toasts.pop_front() {
+                if t.until + Duration::from_secs(12) > now {
+                    t.until = now + Duration::from_secs(self.cfg.alerts.seconds as u64);
+                    self.toast = Some(t);
+                    break;
+                }
+            }
+        }
+        if let Some(t) = &mut self.toast {
+            if let Some(end) = [self.volume_until, self.shot.map(|s| s.until)].into_iter().flatten().filter(|end| *end > now).max() {
+                t.until = t.until.max(end + floor);
+            }
+        }
+    }
+
     pub fn pill(&self) -> Pill {
         let now = Instant::now();
         let toast = self.toast.as_ref().map(|t| t.until).filter(|t| *t > now);
         let shot = self.shot.map(|s| s.until).filter(|t| *t > now);
         if self.volume_until.is_some_and(|t| t > now) {
             Pill::Volume
-        } else if shot.is_some() && shot > toast {
-            // Of these two whichever came last.
+        } else if shot.is_some() {
             Pill::Shot
         } else if toast.is_some() {
             Pill::Toast

@@ -136,7 +136,7 @@ pub(crate) struct Worker(Arc<Bus>);
 
 impl Worker {
     pub(crate) fn start(wake: impl Fn() + Send + 'static) -> std::io::Result<Self> {
-        let requested = std::env::var_os("MONOLITH_GPU_GLASS").is_some_and(|s| s == "1");
+        let requested = super::gpu_requested();
         Self::configured(wake, requested)
     }
 
