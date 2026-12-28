@@ -3,13 +3,8 @@ use smooth_compose::Bitmap;
 use smooth_core::agents::{Agent, Phase};
 use smooth_core::color::{Color, Palette};
 use smooth_core::config::{Agents, Config, Island};
-use smooth_core::date::Date;
 use smooth_core::edit::TextBox;
-use smooth_core::feeds::{Town, Weather};
-use smooth_core::ics::Event;
 use smooth_core::stash::{Sort, Stash};
-use smooth_core::store::{OwnEvent, ScreenTime, Todo};
-use smooth_core::tasks::Task;
 use smooth_core::usage::Plan;
 use smooth_platform as os;
 use smooth_platform::image::Pixels;
@@ -24,43 +19,22 @@ use std::time::{Duration, Instant};
 pub enum What {
     Island(Island),
     Control,
-    Home,
     Start,
     Code,
     /// What was copied, to choose from.
     Clips,
     /// The screenshot that was just taken.
     Shot,
-    Quick(Quick),
     Widget(Island),
-    Weather,
-    /// The windows of one app.
-    Windows(String),
-    /// One of them, taken from there by the pointer.
-    Carried(isize),
     Menu(Menu),
     Tip(String),
     Settings(Page),
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum Quick {
-    Main,
-    Wifi,
-    Bluetooth,
-    Sound,
-    Power,
-}
-
 #[derive(Clone, Debug, PartialEq)]
 pub enum Menu {
-    App(String),
-    StartApp(String),
-    /// Asks first: many uninstallers do not.
-    Uninstall(String),
     File(String),
     Bar,
-    Power,
     Stash(u64),
 }
 
@@ -70,39 +44,21 @@ pub enum Page {
     Display,
     Look,
     Bar,
-    Home,
     Search,
     Alerts,
     Ai,
-    Feeds,
     Privacy,
     About,
 }
 impl Page {
-    pub const ALL: [Page; 11] = [Page::General, Page::Display, Page::Look, Page::Bar, Page::Home, Page::Search, Page::Alerts, Page::Ai, Page::Feeds, Page::Privacy, Page::About];
-}
-
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
-pub enum Tab {
-    #[default]
-    Stash,
-    Todo,
-    Notes,
+    pub const ALL: [Page; 9] = [Page::General, Page::Display, Page::Look, Page::Bar, Page::Search, Page::Alerts, Page::Ai, Page::Privacy, Page::About];
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, PartialOrd, Ord)]
 pub enum Field {
     Search,
-    Todo,
-    Agenda,
-    Timer,
-    WifiPassword,
-    Town,
-    Github,
-    Calendar,
     /// A file or address with limits.
     Limits,
-    Name,
     Font,
     /// The search in what was copied.
     Clips,
@@ -111,10 +67,7 @@ pub enum Field {
 #[derive(Clone, Debug, PartialEq)]
 pub enum Slide {
     Volume,
-    Brightness(isize),
     PanelLight,
-    App(String),
-    Seek,
     Tint,
 }
 
@@ -137,27 +90,14 @@ pub enum Act {
     Open(What),
     Toggle(What),
     Close,
-    App(String),
-    Windows(String),
     Launch(String),
     Admin(String),
-    NewWindow(String),
-    Pin(String),
-    Unpin(String),
-    StartPin(String, bool),
-    Uninstall(String),
-    ChooseIcon(String),
-    ResetIcon(String),
-    CloseApp(String),
-    EndTask(String),
     Window(isize),
-    CloseWindow(isize),
     Media(os::media::Cmd),
     Timer(i64),
     Focus,
     TimerPause,
     TimerStop,
-    Tab(Tab),
     /// Copy it and put it where the user was writing.
     Paste(u64),
     Capture,
@@ -170,38 +110,19 @@ pub enum Act {
     Sort(Sort),
     /// Draw on a picture.
     Edit(String),
-    TodoDone(usize),
-    TodoDelete(usize),
     NoteOpen(u32),
     /// Show a thread of T3 Code.
     Agent(String),
     NoteDismiss(u32),
-    NotesClear,
     CopyCode,
-    Day(Date),
-    Month,
-    EventDelete(usize),
     Field(Field),
-    Submit(Field),
     Slide(Slide),
     Result(usize),
     Session(Session),
-    Wifi(bool),
-    Bluetooth(bool),
-    Connect(String, bool),
-    Disconnect,
-    Output(String),
-    Mixer,
     Mute,
-    MuteApp(String, bool),
-    Mode(os::power::Mode),
-    Plan(u128),
-    Wallpaper(String),
-    ScreenDay(i64),
     Url(String),
     Reveal(String),
     Copy(String),
-    Town(Town),
     Set(Change),
     Studio,
     StartAgent,
@@ -210,7 +131,6 @@ pub enum Act {
     ClaudeSetup,
     ColorPicker,
     Quit,
-    RestartExplorer,
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -243,14 +163,6 @@ impl Timer {
     pub fn left(&self) -> Duration {
         self.paused.unwrap_or_else(|| self.ends.saturating_duration_since(Instant::now()))
     }
-}
-
-/// A Start menu pinned tile currently being dragged to a new slot.
-#[derive(Clone, Debug, PartialEq)]
-pub struct StartDrag {
-    pub id: String,
-    pub x: f32,
-    pub y: f32,
 }
 
 /// Something the pill says for a few seconds.
@@ -297,7 +209,6 @@ pub enum Pill {
     Code,
     Timer,
     Media,
-    Next(usize),
     Idle,
 }
 
@@ -311,7 +222,6 @@ pub struct State {
     pub now: i64,
     pub control_key: bool,
     pub capture_key: Option<&'static str>,
-    pub user: String,
 
     pub apps: Vec<os::apps::App>,
     pub wins: Vec<os::wins::Win>,
@@ -319,27 +229,13 @@ pub struct State {
     pub owner: HashMap<isize, String>,
     pub names: HashMap<String, String>,
     pub active: isize,
-    pub attention: HashSet<isize>,
-    pub tasks: Vec<Task>,
-    pub order: Vec<String>,
-    pub taskbar_pins: Vec<String>,
-    /// The same pins as Windows keeps them.
-    pub shortcuts: Vec<smooth_core::tasks::Shortcut>,
     pub icons: RefCell<HashMap<String, Option<Rc<Bitmap>>>>,
     pub wanted: RefCell<HashSet<String>>,
 
     pub track: Option<os::media::Track>,
-    pub players: Vec<os::media::Player>,
     pub cover: Option<(Arc<Pixels>, Rc<Bitmap>, Option<Color>)>,
     pub levels: [f32; os::audio::BANDS],
     pub sound: os::audio::Sound,
-    pub mixer: bool,
-    pub net: os::net::Net,
-    pub battery: Option<os::power::Battery>,
-    pub screens: Vec<os::power::Screen>,
-    pub mode: Option<os::power::Mode>,
-    pub plans: Vec<os::power::Plan>,
-    pub in_use: os::privacy::InUse,
 
     pub display: Option<monolith_bridge::DisplayState>,
     pub scene: Option<monolith_bridge::SceneInfo>,
@@ -363,25 +259,12 @@ pub struct State {
     pub native: Option<(Arc<crate::capture::CommittedImage>, Rc<Bitmap>)>,
     pub volume_until: Option<Instant>,
 
-    pub weather: Option<Weather>,
-    pub towns: Vec<Town>,
-    pub events: Vec<Event>,
-    pub own: Vec<OwnEvent>,
-    pub todos: Vec<Todo>,
     pub stash: Stash,
-    pub screen: ScreenTime,
     pub accounts: Vec<Plan>,
     pub found: crate::jobs::Found,
-    pub github: Vec<(Date, u8, u32)>,
-    pub wallpaper: Option<Rc<Bitmap>>,
-    pub wallpapers: Vec<String>,
-    pub recent: Vec<(String, String)>,
     pub timer: Option<Timer>,
 
     // The interface itself.
-    pub tab: Tab,
-    pub day: Date,
-    pub month: bool,
     pub drafts: BTreeMap<Field, TextBox>,
     pub field: Option<Field>,
     pub results: Vec<Hit>,
@@ -390,10 +273,7 @@ pub struct State {
     pub sort: Sort,
     /// Which of them, in search and in that list.
     pub selected: usize,
-    pub screen_day: i64,
-    pub wifi_ask: Option<String>,
     pub monitor: isize,
-    pub start_drag: Option<StartDrag>,
     pub claude_ready: bool,
     pub autostart: bool,
 }
@@ -419,32 +299,18 @@ impl State {
             now,
             control_key: false,
             capture_key: None,
-            user: String::new(),
             apps: vec![],
             wins: vec![],
             owner: Default::default(),
             names: Default::default(),
             active: 0,
-            attention: Default::default(),
             agents: None,
-            tasks: vec![],
-            order: vec![],
-            taskbar_pins: vec![],
-            shortcuts: vec![],
             icons: Default::default(),
             wanted: Default::default(),
             track: None,
-            players: vec![],
             cover: None,
             levels: Default::default(),
             sound: Default::default(),
-            mixer: false,
-            net: Default::default(),
-            battery: None,
-            screens: vec![],
-            mode: None,
-            plans: vec![],
-            in_use: Default::default(),
             display: None,
             scene: None,
             panel_light: None,
@@ -462,39 +328,20 @@ impl State {
             shot: None,
             native: None,
             volume_until: None,
-            weather: None,
-            towns: vec![],
-            events: vec![],
-            own: vec![],
-            todos: vec![],
             stash: Default::default(),
-            screen: Default::default(),
             accounts: vec![],
             found: Default::default(),
-            github: vec![],
-            wallpaper: None,
-            wallpapers: vec![],
-            recent: vec![],
             timer: None,
-            tab: Tab::Stash,
-            day: Date::of(now),
-            month: false,
             drafts: Default::default(),
             field: None,
             results: vec![],
             clips: vec![],
             sort: Sort::All,
             selected: 0,
-            screen_day: 0,
-            wifi_ask: None,
             monitor: 0,
-            start_drag: None,
             claude_ready: false,
             autostart: false,
         }
-    }
-    pub fn today(&self) -> Date {
-        Date::of(self.now)
     }
     pub fn h24(&self) -> bool {
         use smooth_core::config::Clock;
@@ -543,17 +390,6 @@ impl State {
     pub fn app(&self, id: &str) -> Option<&os::apps::App> {
         self.apps.iter().find(|a| a.id == id)
     }
-    pub fn pins(&self) -> &[String] {
-        self.cfg.bar.pins.as_deref().unwrap_or(&self.taskbar_pins)
-    }
-    /// All open apps. The compact desktop does not divide them between screens.
-    pub fn tasks_on(&self, _monitor: isize) -> Vec<Task> {
-        self.tasks.clone()
-    }
-    /// The windows of an app, front to back.
-    pub fn windows_on(&self, id: &str, _monitor: isize) -> Vec<&os::wins::Win> {
-        self.wins.iter().filter(|w| self.owner.get(&w.hwnd).is_some_and(|o| o == id)).collect()
-    }
     pub fn pill(&self) -> Pill {
         let now = Instant::now();
         let toast = self.toast.as_ref().map(|t| t.until).filter(|t| *t > now);
@@ -571,8 +407,6 @@ impl State {
             Pill::Timer
         } else if self.track.as_ref().is_some_and(|t| t.playing) {
             Pill::Media
-        } else if let Some(i) = self.next_event() {
-            Pill::Next(i)
         } else if !self.busy_agents().is_empty() {
             Pill::Agents
         } else if self.track.is_some() {
@@ -594,45 +428,5 @@ impl State {
         } else {
             waiting
         }
-    }
-    /// Does a program want the user?
-    pub fn alert(&self, t: &Task) -> bool {
-        t.windows.iter().any(|w| self.attention.contains(w)) || !t.windows.is_empty() && self.t3().is_some_and(|a| a.id == t.id) && self.agents.iter().flatten().any(|a| a.phase.waits())
-    }
-    /// An event starting within the hour.
-    fn next_event(&self) -> Option<usize> {
-        self.events.iter().position(|e| !e.all_day && e.start >= self.now - 300 && e.start <= self.now + 3600)
-    }
-    /// Events of one day, own ones included, in order: start, end, title, place, index of an own event.
-    pub fn agenda(&self, day: Date) -> Vec<(i64, i64, String, String, Option<usize>)> {
-        let (a, b) = (day.at(0), day.add(1).at(0));
-        let mut v: Vec<_> = self
-            .events
-            .iter()
-            .filter(|e| e.start < b && e.end.max(e.start + 1) > a)
-            .map(|e| (if e.all_day { a } else { e.start }, if e.all_day { b } else { e.end }, e.title.clone(), e.place.clone(), None))
-            .collect();
-        v.extend(self.own.iter().enumerate().filter(|(_, e)| e.start >= a && e.start < b).map(|(i, e)| (e.start, e.start, e.title.clone(), String::new(), Some(i))));
-        v.sort_by(|a, b| a.0.cmp(&b.0).then(a.2.cmp(&b.2)));
-        v
-    }
-    pub fn unread(&self) -> usize {
-        self.notes.len()
-    }
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-    #[test]
-    fn a_holiday_lasts_all_day() {
-        let mut st = State::new(Config::default(), os::util::SystemLook { dark: true, transparency: true, animations: true, h24: true, locale: smooth_core::i18n::Locale::En, accent: None });
-        let d = Date::new(2026, 12, 24);
-        st.events = vec![Event { title: "Holiday".into(), place: String::new(), start: d.at(0), end: d.add(2).at(0), all_day: true }];
-        for day in [d, d.add(1)] {
-            let v = st.agenda(day);
-            assert_eq!((v.len(), v[0].0, v[0].1), (1, day.at(0), day.add(1).at(0)));
-        }
-        assert!(st.agenda(d.add(2)).is_empty());
     }
 }

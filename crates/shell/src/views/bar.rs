@@ -1,6 +1,6 @@
 //! Shared pill content and small formatters used by the compact desktop.
 //!
-//! The transient pill states (volume, notification, screenshot, code, timer, next event) keep
+//! The transient pill states (volume, notification, screenshot, code, timer) keep
 //! the layouts that used to belong to the wide bar. The island's new resting states live in
 //! `island.rs`.
 use crate::state::*;
@@ -9,9 +9,8 @@ use smooth_compose::painter::Shared;
 use smooth_compose::Align;
 use smooth_core::agents::Phase;
 use smooth_core::color::{Color, Palette};
-use smooth_core::config::{Ai, Count};
-use smooth_core::date::{countdown, minutes};
-use smooth_core::feeds::Sky;
+use smooth_core::config::{Ai, Count, Island};
+use smooth_core::date::countdown;
 use smooth_core::i18n::{plural, tr};
 use smooth_core::{rect, Rect};
 
@@ -92,32 +91,6 @@ pub fn speed(v: f64) -> String {
     format!("{}/s", bytes(v as u64))
 }
 
-pub fn sky_glyph(s: Sky, day: bool) -> &'static str {
-    match s {
-        Sky::Clear if day => "☀️",
-        Sky::Clear => "🌙",
-        Sky::Partly if day => "⛅",
-        Sky::Partly | Sky::Cloudy => "☁️",
-        Sky::Fog => "🌫️",
-        Sky::Rain => "🌧️",
-        Sky::Snow => "🌨️",
-        Sky::Storm => "⛈️",
-    }
-}
-pub fn degrees(st: &State, t: f32) -> String {
-    let t = if st.cfg.weather.units == smooth_core::config::Units::Fahrenheit { t * 1.8 + 32.0 } else { t };
-    format!("{}°", t.round() as i32)
-}
-pub fn net_glyph(st: &State) -> char {
-    let n = &st.net;
-    if n.name.is_empty() {
-        g::OFFLINE
-    } else if n.wireless {
-        g::WIFI[n.bars.min(4) as usize]
-    } else {
-        g::ETHERNET
-    }
-}
 pub fn volume_glyph(st: &State) -> char {
     let s = &st.sound;
     match (s.volume * 100.0) as u32 {
@@ -126,14 +99,6 @@ pub fn volume_glyph(st: &State) -> char {
         1..=33 => g::VOLUME[1],
         34..=66 => g::VOLUME[2],
         _ => g::VOLUME[3],
-    }
-}
-pub fn battery_glyph(b: &smooth_platform::power::Battery) -> char {
-    let i = (b.percent as usize + 5) / 10;
-    if b.plugged {
-        g::CHARGING[i.min(10)]
-    } else {
-        g::BATTERY[i.min(10)]
     }
 }
 
@@ -171,10 +136,26 @@ pub fn quota_warning(t: monolith_bridge::Tasks) -> String {
 pub fn utc(_: &State) -> i64 {
     smooth_platform::util::now()
 }
-pub fn level_color(c: &Palette, level: u8) -> Color {
-    match level {
-        0 => c.track,
-        n => c.accent.alpha([0.35, 0.55, 0.78, 1.0][(n as usize - 1).min(3)]),
+
+pub fn ago(st: &State, utc: i64) -> String {
+    let s = (self::utc(st) - utc).max(0);
+    match s {
+        0..=59 => tr("now").into(),
+        60..=3599 => {
+            if smooth_core::i18n::chinese() {
+                format!("{} 分钟", s / 60)
+            } else {
+                format!("{} min", s / 60)
+            }
+        }
+        3600..=86399 => {
+            if smooth_core::i18n::chinese() {
+                format!("{} 小时", s / 3600)
+            } else {
+                format!("{} h", s / 3600)
+            }
+        }
+        _ => plural((s / 86400) as u64, "day", "days", "天"),
     }
 }
 
@@ -186,22 +167,6 @@ pub fn doing(p: Phase) -> &'static str {
         Phase::Failed => tr("Stopped by an error"),
         Phase::Done => tr("Finished"),
         Phase::Working | Phase::Idle => tr("At work"),
-    }
-}
-pub fn greeting(st: &State) -> String {
-    let hello = match minutes(st.now) / 60 {
-        5..=11 => tr("Good morning"),
-        12..=17 => tr("Good afternoon"),
-        18..=22 => tr("Good evening"),
-        _ => tr("Good night"),
-    };
-    let name = if st.cfg.general.name.is_empty() { st.user.split(' ').next().unwrap_or("") } else { &st.cfg.general.name };
-    if name.is_empty() {
-        hello.into()
-    } else if smooth_core::i18n::chinese() {
-        format!("{hello}，{name}")
-    } else {
-        format!("{hello}, {name}")
     }
 }
 /// The colour of the album cover, if that is wanted and there is one.
@@ -228,7 +193,7 @@ fn pill(f: &mut Flow, st: &State) {
             f.gap(18.0);
             f.add(8.0, |ui, r| ui.p.circle(r.cx(), r.cy(), 3.5, c.accent));
             f.gap(9.0);
-            f.text(&greeting(st), 13.5, 600, c.text);
+            f.text(smooth_core::APP, 13.5, 600, c.text);
             f.gap(20.0);
         }
         Pill::Agents => {
@@ -316,6 +281,10 @@ fn pill(f: &mut Flow, st: &State) {
                 let (gl, l) = if t.paused.is_some() { (g::PLAY, tr("Resume")) } else { (g::PAUSE, tr("Pause")) };
                 ui.icon_button(r, gl, l, Act::TimerPause);
             });
+            f.gap(2.0);
+            f.add(30.0, |ui, r| {
+                ui.icon_button(r.center(30.0, 30.0), g::STOP, tr("End"), Act::TimerStop).tip = Some(tr("End").into());
+            });
             f.gap(8.0);
         }
         Pill::Toast => {
@@ -387,27 +356,6 @@ fn pill(f: &mut Flow, st: &State) {
             f.sized(&percent(v), "100%", 13.0, 600, c.text);
             f.gap(16.0);
         }
-        Pill::Next(i) => {
-            let e = &st.events[i];
-            let min = (e.start - st.now + 59) / 60;
-            f.gap(16.0);
-            f.icon(g::CALENDAR, 15.0, c.accent);
-            f.gap(10.0);
-            let w = f.sh.measure(&e.title, 13.0, 600, None).0.min(210.0).ceil() + 1.0;
-            f.add(w, |ui, r| ui.text(&e.title, r, 13.0, 600, c.text));
-            f.gap(8.0);
-            let when = if min > 0 {
-                if smooth_core::i18n::chinese() {
-                    format!("{min} 分钟后")
-                } else {
-                    format!("{} {min} min", tr("in"))
-                }
-            } else {
-                tr("now").to_string()
-            };
-            f.text(&when, 12.5, 400, c.dim);
-            f.gap(18.0);
-        }
     }
 }
 
@@ -464,12 +412,12 @@ pub fn legacy_whole(st: &State, p: &Pill) -> Option<(String, Act)> {
         }
         Pill::Agents => match st.busy_agents()[..] {
             [a] => (format!("{}: {}", a.title, doing(a.phase)), Act::Agent(a.id.clone())),
-            _ => ("T3 Code".into(), st.t3().map_or(Act::Toggle(What::Home), |a| Act::App(a.id.clone()))),
+            _ => ("T3 Code".into(), st.t3().map_or(Act::Open(What::Widget(Island::Ai)), |a| Act::Launch(a.id.clone()))),
         },
         Pill::Shot => (tr("Screenshot").into(), Act::Open(What::Shot)),
         Pill::Code => (format!("{}: {}", tr("Copy"), st.code.as_ref()?.digits), Act::CopyCode),
-        Pill::Media => (st.track.as_ref().map(|t| format!("{} – {}", t.title, t.artist))?, Act::Toggle(What::Home)),
-        _ => (tr("Home").to_string(), Act::Toggle(What::Home)),
+        Pill::Media => (st.track.as_ref().map(|t| format!("{} – {}", t.title, t.artist))?, Act::Toggle(What::Control)),
+        _ => (tr("Control center").to_string(), Act::Toggle(What::Control)),
     })
 }
 

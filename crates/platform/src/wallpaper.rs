@@ -1,4 +1,4 @@
-//! The desktop picture: which it is, what it looks like, and changing it.
+//! The desktop picture: which it is and what it looks like.
 use crate::image::{self, Pixels};
 use crate::util::take;
 use windows::core::*;
@@ -76,42 +76,4 @@ fn crop(i: &Pixels, w: u32, h: u32) -> Pixels {
         }
     }
     Pixels { w, h, bgra: out }
-}
-
-pub fn set(path: &str) -> bool {
-    unsafe { desktop().and_then(|d| d.SetWallpaper(PCWSTR::null(), &HSTRING::from(path))).is_ok() }
-}
-
-/// Pictures to choose from: next to the current one, in Pictures\Wallpapers, and the ones that come with Windows.
-pub fn choices(max: usize) -> Vec<String> {
-    let mut dirs = vec![];
-    if let Picture::File(f) = current(0, 0) {
-        dirs.extend(std::path::Path::new(&f).parent().filter(|p| !p.ends_with("Themes")).map(|p| p.to_path_buf()));
-    }
-    if let Some(h) = std::env::var_os("USERPROFILE") {
-        dirs.push(std::path::Path::new(&h).join(r"Pictures\Wallpapers"));
-    }
-    if let Some(w) = std::env::var_os("WINDIR") {
-        let web = std::path::Path::new(&w).join(r"Web\Wallpaper");
-        dirs.extend(std::fs::read_dir(web).into_iter().flatten().flatten().map(|d| d.path()));
-    }
-    let mut out: Vec<String> = vec![];
-    for d in dirs {
-        let mut v: Vec<_> = std::fs::read_dir(d)
-            .into_iter()
-            .flatten()
-            .flatten()
-            .map(|f| f.path())
-            .filter(|p| p.extension().is_some_and(|e| ["jpg", "jpeg", "png", "bmp", "webp", "jxl"].contains(&e.to_string_lossy().to_lowercase().as_str())))
-            .map(|p| p.to_string_lossy().into_owned())
-            .collect();
-        v.sort();
-        for p in v {
-            if !out.contains(&p) {
-                out.push(p);
-            }
-        }
-    }
-    out.truncate(max);
-    out
 }

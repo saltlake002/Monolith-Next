@@ -1,7 +1,5 @@
-//! Things the user keeps: to-dos, own events, screen time. Plain JSON files, written atomically.
-use crate::date::Date;
+//! Persistent JSON files, written atomically.
 use serde::{de::DeserializeOwned, Deserialize, Serialize};
-use std::collections::BTreeMap;
 use std::io::Write;
 use std::path::Path;
 
@@ -77,42 +75,6 @@ impl KeptTimer {
     }
 }
 
-#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
-pub struct Todo {
-    pub text: String,
-    pub done: bool,
-    pub day: Date,
-}
-
-#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
-pub struct OwnEvent {
-    pub title: String,
-    pub start: i64,
-}
-
-#[derive(Clone, Debug, Default, Serialize, Deserialize)]
-pub struct ScreenTime {
-    /// Day → app → seconds.
-    pub days: BTreeMap<String, BTreeMap<String, i64>>,
-}
-
-impl ScreenTime {
-    pub fn add(&mut self, day: Date, app: &str, secs: i64) {
-        *self.days.entry(day.key()).or_default().entry(app.to_string()).or_default() += secs;
-        let oldest = day.add(-60).key();
-        self.days.retain(|k, _| *k >= oldest);
-    }
-    pub fn total(&self, day: Date) -> i64 {
-        self.days.get(&day.key()).map_or(0, |d| d.values().sum())
-    }
-    pub fn top(&self, day: Date, n: usize) -> Vec<(String, i64)> {
-        let mut v: Vec<_> = self.days.get(&day.key()).into_iter().flatten().map(|(a, s)| (a.clone(), *s)).collect();
-        v.sort_by(|a, b| b.1.cmp(&a.1).then(a.0.cmp(&b.0)));
-        v.truncate(n);
-        v
-    }
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -127,10 +89,12 @@ mod tests {
     fn broken_file_is_kept() {
         let p = std::env::temp_dir().join(format!("smooth-test-{}.json", std::process::id()));
         std::fs::write(&p, "{oops").unwrap();
-        let v: Vec<Todo> = load(&p);
-        assert!(v.is_empty() && p.with_extension("bad").exists());
-        save(&p, &vec![Todo { text: "x".into(), done: true, day: Date::new(2026, 1, 2) }]).unwrap();
-        assert_eq!(load::<Vec<Todo>>(&p).len(), 1);
+        let v: KeptTimer = load(&p);
+        assert_eq!(v, KeptTimer::default());
+        assert!(p.with_extension("bad").exists());
+        let saved = KeptTimer { total: 600, left: 90_000, at: 1000, paused: false, focus: true };
+        save(&p, &saved).unwrap();
+        assert_eq!(load::<KeptTimer>(&p), saved);
         let _ = std::fs::remove_file(&p);
         let _ = std::fs::remove_file(p.with_extension("bad"));
     }
@@ -145,16 +109,5 @@ mod tests {
         }
         let _ = std::fs::remove_file(&p);
         let _ = std::fs::remove_file(&bad);
-    }
-    #[test]
-    fn screen_time() {
-        let mut s = ScreenTime::default();
-        let d = Date::new(2026, 12, 24);
-        s.add(d.add(-100), "Old", 5);
-        s.add(d, "Edge", 60);
-        s.add(d, "Notepad", 90);
-        s.add(d, "Edge", 60);
-        assert_eq!((s.total(d), s.top(d, 1)), (210, vec![("Edge".into(), 120)]));
-        assert_eq!(s.days.len(), 1);
     }
 }

@@ -1,16 +1,13 @@
-//! Installed apps, their icons, and what is pinned to the Windows taskbar.
+//! Installed apps and their icons.
 use crate::image::{self, Pixels};
-use crate::util::{reg_bytes, reg_keys, reg_text, reg_u32, take};
+use crate::util::{reg_text, take};
 use crate::Post;
-use smooth_core::removal::{self, Entries, Entry, Remove};
-use smooth_core::tasks::Shortcut;
 use std::path::{Path, PathBuf};
 use windows::core::*;
 use windows::Win32::Foundation::*;
 use windows::Win32::Graphics::Gdi::DeleteObject;
 use windows::Win32::Storage::EnhancedStorage::*;
 use windows::Win32::Storage::FileSystem::{FindCloseChangeNotification, FindFirstChangeNotificationW, FindNextChangeNotification, FILE_NOTIFY_CHANGE_DIR_NAME, FILE_NOTIFY_CHANGE_FILE_NAME};
-use windows::Win32::Storage::Packaging::Appx::{GetStagedPackageOrigin, PackageOrigin, PackageOrigin_Inbox};
 use windows::Win32::System::Com::*;
 use windows::Win32::System::Registry::{RegCloseKey, RegNotifyChangeKeyValue, RegOpenKeyExW, HKEY, HKEY_CURRENT_USER, HKEY_LOCAL_MACHINE, KEY_NOTIFY, KEY_READ, REG_NOTIFY_CHANGE_NAME};
 use windows::Win32::System::Threading::{CreateEventW, WaitForMultipleObjects, INFINITE};
@@ -26,7 +23,6 @@ pub struct App {
     pub target: String,
     /// The folder of a package or a game.
     pub place: String,
-    pub remove: Remove,
 }
 
 fn prop(i: &IShellItem2, k: &PROPERTYKEY) -> String {
@@ -38,7 +34,6 @@ const fn package(pid: u32) -> PROPERTYKEY {
     PROPERTYKEY { fmtid: GUID::from_u128(0x9F4C2855_9F79_4B39_A8D0_E1D42DE1D5F3), pid }
 }
 const PACKAGE_PLACE: PROPERTYKEY = package(15);
-const PACKAGE_NAME: PROPERTYKEY = package(21);
 
 /// Shortcuts that hand something to a common program, such as a prepared command prompt, must
 /// not claim every window of that program. The flag says whether the shortcut has arguments.
@@ -77,7 +72,6 @@ pub fn installed() -> Vec<App> {
                 let mut a = App { id: take(id), name: take(name), target: get(&PKEY_Link_TargetParsingPath), ..Default::default() };
                 if a.id.contains('!') {
                     a.place = get(&PACKAGE_PLACE);
-                    a.remove = removable(get(&PACKAGE_NAME));
                 }
                 out.push((a, !get(&PKEY_Link_Arguments).is_empty()));
             }
@@ -90,30 +84,7 @@ pub fn installed() -> Vec<App> {
         let t = a.target.to_lowercase();
         !(t.starts_with("http") || a.id.starts_with("http") || [".url", ".chm", ".txt", ".pdf", ".html", ".htm", ".rtf"].iter().any(|e| t.ends_with(e)))
     });
-    let entries = Entries::new(entries());
-    let windows = std::env::var("SystemRoot").unwrap_or_default().to_lowercase() + "\\";
-    for a in v.iter_mut().filter(|a| !a.id.contains('!')) {
-        // What only starts a part of Windows can still have been installed.
-        let own = a.target.get(1..3) == Some(":\\") && !a.target.to_lowercase().starts_with(&windows);
-        a.remove = match (a.id.strip_prefix(STEAM), entries.find(&a.name, if own { &a.target } else { "" })) {
-            (Some(n), _) => Remove::Steam(n.into()),
-            (_, Some(e)) => Remove::Entry(e.clone()),
-            _ if own => Remove::List,
-            _ => Remove::No,
-        };
-    }
     v
-}
-fn removable(full: String) -> Remove {
-    // Windows says no to these, although they come from the Store.
-    let needed = ["Microsoft.SecHealthUI_", "Microsoft.DesktopAppInstaller_"].iter().any(|n| full.starts_with(n));
-    let mut from = PackageOrigin::default();
-    let known = !full.is_empty() && unsafe { GetStagedPackageOrigin(&HSTRING::from(&full), &mut from) }.is_ok();
-    if known && !needed && from != PackageOrigin_Inbox {
-        Remove::Package(full)
-    } else {
-        Remove::No
-    }
 }
 
 const LISTS: [(HKEY, &str); 3] = [
@@ -121,63 +92,23 @@ const LISTS: [(HKEY, &str); 3] = [
     (HKEY_LOCAL_MACHINE, r"SOFTWARE\WOW6432Node\Microsoft\Windows\CurrentVersion\Uninstall"),
     (HKEY_CURRENT_USER, r"SOFTWARE\Microsoft\Windows\CurrentVersion\Uninstall"),
 ];
-/// What "Installed apps" in the settings of Windows lists, except packages.
-fn entries() -> Vec<Entry> {
-    let mut out = vec![];
-    for (n, (root, list)) in LISTS.into_iter().enumerate() {
-        for k in reg_keys(root, list) {
-            let at = format!("{list}\\{k}");
-            let text = |v| reg_text(root, &at, v).unwrap_or_default();
-            let on = |v| reg_u32(root, &at, v) == Some(1);
-            let name = text("DisplayName");
-            if name.is_empty() || on("SystemComponent") || on("NoRemove") || !text("ParentKeyName").is_empty() {
-                continue;
-            }
-            let mut command = removal::msi(&text("UninstallString"));
-            if command.is_empty() && on("WindowsInstaller") {
-                command = format!("MsiExec.exe /X{k}");
-            }
-            if !command.is_empty() {
-                out.push(Entry { key: format!("{n}{k}"), name, place: text("InstallLocation"), icon: text("DisplayIcon"), command });
-            }
-        }
-    }
-    out
-}
-/// Whether an entry is still in the list.
-pub fn listed(e: &Entry) -> bool {
-    let list = e.key.get(..1).and_then(|n| LISTS.get(n.parse::<usize>().ok()?));
-    list.is_some_and(|(root, list)| reg_text(*root, &format!("{list}\\{}", &e.key[1..]), "DisplayName").is_some())
-}
 
-/// Start whatever removes an app. `Ok(false)`: somebody has thought better of it.
-/// A package is gone when this returns; everything else asks its own questions and takes its time.
-pub fn uninstall(r: &Remove) -> std::result::Result<bool, String> {
-    let (program, args) = match r {
-        Remove::No | Remove::List => return Ok(false),
-        Remove::Package(full) => {
-            use windows::Management::Deployment::PackageManager;
-            let gone = PackageManager::new().and_then(|m| m.RemovePackageAsync(&HSTRING::from(full))).and_then(|o| o.join());
-            let error = gone.and_then(|d| Ok((d.ExtendedErrorCode()?, d.ErrorText()?))).map_err(|e| e.message())?;
-            return if error.0.is_ok() { Ok(true) } else { Err(Error::from(error.0).message()) };
-        }
-        Remove::Steam(n) => (format!("steam://uninstall/{n}"), String::new()),
-        Remove::Entry(e) => removal::split(&e.command, |p| Path::new(p).is_file()),
-    };
-    if crate::util::run(&program, &args, false) {
-        return Ok(true);
-    }
-    let e = Error::from_thread();
-    if e.code() == ERROR_CANCELLED.to_hresult() {
-        Ok(false)
-    } else {
-        Err(e.message())
-    }
+/// `"key" "value"` pairs anywhere in a Valve KeyValues file.
+fn vdf<'a>(text: &'a str, key: &str) -> Vec<&'a str> {
+    text.lines()
+        .filter_map(|l| {
+            let mut q = l.split('"');
+            q.next()?;
+            let k = q.next()?;
+            q.next()?;
+            let v = q.next()?;
+            k.eq_ignore_ascii_case(key).then_some(v)
+        })
+        .collect()
 }
 
 const STEAM: &str = "steam://rungameid/";
 fn steam_libs() -> Vec<PathBuf> {
-    use smooth_core::feeds::vdf;
     let Some(root) = reg_text(HKEY_CURRENT_USER, r"Software\Valve\Steam", "SteamPath") else { return vec![] };
     let mut libs = vec![PathBuf::from(&root)];
     if let Ok(t) = std::fs::read_to_string(PathBuf::from(&root).join("steamapps/libraryfolders.vdf")) {
@@ -189,7 +120,6 @@ fn steam_libs() -> Vec<PathBuf> {
 }
 /// Installed Steam games.
 pub fn steam() -> Vec<App> {
-    use smooth_core::feeds::vdf;
     let mut out: Vec<App> = vec![];
     for l in steam_libs() {
         for f in std::fs::read_dir(l.join("steamapps")).into_iter().flatten().flatten() {
@@ -200,10 +130,9 @@ pub fn steam() -> Vec<App> {
             let Ok(t) = std::fs::read_to_string(f.path()) else { continue };
             if let (Some(id), Some(name)) = (vdf(&t, "appid").first(), vdf(&t, "name").first()) {
                 let place = vdf(&t, "installdir").first().map(|d| l.join("steamapps/common").join(d).to_string_lossy().replace('/', "\\")).unwrap_or_default();
-                let remove = Remove::Steam(id.to_string());
                 let id = format!("{STEAM}{id}");
                 if !name.starts_with("Steamworks") && !out.iter().any(|a| a.id == id) {
-                    out.push(App { id, name: name.to_string(), place, remove, ..Default::default() });
+                    out.push(App { id, name: name.to_string(), place, ..Default::default() });
                 }
             }
         }
@@ -314,88 +243,6 @@ pub fn launch(id: &str, admin: bool) -> bool {
         return crate::util::run(&format!("shell:AppsFolder\\{id}"), "", true);
     }
     crate::util::run(&if direct { id.to_string() } else { format!("shell:AppsFolder\\{id}") }, "", admin)
-}
-
-/// What is pinned to the Windows taskbar, in its order.
-pub fn taskbar_pins() -> Vec<Shortcut> {
-    let blob = reg_bytes(HKEY_CURRENT_USER, r"Software\Microsoft\Windows\CurrentVersion\Explorer\Taskband", "Favorites").unwrap_or_default();
-    let mut out: Vec<Shortcut> = vec![];
-    let mut at = 0;
-    // Records of: one byte, a length, an item id list. 0xFF ends them.
-    while at + 5 <= blob.len() && blob[at] != 0xFF {
-        let n = u32::from_le_bytes(blob[at + 1..at + 5].try_into().unwrap()) as usize;
-        let Some(list) = blob.get(at + 5..at + 5 + n) else { break };
-        if let Some(p) = pin(list) {
-            if !out.iter().any(|o| o.id == p.id) {
-                out.push(p);
-            }
-        }
-        at += 5 + n;
-    }
-    out
-}
-fn pin(list: &[u8]) -> Option<Shortcut> {
-    use windows::Win32::UI::Shell::Common::ITEMIDLIST;
-    // Check the chain of lengths before letting the shell walk it.
-    let mut at = 0;
-    loop {
-        let n = u16::from_le_bytes(list.get(at..at + 2)?.try_into().ok()?) as usize;
-        if n == 0 {
-            break;
-        }
-        if n < 2 {
-            return None;
-        }
-        at += n;
-    }
-    unsafe {
-        let i: IShellItem2 = SHCreateItemFromIDList(list.as_ptr() as *const ITEMIDLIST).ok()?;
-        let target = prop(&i, &PKEY_Link_TargetParsingPath);
-        let mut id = prop(&i, &PKEY_AppUserModel_ID);
-        if id.is_empty() {
-            id = target.clone();
-        }
-        let file = i.GetDisplayName(SIGDN_FILESYSPATH).map(take).unwrap_or_default();
-        if id.is_empty() {
-            id = file.clone();
-        }
-        let plain = prop(&i, &PKEY_Link_Arguments).is_empty();
-        (!id.is_empty()).then_some(Shortcut { id, program: if plain { target } else { String::new() }, file })
-    }
-}
-
-/// Recently used documents, newest first: name and full path.
-pub fn recent(max: usize) -> Vec<(String, String)> {
-    let Some(dir) = std::env::var_os("APPDATA") else { return vec![] };
-    let dir = PathBuf::from(dir).join(r"Microsoft\Windows\Recent");
-    let mut v: Vec<_> = std::fs::read_dir(dir)
-        .into_iter()
-        .flatten()
-        .flatten()
-        .filter(|f| f.path().extension().is_some_and(|e| e == "lnk"))
-        .filter_map(|f| Some((f.metadata().ok()?.modified().ok()?, f.path())))
-        .collect();
-    v.sort_by_key(|x| std::cmp::Reverse(x.0));
-    let mut out: Vec<(String, String)> = vec![];
-    for (_, p) in v.into_iter().take(max * 4) {
-        if let Some(t) = link_target(&p.to_string_lossy()) {
-            let path = Path::new(&t);
-            // Do not wake a sleeping network share just to list it.
-            if !t.starts_with("\\\\") && path.is_file() && !out.iter().any(|o| o.1 == t) {
-                out.push((path.file_name().unwrap_or_default().to_string_lossy().into_owned(), t));
-            }
-        }
-        if out.len() == max {
-            break;
-        }
-    }
-    out
-}
-fn link_target(lnk: &str) -> Option<String> {
-    unsafe {
-        let i: IShellItem2 = SHCreateItemFromParsingName(&HSTRING::from(lnk), None).ok()?;
-        Some(prop(&i, &PKEY_Link_TargetParsingPath)).filter(|t| !t.is_empty())
-    }
 }
 
 /// Put a shortcut to a program in a folder.

@@ -205,6 +205,10 @@ fn paint_image(dc: HDC, p: &Pixels, w: i32, h: i32) {
 fn paint_at(dc: HDC, p: &Pixels, a: Area) {
     unsafe {
         let (sw, sh) = (p.w as i32, p.h as i32);
+        if a.w != sw || a.h != sh {
+            let _ = SetStretchBltMode(dc, HALFTONE);
+            let _ = SetBrushOrgEx(dc, 0, 0, None);
+        }
         StretchDIBits(dc, a.x, a.y, a.w, a.h, 0, 0, sw, sh, Some(p.bgra.as_ptr().cast()), &header(sw, sh), DIB_RGB_COLORS, SRCCOPY);
     }
 }

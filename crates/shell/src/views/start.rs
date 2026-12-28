@@ -1,33 +1,17 @@
-//! Start and search are one panel: typing turns the first into the second.
+//! Command and search bar: quick actions at rest, live results while typing.
 use crate::state::*;
 use crate::ui::*;
+use smooth_core::config::Island;
 use smooth_core::i18n::tr;
 use smooth_core::{rect, Rect};
 
 const PAD: f32 = 18.0;
-const COLS: usize = 6;
-const TILE: f32 = 92.0;
 pub const ROWS: usize = 7;
 const ROW: f32 = 50.0;
 /// The card next to the results: its picture, names and button, and a line for everything else that can be done.
 const CARD: f32 = 198.0;
 const LINE: f32 = 34.0;
 
-/// What is pinned in Start: the user's choice, or else the taskbar's pins.
-pub fn pinned(st: &State) -> Vec<String> {
-    match &st.cfg.bar.start_pins {
-        Some(p) => p.clone(),
-        None => st.pins().to_vec(),
-    }
-}
-/// The apps listed below the pins.
-fn listed(st: &State) -> &[smooth_platform::apps::App] {
-    if st.cfg.search.all_apps {
-        &st.apps
-    } else {
-        &[]
-    }
-}
 fn searching(st: &State) -> bool {
     !st.draft(Field::Search).trim().is_empty()
 }
@@ -39,125 +23,36 @@ pub fn size(st: &State, ctx: Ctx) -> (f32, f32) {
         let list = st.results.iter().take(ROWS).map(|h| CARD + h.more.len() as f32 * LINE).fold(list, f32::max);
         return (800.0f32.min(ctx.w - 24.0), PAD + 48.0 + 12.0 + list + 12.0 + 20.0 + PAD);
     }
-    let pins = pinned(st).len().div_ceil(COLS).clamp(1, 3) as f32;
-    let recent = if st.cfg.search.recent { st.recent.len().min(6).div_ceil(2) as f32 } else { 0.0 };
-    // Pins, recent files and the beginning of all apps, so that it is clear there is more below.
-    let apps = if listed(st).is_empty() { 0.0 } else { 34.0 + 2.4 * TILE };
-    let list = 30.0 + pins * TILE + if recent > 0.0 { 34.0 + recent * 48.0 } else { 0.0 } + apps;
-    (640.0, (PAD + 48.0 + 12.0 + list + 10.0 + 40.0 + PAD).min(ctx.h - 24.0))
+    (560.0f32.min(ctx.w - 24.0), (PAD + 48.0 + 12.0 + 22.0 + 6.0 + 36.0 + 8.0 + 36.0 + 12.0 + 20.0 + PAD).min(ctx.h - 24.0))
 }
 
 pub fn draw(ui: &mut Ui) {
     let (st, c) = (ui.st, ui.c);
     let mut a = ui.p.area().inset(PAD, PAD);
     let top = a.cut_top(48.0);
-    ui.field(top, Field::Search, tr("Search apps, files and the web"), Some(g::SEARCH), 15.0);
+    ui.field(top, Field::Search, tr("Type to search apps, files, math or commands"), Some(g::SEARCH), 15.0);
     a.cut_top(12.0);
     if searching(st) {
         return results(ui, a);
     }
-    let mut foot = a.cut_bottom(40.0);
-    a.cut_bottom(10.0);
-    let list = 30.0
-        + pinned(st).len().div_ceil(COLS).max(1) as f32 * TILE
-        + if recent(st) > 0 { 34.0 + recent(st).div_ceil(2) as f32 * 48.0 } else { 0.0 }
-        + if listed(st).is_empty() { 0.0 } else { 34.0 + listed(st).len().div_ceil(COLS) as f32 * TILE };
-    ui.out.body = Some((a, list));
-
-    let me = foot.cut_left(260.0);
-    let pic = rect(me.x, me.cy() - 15.0, 30.0, 30.0);
-    ui.p.fill(pic, 15.0, c.accent);
-    let name = if st.user.is_empty() { &st.cfg.general.name } else { &st.user };
-    let initial: String = name.chars().next().unwrap_or('S').to_uppercase().collect();
-    ui.center(&initial, pic, 13.5, 600, c.on_accent);
-    ui.text(name, rect(pic.right() + 10.0, me.y, me.w - 40.0, me.h), 13.0, 600, c.text);
-    ui.spot(me.inset(-4.0, 1.0), tr("Account settings"), 16.0, Act::Url("ms-settings:yourinfo".into()));
-    for (gl, l, act) in [
-        // Behind a menu, so that no single click turns the computer off.
-        (g::POWER, tr("Power"), Act::Open(What::Menu(Menu::Power))),
-        (g::LOCK, tr("Lock"), Act::Session(Session::Lock)),
-        (g::SETTINGS, tr("Windows settings"), Act::Url("ms-settings:".into())),
-    ] {
-        let b = foot.cut_right(40.0);
-        ui.icon_button(b.center(36.0, 36.0), gl, l, act).tip = Some(l.into());
+    ui.text(tr("Quick actions"), a.cut_top(22.0).inset(4.0, 0.0), 12.5, 600, c.dim);
+    a.cut_top(6.0);
+    let first =
+        [(g::PICTURE, tr("Screenshot"), Act::Capture), (g::STASH, tr("Clipboard"), Act::Open(What::Clips)), (g::PICKER, tr("Colour picker"), Act::ColorPicker), (g::TIMER, tr("Timer"), Act::Focus)];
+    for (r, (gl, label, act)) in a.cut_top(36.0).columns(4, 8.0).into_iter().zip(first) {
+        ui.button(r, Some(gl), label, Kind::Normal, act);
     }
-}
-fn recent(st: &State) -> usize {
-    if st.cfg.search.recent {
-        st.recent.len().min(6)
-    } else {
-        0
+    a.cut_top(8.0);
+    let second = [
+        (g::CPU, tr("Processor"), Act::Open(What::Widget(Island::Cpu))),
+        (g::SCREEN, tr("Case display"), Act::Open(What::Settings(Page::Display))),
+        (g::SETTINGS, tr("Settings"), Act::Open(What::Settings(Page::General))),
+    ];
+    for (r, (gl, label, act)) in a.cut_top(36.0).columns(3, 8.0).into_iter().zip(second) {
+        ui.button(r, Some(gl), label, Kind::Normal, act);
     }
-}
-
-fn tile(ui: &mut Ui, r: Rect, id: &str, draggable: bool) {
-    let name = ui.st.app_name(id);
-    let q = r.inset(4.0, 3.0);
-    let s = ui.spot(q, &name, 16.0, Act::Launch(id.into()));
-    s.alt = Act::Open(What::Menu(Menu::StartApp(id.into())));
-    if draggable {
-        s.drag = Some(id.into());
-    }
-    if draggable && ui.st.start_drag.as_ref().is_some_and(|d| d.id == id) {
-        ui.p.fill(q, 16.0, ui.c.track);
-        ui.p.stroke(q, 16.0, 1.5, ui.c.accent.alpha(0.55));
-        return;
-    }
-    let key = ui.st.cfg.bar.icons.get(id).map_or(id, |s| s.as_str());
-    ui.picture(&IconRef::App(key.into()), rect(q.cx() - 20.0, q.y + 12.0, 40.0, 40.0));
-    ui.center(&name, rect(q.x + 5.0, q.bottom() - 28.0, q.w - 10.0, 20.0), 12.0, 400, ui.c.text);
-}
-
-fn carried_tile(ui: &mut Ui, drag: &StartDrag) {
-    let col_w = ui.p.area().w / COLS as f32;
-    let q = rect(drag.x - col_w / 2.0, drag.y - TILE / 2.0, col_w, TILE).inset(4.0, 3.0);
-    ui.p.fill(q, 16.0, ui.c.card);
-    ui.p.fill(q, 16.0, ui.c.glow);
-    ui.p.stroke(q, 16.0, 1.5, ui.c.accent.alpha(0.75));
-    let name = ui.st.app_name(&drag.id);
-    let key = ui.st.cfg.bar.icons.get(&drag.id).map_or(drag.id.as_str(), |s| s.as_str());
-    ui.picture(&IconRef::App(key.into()), rect(q.cx() - 20.0, q.y + 12.0, 40.0, 40.0));
-    ui.center(&name, rect(q.x + 5.0, q.bottom() - 28.0, q.w - 10.0, 20.0), 12.0, 400, ui.c.text);
-}
-
-pub fn body(ui: &mut Ui) {
-    let (st, c) = (ui.st, ui.c);
-    let mut a = ui.p.area();
-    ui.text(tr("Pinned"), a.cut_top(30.0).inset(6.0, 0.0), 13.0, 600, c.dim);
-    let pins = pinned(st);
-    if pins.is_empty() {
-        ui.text(tr("Right-click an app to pin it here"), a.cut_top(TILE).inset(6.0, 0.0), 13.0, 400, c.faint);
-    }
-    for row in pins.chunks(COLS) {
-        for (id, r) in row.iter().zip(a.cut_top(TILE).columns(COLS, 0.0)) {
-            tile(ui, r, id, true);
-        }
-    }
-    if recent(st) > 0 {
-        ui.text(tr("Recent"), a.cut_top(34.0).inset(6.0, 0.0), 13.0, 600, c.dim);
-        for row in st.recent[..recent(st)].chunks(2) {
-            for ((name, path), mut r) in row.iter().zip(a.cut_top(48.0).columns(2, 6.0)) {
-                r = r.inset(2.0, 2.0);
-                ui.spot(r, name, 12.0, Act::Url(path.clone())).alt = Act::Open(What::Menu(Menu::File(path.clone())));
-                r.cut_left(8.0);
-                ui.picture(&IconRef::File(path.clone()), r.cut_left(28.0).center(26.0, 26.0));
-                r.cut_left(10.0);
-                ui.text(name, r, 12.5, 400, c.text);
-            }
-        }
-    }
-    // The list takes a moment after the start.
-    if !listed(st).is_empty() {
-        ui.text(tr("All apps"), a.cut_top(34.0).inset(6.0, 0.0), 13.0, 600, c.dim);
-    }
-    for row in listed(st).chunks(COLS) {
-        for (app, r) in row.iter().zip(a.cut_top(TILE).columns(COLS, 0.0)) {
-            tile(ui, r, &app.id, false);
-        }
-    }
-    if let Some(drag) = st.start_drag.as_ref() {
-        carried_tile(ui, drag);
-    }
+    a.cut_top(12.0);
+    ui.text(tr("Type “timer 10” for a timer, a math expression to calculate, or search apps and files."), a.cut_top(20.0).inset(4.0, 0.0), 11.5, 400, c.faint);
 }
 
 fn results(ui: &mut Ui, mut a: Rect) {
@@ -187,9 +82,8 @@ fn results(ui: &mut Ui, mut a: Rect) {
         }
         let s = ui.spot(q, &format!("{}. {}", h.title, h.kind), 13.0, Act::Result(i));
         s.role = Role::Radio(i == st.selected);
-        s.alt = match (&h.act, &h.icon) {
-            (Act::Launch(id), _) => Act::Open(What::Menu(Menu::StartApp(id.clone()))),
-            (_, IconRef::File(p)) => Act::Open(What::Menu(Menu::File(p.clone()))),
+        s.alt = match &h.icon {
+            IconRef::File(p) => Act::Open(What::Menu(Menu::File(p.clone()))),
             _ => Act::None,
         };
         let mut r = q.inset(10.0, 0.0);
@@ -231,5 +125,36 @@ fn results(ui: &mut Ui, mut a: Rect) {
         ui.p.icon(*gl, r.cut_left(18.0), 14.0, if bad { c.bad } else { c.dim });
         r.cut_left(10.0);
         ui.text(l, r, 13.0, 400, if bad { c.bad } else { c.text });
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn spotlight_idle_exposes_search_field_and_monolith_quick_actions() -> windows::core::Result<()> {
+        let gfx = crate::test_gfx()?;
+        let ctx = Ctx { apps: 0, monitor: 1, w: 1920., h: 1080. };
+        let look = smooth_platform::util::SystemLook { dark: true, transparency: true, animations: true, h24: true, locale: smooth_core::i18n::Locale::En, accent: None };
+        let st = State::new(Default::default(), look);
+        let (w, h) = size(&st, ctx);
+        assert_eq!(w, 560.0);
+        let mut spots = vec![];
+        gfx.offscreen(w as u32, h.ceil() as u32, 1., |p| {
+            let mut ui = Ui::new(p, &st, ctx);
+            draw(&mut ui);
+            spots = ui.out.spots;
+        })?;
+        assert!(spots.iter().any(|s| matches!(s.act, Act::Field(Field::Search))));
+        assert!(spots.iter().any(|s| matches!(s.act, Act::Capture)));
+        assert!(spots.iter().any(|s| matches!(s.act, Act::Open(What::Clips))));
+        assert!(spots.iter().any(|s| matches!(s.act, Act::ColorPicker)));
+        assert!(spots.iter().any(|s| matches!(s.act, Act::Focus)));
+        assert!(spots.iter().any(|s| matches!(s.act, Act::Open(What::Widget(Island::Cpu)))));
+        assert!(spots.iter().any(|s| matches!(s.act, Act::Open(What::Settings(Page::Display)))));
+        assert!(spots.iter().any(|s| matches!(s.act, Act::Open(What::Settings(Page::General)))));
+        assert!(spots.iter().all(|s| s.r.right() <= w && s.r.bottom() <= h));
+        Ok(())
     }
 }

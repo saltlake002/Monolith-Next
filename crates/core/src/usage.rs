@@ -85,20 +85,9 @@ impl Plan {
     }
 }
 
-/// Where each account is shown. Unless told otherwise, the first account of each of the first three
-/// services is on the bar.
+/// Where each account is shown. Unless told otherwise, accounts are shown in the panel.
 pub fn seats(cfg: &Ai, plans: &[Plan]) -> Vec<Seat> {
-    let mut makers: Vec<&str> = vec![];
-    plans
-        .iter()
-        .map(|p| {
-            let first = !makers.contains(&p.maker.as_str());
-            if first {
-                makers.push(&p.maker);
-            }
-            cfg.accounts.get(&p.id).copied().unwrap_or(if first && makers.len() <= 3 { Seat::Bar } else { Seat::Panel })
-        })
-        .collect()
+    plans.iter().map(|p| cfg.accounts.get(&p.id).copied().unwrap_or(Seat::Panel)).collect()
 }
 
 /// The same account can be read in more than one way: keep the newest numbers, in the order of first sight.
@@ -291,13 +280,13 @@ mod tests {
         assert_eq!(m.iter().map(|p| (p.id.as_str(), p.seen)).collect::<Vec<_>>(), [("a", 3), ("b", 5)]);
     }
     #[test]
-    fn one_account_of_each_service_is_on_the_bar() {
+    fn accounts_default_to_the_panel() {
         let p = |id: &str, maker: &str| Plan { id: id.into(), maker: maker.into(), ..Default::default() };
         let all = [p("a", "A"), p("a2", "A"), p("b", "B"), p("c", "C"), p("d", "D")];
         let mut cfg = Ai::default();
-        assert_eq!(seats(&cfg, &all), [Seat::Bar, Seat::Panel, Seat::Bar, Seat::Bar, Seat::Panel]);
-        cfg.accounts = [("a".to_string(), Seat::Hidden), ("a2".to_string(), Seat::Bar)].into();
-        assert_eq!(seats(&cfg, &all)[..2], [Seat::Hidden, Seat::Bar]);
+        assert_eq!(seats(&cfg, &all), [Seat::Panel, Seat::Panel, Seat::Panel, Seat::Panel, Seat::Panel]);
+        cfg.accounts = [("a".to_string(), Seat::Hidden), ("a2".to_string(), Seat::Panel)].into();
+        assert_eq!(seats(&cfg, &all)[..2], [Seat::Hidden, Seat::Panel]);
     }
     #[test]
     fn predicts() {

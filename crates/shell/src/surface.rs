@@ -434,31 +434,6 @@ impl Page {
             Place::Body(i) => self.body.as_ref()?.out.spots.get(i),
         }
     }
-    /// All clickable spots in the scrolled body, in body coordinates.
-    pub fn body_spots(&self) -> &[Spot] {
-        self.body.as_ref().map_or(&[], |b| &b.out.spots)
-    }
-    /// A point of the page as a point in the scrolled body, scrolling included.
-    pub fn body_point(&self, x: f32, y: f32) -> Option<(f32, f32)> {
-        let b = self.body.as_ref()?;
-        Some((x - b.area.x, y - b.area.y + b.scroll))
-    }
-    /// Gently scroll the body when dragging near its top or bottom edge.
-    pub fn body_drag_scroll(&mut self, cx: &Cx, w: &What, page_y: f32) -> Result<bool> {
-        const EDGE: f32 = 28.0;
-        const STEP: f32 = 16.0;
-        let Some(b) = self.body.as_mut().filter(|b| b.limit() > 0.0) else { return Ok(false) };
-        let by = if page_y < b.area.y + EDGE {
-            -STEP
-        } else if page_y > b.area.bottom() - EDGE {
-            STEP
-        } else {
-            return Ok(false);
-        };
-        let was = b.scroll;
-        b.go(cx, w, b.scroll + by, None)?;
-        Ok(b.scroll != was)
-    }
     /// Where a spot is on the page, scrolling included.
     pub fn place(&self, p: Place) -> Option<Rect> {
         let r = self.spot(p)?.r;

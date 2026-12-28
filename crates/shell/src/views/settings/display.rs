@@ -170,7 +170,7 @@ fn mode_options(l: &mut List, d: DisplayState) {
                 let action = if t.playing { tr("Pause") } else { tr("Play") };
                 l.button(title, artist, action, Act::Media(smooth_platform::media::Cmd::Toggle));
             } else {
-                l.button(tr("Music"), tr("Nothing is playing"), tr("Home panel"), Act::Open(What::Home));
+                l.button(tr("Music"), tr("Nothing is playing"), tr("Control center"), Act::Open(What::Control));
             }
         }
         2 => gallery(l, d),

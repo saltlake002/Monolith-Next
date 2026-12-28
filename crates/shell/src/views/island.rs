@@ -146,7 +146,7 @@ fn licon(ui: &Ui, glyph: char, r: Rect, size: f32, col: Color) {
 fn legacy_state(st: &State) -> Option<Pill> {
     match st.pill() {
         p @ (Pill::Volume | Pill::Toast | Pill::Shot | Pill::Code | Pill::Timer) => Some(p),
-        p @ (Pill::Next(_) | Pill::Agents) if !live(st) => Some(p),
+        p @ Pill::Agents if !live(st) => Some(p),
         _ => None,
     }
 }
@@ -259,7 +259,7 @@ pub fn pill(ui: &mut Ui) {
     }
 
     let spot = ui.spot(r, tr("Control center"), r.h / 2.0, Act::Toggle(What::Control));
-    spot.alt = Act::Open(What::Settings(Page::General));
+    spot.alt = Act::Open(What::Menu(Menu::Bar));
     spot.glow = None;
 
     let mut a = r.inset(15.0, 0.0);
@@ -412,7 +412,7 @@ fn media_and_sound(ui: &mut Ui, r: Rect) {
         recessed_well(ui, art, 10.5);
         licon(ui, g::HEADPHONES, art, 17.5, dim_txt);
     }
-    ui.spot(art, tr("Home"), 10.5, Act::Open(What::Home));
+    ui.spot(art, tr("Play"), 10.5, Act::Media(Cmd::Toggle));
     top.cut_left(12.0);
     if let Some(t) = track {
         let keys = top.cut_right(112.0).center(112.0, 34.0);
@@ -431,7 +431,7 @@ fn media_and_sound(ui: &mut Ui, r: Rect) {
         ltext(ui, &t.artist, top, 12.0, 500, dim_txt);
     } else {
         let btn = top.cut_right(32.0).center(32.0, 32.0);
-        glass_circle_btn(ui, btn, g::HOME, 14.0, tr("Home"), false, Act::Open(What::Home));
+        glass_circle_btn(ui, btn, g::STASH, 14.0, tr("Clipboard"), false, Act::Open(What::Clips));
         top.cut_right(8.0);
         ltext(ui, tr("Nothing is playing"), top, 13.0, 500, dim_txt);
     }
@@ -543,7 +543,6 @@ mod tests {
     use smooth_compose::Gfx;
     use smooth_core::agents::{Agent, Phase};
     use smooth_core::i18n::{set_locale, Locale};
-    use smooth_core::ics::Event;
     use smooth_core::stash::{Picture, StashKind};
     use std::time::{Duration, Instant};
 
@@ -578,7 +577,6 @@ mod tests {
             at: std::time::Instant::now(),
             can_next: true,
             can_prev: true,
-            can_seek: true,
             sources: 1,
         }
     }
@@ -644,7 +642,7 @@ mod tests {
         assert_eq!(volume.pill(), Pill::Volume);
         let spots = render_legacy(&gfx, ctx, &volume, bar::PILL_H)?;
         assert_eq!(spots.len(), 1);
-        assert!(matches!(&spots[0].act, Act::Toggle(What::Home)));
+        assert!(matches!(&spots[0].act, Act::Toggle(What::Control)));
         assert!(matches!(&spots[0].alt, Act::Open(What::Menu(Menu::Bar))));
 
         let mut timer = base_state();
@@ -654,10 +652,12 @@ mod tests {
         timer.stats.tasks = Some(monolith_bridge::Tasks { phase: monolith_bridge::TaskPhase::Thinking, codex: 1, ..Default::default() });
         assert_eq!(timer.pill(), Pill::Timer);
         let spots = render_legacy(&gfx, ctx, &timer, bar::PILL_H)?;
-        assert_eq!(spots.len(), 2);
+        assert_eq!(spots.len(), 3);
         let pause = spots.iter().find(|s| matches!(&s.act, Act::TimerPause)).expect("timer pause action missing");
+        let stop = spots.iter().find(|s| matches!(&s.act, Act::TimerStop)).expect("timer stop action missing");
         assert!(top_at(&spots, pause.r.cx(), pause.r.cy()).is_some_and(|s| matches!(&s.act, Act::TimerPause)), "the pause button must sit above the whole-pill spot");
-        assert!(top_at(&spots, 4.0, 24.0).is_some_and(|s| matches!(&s.act, Act::Toggle(What::Home))), "the rest of the timer opens Home as before");
+        assert!(top_at(&spots, stop.r.cx(), stop.r.cy()).is_some_and(|s| matches!(&s.act, Act::TimerStop)), "the stop button must sit above the whole-pill spot");
+        assert!(top_at(&spots, 4.0, 24.0).is_some_and(|s| matches!(&s.act, Act::Toggle(What::Control))), "the rest of the timer opens Control center");
 
         let mut toast = base_state();
         toast.toast = Some(Toast { note: note(7), until: Instant::now() + Duration::from_secs(60), to: To::Sender });
@@ -667,13 +667,6 @@ mod tests {
         let dismiss = spots.iter().find(|s| matches!(&s.act, Act::NoteDismiss(7))).expect("toast dismiss action missing");
         assert!(top_at(&spots, dismiss.r.cx(), dismiss.r.cy()).is_some_and(|s| matches!(&s.act, Act::NoteDismiss(7))), "the dismiss button must sit above the whole-pill spot");
         assert!(top_at(&spots, 4.0, 31.0).is_some_and(|s| matches!(&s.act, Act::NoteOpen(7))), "clicking the toast itself must still open its notification");
-
-        let mut next = base_state();
-        next.events = vec![Event { title: "Design review".into(), place: "Room 2".into(), start: next.now + 1200, end: next.now + 3600, all_day: false }];
-        assert_eq!(next.pill(), Pill::Next(0));
-        let spots = render_legacy(&gfx, ctx, &next, bar::PILL_H)?;
-        assert_eq!(spots.len(), 1);
-        assert!(matches!(&spots[0].act, Act::Toggle(What::Home)));
 
         let mut code = base_state();
         code.code = Some(Code { digits: "482913".into(), from: "Tests".into(), copied: false, until: Instant::now() + Duration::from_secs(60) });
@@ -719,13 +712,13 @@ mod tests {
     #[test]
     fn live_ai_only_outranks_the_passive_legacy_pills() {
         let mut st = base_state();
-        st.events = vec![Event { title: "Design review".into(), place: "Room 2".into(), start: st.now + 600, end: st.now + 3600, all_day: false }];
-        assert_eq!(st.pill(), Pill::Next(0));
-        assert_eq!(legacy_state(&st), Some(Pill::Next(0)));
+        st.agents = Some(vec![Agent { id: "thread-1".into(), title: "Fix island migration".into(), project: "Monolith".into(), run: "run-1".into(), phase: Phase::Question }]);
+        assert_eq!(st.pill(), Pill::Agents);
+        assert_eq!(legacy_state(&st), Some(Pill::Agents));
 
         st.stats.activity = Some(monolith_bridge::Activity { active: 1, seconds: 206, attention: false, tokens: Some(128_400) });
-        assert_eq!(st.pill(), Pill::Next(0));
-        assert_eq!(legacy_state(&st), None, "live AI replaces the passive next-event and agent pills");
+        assert_eq!(st.pill(), Pill::Agents);
+        assert_eq!(legacy_state(&st), None, "live AI replaces the passive agent pill");
 
         st.timer = Some(Timer { total: 300, ends: Instant::now() + Duration::from_secs(125), paused: None, focus: false });
         assert_eq!(st.pill(), Pill::Timer);

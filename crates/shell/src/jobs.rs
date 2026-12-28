@@ -1,16 +1,13 @@
 //! Work done away from the interface: files, network, pictures. Each job sends its result back.
 use smooth_core::agents::Agent;
 use smooth_core::color::Color;
-use smooth_core::date::{self, Date};
-use smooth_core::feeds::{self, Town, Weather};
+use smooth_core::date;
 use smooth_core::i18n::tr;
-use smooth_core::ics::{self, Event};
-use smooth_core::removal::Remove;
 use smooth_core::stash::{is_shot, Picture, StashKind};
 use smooth_core::usage::{self, Plan};
 use smooth_platform as os;
 use smooth_platform::image::Pixels;
-use smooth_platform::util::{data_dir, hwnd, thread, to_local};
+use smooth_platform::util::{data_dir, hwnd, thread};
 use smooth_platform::Post;
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering::SeqCst};
@@ -24,12 +21,8 @@ use windows::Win32::UI::WindowsAndMessaging::PostMessageW;
 pub enum Msg {
     StartCompanion,
     Track(Option<os::media::Track>),
-    Players(Vec<os::media::Player>),
     Levels([f32; os::audio::BANDS]),
     Sound(os::audio::Sound),
-    Net(os::net::Net),
-    Screens(Vec<os::power::Screen>),
-    InUse(os::privacy::InUse),
     Notes(os::notify::Event),
     Windows(os::wins::Change),
     Stats(os::stats::Stats, Option<Vec<os::stats::Process>>),
@@ -40,27 +33,16 @@ pub enum Msg {
     /// It has been let go; `true` when somebody took it.
     Taken(bool),
     Icon(String, Option<Pixels>),
-    /// The id and the name of an app that is gone, or what went wrong.
-    Uninstalled(String, String, Result<(), String>),
     Apps(Vec<os::apps::App>),
     /// Installed apps changed on this computer.
     AppsChanged,
-    /// What is pinned to the Windows taskbar.
-    Pins(Vec<smooth_core::tasks::Shortcut>),
     Name(String, String),
-    Recent(Vec<(String, String)>),
     Files(String, Vec<os::files::Hit>),
-    Weather(Option<Weather>),
-    Towns(Vec<Town>),
-    Events(Vec<Event>),
-    Github(Vec<(Date, u8, u32)>),
     Limits(Vec<Plan>, Found),
     /// The threads of T3 Code, if they could be read.
     Agents(Option<Vec<Agent>>),
-    /// A small picture of the desktop, its colour, and blurred ones for glass, by screen.
-    Wallpaper(Pixels, Option<Color>, Vec<(isize, Pixels)>),
-    Wallpapers(Vec<String>),
-    ChosenIcon(String, String),
+    /// The desktop's accent colour, and blurred pictures for glass, by screen.
+    Wallpaper(Option<Color>, Vec<(isize, Pixels)>),
     /// Colour under the pointer while picking; `true` when it was clicked.
     Picked(Option<(Color, i32, i32, bool)>),
 }
@@ -264,9 +246,8 @@ pub fn clips(link: &Link) -> Clips {
                 continue;
             }
             queue.changed.store(false, SeqCst);
-            let since_snip = os::keys::since_snip();
             let Some((clip, pid)) = os::clipboard::read_with_source(0, &mut sequence, link.host) else { continue };
-            let shot = || is_shot(&pid.and_then(os::util::process_path).unwrap_or_default(), since_snip);
+            let shot = || is_shot(&pid.and_then(os::util::process_path).unwrap_or_default(), None);
             let plain = |kind| Some(Copied { session: Arc::downgrade(&queue), pending: None, kind, picture: None, small: None });
             let c = match clip {
                 os::clipboard::Clip::Text(t) => plain(StashKind::Text(t)),
@@ -423,8 +404,6 @@ pub fn apps(link: &Link) {
     let link = link.clone();
     let turn = APPS.fetch_add(1, SeqCst) + 1;
     thread("apps", move || {
-        // Quick to read, so the bar does not wait for the list of apps to have its pins.
-        link.send(Msg::Pins(os::apps::taskbar_pins()));
         let mut v = os::apps::installed();
         for g in os::apps::steam() {
             // Steam puts shortcuts of its own into the Start menu.
@@ -439,48 +418,12 @@ pub fn apps(link: &Link) {
         }
     });
 }
-/// Remove an app, and tell when it is gone. An uninstaller asks questions and starts others to do the
-/// work, so what counts is the list of Windows. After ten minutes nobody waits any more.
-pub fn uninstall(link: &Link, a: os::apps::App) {
-    let link = link.clone();
-    thread("uninstall", move || {
-        let there = || match &a.remove {
-            Remove::Entry(e) => os::apps::listed(e),
-            Remove::Steam(_) => os::apps::steam().iter().any(|g| g.id == a.id),
-            _ => false,
-        };
-        let done = match os::apps::uninstall(&a.remove) {
-            Ok(false) => return,
-            Ok(true) => {
-                let mut turns = 0;
-                while there() {
-                    turns += 1;
-                    if turns > 300 {
-                        return;
-                    }
-                    std::thread::sleep(Duration::from_secs(2));
-                }
-                Ok(())
-            }
-            Err(e) => Err(e),
-        };
-        link.send(Msg::Uninstalled(a.id, a.name, done));
-    });
-}
 pub fn describe(link: &Link, exe: String) {
     let link = link.clone();
     thread("name", move || {
         let name = os::wins::describe(&exe);
         link.send(Msg::Name(exe, name));
     });
-}
-pub fn recent(link: &Link) {
-    let link = link.clone();
-    thread("recent", move || link.send(Msg::Recent(os::apps::recent(6))));
-}
-pub fn wallpapers(link: &Link) {
-    let link = link.clone();
-    thread("wallpapers", move || link.send(Msg::Wallpapers(os::wallpaper::choices(60))));
 }
 
 static QUERY: AtomicU64 = AtomicU64::new(0);
@@ -501,62 +444,6 @@ pub fn files(link: &Link, query: String) {
                 hits.extend(more);
                 link.send(Msg::Files(query, hits));
             }
-        }
-    });
-}
-
-pub fn weather(link: &Link, t: &Town) {
-    let url = format!(
-        "https://api.open-meteo.com/v1/forecast?latitude={:.3}&longitude={:.3}&current=temperature_2m,apparent_temperature,relative_humidity_2m,wind_speed_10m,weather_code,is_day&hourly=temperature_2m,weather_code,precipitation_probability&daily=weather_code,temperature_2m_max,temperature_2m_min&timezone=auto&forecast_days=7",
-        t.lat, t.lon
-    );
-    let link = link.clone();
-    thread("weather", move || link.send(Msg::Weather(os::web::get(&url).ok().and_then(|j| feeds::weather(&j)))));
-}
-pub fn towns(link: &Link, name: &str) {
-    let lang = match smooth_core::i18n::locale() {
-        smooth_core::i18n::Locale::En => "en",
-        smooth_core::i18n::Locale::Zh => "zh",
-    };
-    let url = format!("https://geocoding-api.open-meteo.com/v1/search?count=6&language={lang}&name={}", smooth_core::search::encode(name));
-    let link = link.clone();
-    thread("towns", move || link.send(Msg::Towns(os::web::get(&url).map(|j| feeds::towns(&j)).unwrap_or_default())));
-}
-/// Calendars from last year to next year; a calendar that cannot be fetched keeps its last copy.
-pub fn calendars(link: &Link, urls: Vec<String>) {
-    let link = link.clone();
-    thread("calendars", move || {
-        let today = Date::of(os::util::local_now());
-        let dir = data_dir().join("calendars");
-        let _ = std::fs::create_dir_all(&dir);
-        let mut all = vec![];
-        for u in &urls {
-            let copy = dir.join(format!("{:016x}.ics", hash(u)));
-            let text = match os::web::get(u) {
-                Ok(t) if t.contains("BEGIN:VCALENDAR") => {
-                    let _ = smooth_core::store::write_atomic(&copy, t.as_bytes());
-                    t
-                }
-                _ => std::fs::read_to_string(&copy).unwrap_or_default(),
-            };
-            all.extend(ics::events(&text, today.add(-60), today.add(370), &to_local));
-        }
-        all.sort_by_key(|e| e.start);
-        link.send(Msg::Events(all));
-    });
-}
-fn hash(s: &str) -> u64 {
-    s.bytes().fold(0xcbf2_9ce4_8422_2325, |h, b| (h ^ b as u64).wrapping_mul(0x100_0000_01b3))
-}
-pub fn github(link: &Link, user: &str) {
-    if user.is_empty() || !user.chars().all(|c| c.is_ascii_alphanumeric() || c == '-') {
-        return;
-    }
-    let url = format!("https://github.com/users/{user}/contributions");
-    let link = link.clone();
-    thread("github", move || {
-        if let Ok(t) = os::web::get(&url) {
-            link.send(Msg::Github(feeds::contributions(&t)));
         }
     });
 }
@@ -672,16 +559,6 @@ pub fn wallpaper(link: &Link, main: (i32, i32), screens: Vec<(isize, i32, i32, i
                 (id, p)
             })
             .collect();
-        link.send(Msg::Wallpaper(small, accent, blurred));
-    });
-}
-
-/// Let the user choose a picture for an app.
-pub fn choose_icon(link: &Link, id: String) {
-    let link = link.clone();
-    thread("icon", move || {
-        if let Some(p) = crate::pick::file() {
-            link.send(Msg::ChosenIcon(id, p));
-        }
+        link.send(Msg::Wallpaper(accent, blurred));
     });
 }

@@ -83,7 +83,6 @@ fn main() {
         }
         "--guard" => guard::detach(arg(1).parse().unwrap_or(0)),
         "--watch" => guard::watch(arg(1).parse().unwrap_or(0)),
-        taskbar::PLACE => taskbar::place(&args[1..]),
         "--restore" => taskbar::restore(),
         "--install" => end(install::install()),
         "--uninstall" => end(install::uninstall()),

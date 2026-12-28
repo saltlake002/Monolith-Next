@@ -128,6 +128,11 @@ impl Capture {
     pub fn editing(&self) -> bool {
         self.editor.is_some()
     }
+    fn set_pins_visible(&self, on: bool) {
+        for p in &self.pins {
+            win::visible(p.window.0, on);
+        }
+    }
     pub fn cancel(&mut self, restore: bool) {
         let Some(editor) = self.editor.take() else { return };
         window::release(editor.window.0);
@@ -135,6 +140,7 @@ impl Capture {
             window::restore(editor.before);
         }
         drop(editor);
+        self.set_pins_visible(true);
     }
     pub fn reset(&mut self) {
         self.cancel(false);
@@ -242,12 +248,14 @@ impl App {
         for s in &mut self.screens {
             s.capture_hidden(true, self.game);
         }
+        self.capture.set_pins_visible(false);
         // Solid and wallpaper overlays are normally visible to GDI. Wait for their
         // removal before reading the desktop, including when invoked from settings.
         unsafe {
             let _ = windows::Win32::Graphics::Dwm::DwmFlush();
         }
         if self.capture.start(monitor, wins::foreground(), self.gfx.clone()).is_err() {
+            self.capture.set_pins_visible(true);
             self.say("截图未启动", "无法冻结当前屏幕或取得焦点");
         }
     }

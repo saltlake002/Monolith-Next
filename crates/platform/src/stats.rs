@@ -238,7 +238,7 @@ pub(crate) fn fixed() -> Vec<char> {
     let letters = (0..26u32).filter(|i| mask & (1 << i) != 0).map(|i| (b'A' + i as u8) as char);
     letters.filter(|l| unsafe { GetDriveTypeW(&HSTRING::from(format!("{l}:\\"))) == FIXED }).collect()
 }
-pub fn disks() -> Vec<Disk> {
+fn disks() -> Vec<Disk> {
     fixed()
         .into_iter()
         .filter_map(|letter| unsafe {

@@ -10,8 +10,6 @@ pub mod g {
     pub const SETTINGS: char = '\u{E713}';
     pub const SEARCH: char = '\u{E721}';
     pub const WIFI: [char; 5] = ['\u{EB5E}', '\u{E872}', '\u{E873}', '\u{E874}', '\u{E701}'];
-    pub const ETHERNET: char = '\u{E839}';
-    pub const OFFLINE: char = '\u{F384}';
     pub const BLUETOOTH: char = '\u{E702}';
     pub const VOLUME: [char; 4] = ['\u{E992}', '\u{E993}', '\u{E994}', '\u{E995}'];
     pub const MUTE: char = '\u{E74F}';
@@ -25,25 +23,18 @@ pub mod g {
     pub const NEXT: char = '\u{F8AD}';
     pub const PREV: char = '\u{F8AC}';
     pub const BELL: char = '\u{EA8F}';
-    pub const CALENDAR: char = '\u{E787}';
-    pub const ADD: char = '\u{E710}';
     pub const DELETE: char = '\u{E74D}';
     pub const PIN: char = '\u{E718}';
     pub const UNPIN: char = '\u{E77A}';
     pub const CLOSE: char = '\u{E711}';
     pub const CHECK: char = '\u{E73E}';
     pub const RIGHT: char = '\u{E76C}';
-    pub const LEFT: char = '\u{E76B}';
-    pub const DOWN: char = '\u{E70D}';
-    pub const UP: char = '\u{E70E}';
-    pub const BACK: char = '\u{E72B}';
     pub const FOLDER: char = '\u{E8B7}';
     pub const FILE: char = '\u{E8A5}';
     pub const GLOBE: char = '\u{E774}';
     pub const CALC: char = '\u{E8EF}';
     pub const COPY: char = '\u{E8C8}';
     pub const PASTE: char = '\u{E77F}';
-    pub const MIC: char = '\u{E720}';
     pub const SUN: char = '\u{E706}';
     pub const NIGHT: char = '\u{F08C}';
     pub const TIMER: char = '\u{E916}';
@@ -62,25 +53,17 @@ pub mod g {
     pub const SHIELD: char = '\u{EA18}';
     pub const PICTURE: char = '\u{E8B9}';
     pub const TEXT: char = '\u{E8D2}';
-    pub const LEAF: char = '\u{EC0A}';
     pub const SPEED: char = '\u{EC4A}';
     pub const CODE: char = '\u{E943}';
-    pub const HOME: char = '\u{E80F}';
     pub const WINDOW: char = '\u{E8A7}';
     pub const FOCUS: char = '\u{F272}';
-    pub const TODO: char = '\u{E9D5}';
     pub const STASH: char = '\u{F0E3}';
     pub const BOLT: char = '\u{E945}';
     pub const SCREEN: char = '\u{E7F4}';
-    pub const PLACE: char = '\u{E707}';
-    pub const CAST: char = '\u{EC15}';
     pub const PICKER: char = '\u{EF3C}';
-    pub const ACCESS: char = '\u{E776}';
     pub const EDIT: char = '\u{E70F}';
     pub const KEY: char = '\u{E8D7}';
     pub const STOP: char = '\u{E71A}';
-    pub const BATTERY: [char; 11] = ['\u{E850}', '\u{E851}', '\u{E852}', '\u{E853}', '\u{E854}', '\u{E855}', '\u{E856}', '\u{E857}', '\u{E858}', '\u{E859}', '\u{E83F}'];
-    pub const CHARGING: [char; 11] = ['\u{E85A}', '\u{E85B}', '\u{E85C}', '\u{E85D}', '\u{E85E}', '\u{E85F}', '\u{E860}', '\u{E861}', '\u{E862}', '\u{E83E}', '\u{EA93}'];
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -109,8 +92,6 @@ pub struct Spot {
     pub value: f32,
     /// Shown in a bubble while hovering.
     pub tip: Option<String>,
-    /// Can be dragged along the bar.
-    pub drag: Option<String>,
     /// Something of the stash that can be dragged into other programs.
     pub take: Option<u64>,
 }
@@ -125,7 +106,6 @@ pub struct Out {
     /// The selection frame; it glides between places.
     pub ring: Option<(Rect, f32)>,
     pub wave: Option<(Rect, Color)>,
-    pub thumbs: Vec<(isize, Rect)>,
     /// Text too long for its place: it scrolls by.
     pub marquee: Option<(Rect, String, TextStyle)>,
     /// Text fields: where the text starts, how wide it is, its size.
@@ -137,7 +117,6 @@ pub struct Ui<'a, 'p> {
     pub st: &'a State,
     pub c: Palette,
     pub out: Out,
-    pub ctx: Ctx,
 }
 
 /// What depends on the screen the view is on.
@@ -154,12 +133,11 @@ pub struct Ctx {
 pub enum Kind {
     Primary,
     Normal,
-    Quiet,
 }
 
 impl<'a, 'p> Ui<'a, 'p> {
-    pub fn new(p: &'a mut Painter<'p>, st: &'a State, ctx: Ctx) -> Self {
-        Ui { p, st, c: st.pal, out: Out::default(), ctx }
+    pub fn new(p: &'a mut Painter<'p>, st: &'a State, _: Ctx) -> Self {
+        Ui { p, st, c: st.pal, out: Out::default() }
     }
     pub fn style(size: f32, weight: u16, color: Color, align: Align) -> TextStyle {
         TextStyle { size, weight, align, color, wrap: false }
@@ -184,7 +162,7 @@ impl<'a, 'p> Ui<'a, 'p> {
     }
     /// Make an area clickable.
     pub fn spot(&mut self, r: Rect, label: &str, glow: f32, act: Act) -> &mut Spot {
-        self.out.spots.push(Spot { r, act, alt: Act::None, label: label.into(), detail: String::new(), role: Role::Button, glow: Some(glow), value: 0.0, tip: None, drag: None, take: None });
+        self.out.spots.push(Spot { r, act, alt: Act::None, label: label.into(), detail: String::new(), role: Role::Button, glow: Some(glow), value: 0.0, tip: None, take: None });
         self.out.spots.last_mut().unwrap()
     }
     pub fn icon_button(&mut self, r: Rect, glyph: char, label: &str, act: Act) -> &mut Spot {
@@ -195,7 +173,6 @@ impl<'a, 'p> Ui<'a, 'p> {
         let (bg, fg) = match kind {
             Kind::Primary => (self.c.accent, self.c.on_accent),
             Kind::Normal => (self.c.track, self.c.text),
-            Kind::Quiet => (Color::BLACK.alpha(0.0), self.c.dim),
         };
         let q = (r.h / 2.0).min(14.0);
         self.p.fill(r, q, bg);
@@ -268,9 +245,7 @@ impl<'a, 'p> Ui<'a, 'p> {
         let empty = Default::default();
         let t = self.st.drafts.get(&f).unwrap_or(&empty);
         let on = self.st.field == Some(f);
-        let secret = f == Field::WifiPassword;
-        let mask = |s: String| if secret { "•".repeat(s.chars().count()) } else { s };
-        let shown = mask(if on { t.display_text() } else { t.text.clone() });
+        let shown = if on { t.display_text() } else { t.text.clone() };
         if shown.is_empty() {
             self.text(placeholder, a, size, 400, self.c.faint);
         }

@@ -42,11 +42,6 @@ impl Drop for Open {
 pub fn owner() -> isize {
     unsafe { GetClipboardOwner() }.map_or(0, crate::util::id)
 }
-/// The program that window belongs to, if it can be told.
-pub fn owner_program() -> Option<String> {
-    let h = unsafe { GetClipboardOwner() }.ok()?;
-    crate::util::process_path(crate::wins::pid(h))
-}
 /// Ask to be told, through `WM_CLIPBOARDUPDATE`, when the clipboard changes.
 pub fn watch(h: isize) {
     unsafe {

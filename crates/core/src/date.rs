@@ -34,31 +34,12 @@ impl Date {
         let m = if mp < 10 { mp + 3 } else { mp - 9 } as u8;
         Self { y: (yoe + era * 400 + (m <= 2) as i64) as i32, m, d }
     }
-    pub fn add(&self, days: i64) -> Self {
-        Self::from_days(self.days() + days)
-    }
-    /// 0 = Monday … 6 = Sunday.
-    pub fn weekday(&self) -> usize {
-        (self.days() + 3).rem_euclid(7) as usize
-    }
     pub fn month_len(&self) -> u8 {
         match self.m {
             2 => 28 + ((self.y % 4 == 0 && self.y % 100 != 0) || self.y % 400 == 0) as u8,
             4 | 6 | 9 | 11 => 30,
             _ => 31,
         }
-    }
-    pub fn add_months(&self, n: i32) -> Self {
-        let t = self.y * 12 + self.m as i32 - 1 + n;
-        let mut r = Self { y: t.div_euclid(12), m: (t.rem_euclid(12) + 1) as u8, d: 1 };
-        r.d = self.d.min(r.month_len());
-        r
-    }
-    pub fn week_start(&self, monday: bool) -> Self {
-        self.add(-(if monday { self.weekday() } else { (self.weekday() + 1) % 7 } as i64))
-    }
-    pub fn at(&self, minutes: i64) -> i64 {
-        self.days() * DAY + minutes * 60
     }
     pub fn of(secs: i64) -> Self {
         Self::from_days(secs.div_euclid(DAY))
@@ -149,21 +130,16 @@ pub fn exact(secs: i64) -> String {
 mod tests {
     use super::*;
     #[test]
-    fn round_trips_and_weekdays() {
+    fn round_trips() {
         for z in -200_000..200_000 {
             assert_eq!(Date::from_days(z).days(), z);
         }
-        assert_eq!(Date::new(2026, 12, 24).weekday(), 3); // Thursday
-        assert_eq!(Date::new(2026, 12, 24).week_start(true), Date::new(2026, 12, 21));
-        assert_eq!(Date::new(2026, 12, 24).week_start(false), Date::new(2026, 12, 20));
-        assert_eq!(Date::new(2026, 1, 31).add_months(1), Date::new(2026, 2, 28));
-        assert_eq!(Date::new(2026, 1, 15).add_months(-1), Date::new(2025, 12, 15));
     }
     #[test]
     fn formats() {
         let _guard = crate::i18n::TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
         crate::i18n::set_locale(crate::i18n::Locale::En);
-        assert_eq!(stamp(Date::new(2026, 12, 25).at(14 * 60 + 3) + 7), "2026-12-25 140307");
+        assert_eq!(stamp(Date::new(2026, 12, 25).days() * DAY + (14 * 60 + 3) * 60 + 7), "2026-12-25 140307");
         assert_eq!(clock(0, false), "12:00 AM");
         assert_eq!(clock(13 * 60 + 5, false), "1:05 PM");
         assert_eq!(clock(13 * 60 + 5, true), "13:05");

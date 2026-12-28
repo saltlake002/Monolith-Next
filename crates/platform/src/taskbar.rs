@@ -3,17 +3,14 @@
 //! Before anything is hidden the original state is written to a file. As long as that file
 //! exists the taskbar is ours to restore: on exit, by the guard process, or on the next start.
 use crate::util::data_dir;
-use std::os::windows::process::CommandExt;
 use std::path::PathBuf;
-use std::process::Command;
-use std::sync::atomic::{AtomicBool, Ordering::SeqCst};
 use std::sync::mpsc::{channel, RecvTimeoutError, Sender};
 use std::sync::OnceLock;
 use std::time::{Duration, Instant};
 use windows::core::*;
 use windows::Win32::Foundation::*;
 use windows::Win32::Graphics::Gdi::*;
-use windows::Win32::System::Threading::{GetCurrentProcessId, CREATE_NO_WINDOW};
+use windows::Win32::System::Threading::GetCurrentProcessId;
 use windows::Win32::UI::Shell::*;
 use windows::Win32::UI::WindowsAndMessaging::*;
 
@@ -22,7 +19,7 @@ fn note() -> PathBuf {
 }
 
 /// Explorer's taskbars. The tray host of this app has the same class name and must not be touched.
-pub fn explorer_bars() -> Vec<HWND> {
+fn explorer_bars() -> Vec<HWND> {
     let mut out = vec![];
     unsafe {
         for class in [w!("Shell_TrayWnd"), w!("Shell_SecondaryTrayWnd")] {
@@ -64,7 +61,7 @@ fn ask(what: impl FnOnce() + Send + 'static) {
     let _ = asker.send(Box::new(what));
 }
 /// Wait until all that was asked so far is done, but not for longer than that.
-pub fn finish(time: Duration) -> bool {
+fn finish(time: Duration) -> bool {
     let (tx, rx) = channel();
     ask(move || {
         let _ = tx.send(());
@@ -82,50 +79,8 @@ pub fn finish(time: Duration) -> bool {
     }
 }
 
-/// It is being given back, so nobody may hide it again.
-static RETURNED: AtomicBool = AtomicBool::new(false);
-
 pub fn hidden() -> bool {
     note().exists()
-}
-pub fn hide() {
-    ask(|| {
-        let state = (!hidden()).then(|| unsafe { SHAppBarMessage(ABM_GETSTATE, &mut data(HWND::default())) } as u32);
-        if state.is_some_and(|s| smooth_core::store::write_atomic(&note(), s.to_string().as_bytes()).is_err()) {
-            return;
-        }
-        RETURNED.store(false, SeqCst);
-        // Out of sight first: that needs no answer.
-        cover();
-        if state.is_some() {
-            set_state(ABS_AUTOHIDE);
-            cover();
-        }
-    });
-}
-/// Hide what Explorer has shown again.
-pub fn cover() {
-    if RETURNED.load(SeqCst) || !hidden() {
-        return;
-    }
-    for h in explorer_bars() {
-        unsafe {
-            if IsWindowVisible(h).as_bool() {
-                // Not waiting: if Explorer hangs, the bar must not hang with it.
-                let _ = ShowWindowAsync(h, SW_HIDE);
-            }
-        }
-    }
-}
-/// After Explorer restarted: its new taskbar knows nothing of the old one.
-pub fn cover_again() {
-    cover();
-    ask(|| {
-        if !RETURNED.load(SeqCst) && hidden() {
-            set_state(ABS_AUTOHIDE);
-            cover();
-        }
-    });
 }
 /// Put everything back, without waiting for Explorer longer than that. The guard does what is not done by then.
 pub fn give_back(time: Duration) {
@@ -142,7 +97,6 @@ pub fn restore() {
         // Explorer is not running; it will start with a visible taskbar and the note stays for later.
         return;
     }
-    RETURNED.store(true, SeqCst);
     let show = || {
         for h in &bars {
             unsafe {
@@ -179,64 +133,6 @@ pub fn settle() {
         set_state(ABS_ALWAYSONTOP);
         set_state(state);
     }
-}
-
-/// Reserves a strip along the screen edge, so maximised windows do not go under the bar.
-pub struct Strip {
-    hwnd: isize,
-}
-impl Strip {
-    pub fn new(hwnd: isize, message: u32) -> Strip {
-        ask(move || {
-            let mut d = data(crate::util::hwnd(hwnd));
-            d.uCallbackMessage = message;
-            unsafe { SHAppBarMessage(ABM_NEW, &mut d) };
-        });
-        Strip { hwnd }
-    }
-    pub fn set(&self, m: &crate::util::Monitor, top: bool, height: i32) {
-        let (from, to) = if top { (m.y, m.y + height) } else { (m.y + m.h - height, m.y + m.h) };
-        let edge = if top { ABE_TOP } else { ABE_BOTTOM };
-        let strip = [self.hwnd as i64, edge as i64, m.x as i64, from as i64, (m.x + m.w) as i64, to as i64];
-        ask(move || send_out(strip));
-    }
-}
-impl Drop for Strip {
-    fn drop(&mut self) {
-        let h = self.hwnd;
-        ask(move || {
-            unsafe { SHAppBarMessage(ABM_REMOVE, &mut data(crate::util::hwnd(h))) };
-        });
-    }
-}
-
-/// How a second copy of the program is told to place a strip, see `place`.
-pub const PLACE: &str = "--strip";
-
-/// Windows gives the rectangle of a strip to the process that owns `Shell_TrayWnd`, in shared memory. But where our tray
-/// host is in front that is ourselves, and to its own process it gives a mere address, which means nothing to Explorer when
-/// the host passes it on. So another process has to ask.
-fn send_out(strip: [i64; 6]) {
-    let Ok(exe) = std::env::current_exe() else { return };
-    let Ok(mut child) = Command::new(exe).arg(PLACE).args(strip.map(|n| n.to_string())).creation_flags(CREATE_NO_WINDOW.0).spawn() else { return };
-    // If Explorer hangs, so does whoever asks it, and the next request must not wait for that.
-    let since = Instant::now();
-    while matches!(child.try_wait(), Ok(None)) {
-        if since.elapsed() > Duration::from_secs(3) {
-            let _ = child.kill();
-        }
-        std::thread::sleep(Duration::from_millis(10));
-    }
-}
-/// The other process: window, edge, left, top, right, bottom. The window must have its `Strip` already.
-pub fn place(args: &[String]) {
-    let n: Vec<i64> = args.iter().filter_map(|a| a.parse().ok()).collect();
-    let [h, edge, left, top, right, bottom] = n[..] else { return };
-    let mut d = data(crate::util::hwnd(h as isize));
-    d.uEdge = edge as u32;
-    d.rc = RECT { left: left as i32, top: top as i32, right: right as i32, bottom: bottom as i32 };
-    // No ABM_QUERYPOS: the bar's place is fixed, only the reservation matters.
-    unsafe { SHAppBarMessage(ABM_SETPOS, &mut d) };
 }
 
 #[cfg(test)]

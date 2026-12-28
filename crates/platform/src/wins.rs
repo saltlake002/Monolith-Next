@@ -1,8 +1,6 @@
 //! Open windows: which there are, whose they are, and what can be done with them.
 use crate::util::{file_stem, hwnd, id, process_path, reg_keys, reg_text, text};
 use crate::Post;
-use smooth_core::layout::land;
-use smooth_core::{rect, Rect};
 use std::cell::{Cell, RefCell};
 use std::collections::HashMap;
 use std::sync::atomic::{AtomicBool, Ordering::Relaxed};
@@ -16,7 +14,6 @@ use windows::Win32::Storage::Packaging::Appx::GetApplicationUserModelId;
 use windows::Win32::System::Registry::HKEY_CURRENT_USER;
 use windows::Win32::System::Threading::*;
 use windows::Win32::UI::Accessibility::*;
-use windows::Win32::UI::HiDpi::*;
 use windows::Win32::UI::Shell::PropertiesSystem::*;
 use windows::Win32::UI::Shell::*;
 use windows::Win32::UI::WindowsAndMessaging::*;
@@ -58,7 +55,7 @@ fn cloaked(h: HWND) -> bool {
     }
     v != 0
 }
-pub fn title(h: isize) -> String {
+fn title(h: isize) -> String {
     let mut b = [0u16; 512];
     let n = unsafe { GetWindowTextW(hwnd(h), &mut b) };
     String::from_utf16_lossy(&b[..n.max(0) as usize])
@@ -160,29 +157,6 @@ impl Lister {
 pub fn foreground() -> isize {
     unsafe { id(GetForegroundWindow()) }
 }
-/// On some Windows 11 builds the search field receives foreground even
-/// before Start is painted. Search by itself leaves the Start host cloaked.
-pub fn native_start(h: isize) -> bool {
-    const START: &str = "StartMenuExperienceHost.exe";
-    let Some(path) = process_path(pid(hwnd(h))) else { return false };
-    let exe = path.rsplit('\\').next().unwrap_or_default();
-    if exe.eq_ignore_ascii_case(START) {
-        return true;
-    }
-    if !exe.eq_ignore_ascii_case("SearchHost.exe") {
-        return false;
-    }
-    unsafe {
-        let mut after = None;
-        while let Ok(w) = FindWindowExW(None, after, w!("Windows.UI.Core.CoreWindow"), None) {
-            after = Some(w);
-            if w != hwnd(h) && IsWindowVisible(w).as_bool() && !cloaked(w) && process_path(pid(w)).is_some_and(|p| p.rsplit('\\').next().is_some_and(|name| name.eq_ignore_ascii_case(START))) {
-                return true;
-            }
-        }
-    }
-    false
-}
 
 /// The window itself, or the main one if it is a dialog of it.
 pub fn root_owner(h: isize) -> isize {
@@ -209,7 +183,7 @@ pub fn activate(h: isize) {
     front(h);
 }
 /// Give it the keyboard, whatever state it is in.
-pub fn front(h: isize) {
+fn front(h: isize) {
     crate::util::earn_foreground();
     unsafe {
         // Bring its open dialog, if there is one.
@@ -224,130 +198,11 @@ pub fn let_forward() {
     }
 }
 
-/// Where a window ends up when it is dropped somewhere.
-#[derive(Clone, Copy, Debug, PartialEq)]
-pub struct Landing {
-    pub monitor: isize,
-    /// What will be seen of it, on the desktop.
-    pub seen: Rect,
-    /// Its real place, which includes the invisible edges that are there to be grabbed.
-    place: Rect,
-    maximized: bool,
-}
-fn from(r: RECT) -> Rect {
-    rect(r.left as f32, r.top as f32, (r.right - r.left) as f32, (r.bottom - r.top) as f32)
-}
-/// Where window `h` goes when it is dropped at that point of the desktop. A maximised one stays
-/// maximised and a full-screen one full-screen, so on the screen they are on they go nowhere.
-/// Others keep their size.
-pub fn landing(h: isize, x: i32, y: i32) -> Option<Landing> {
-    unsafe {
-        let w = hwnd(h);
-        let mut p = WINDOWPLACEMENT { length: size_of::<WINDOWPLACEMENT>() as u32, ..Default::default() };
-        GetWindowPlacement(w, &mut p).ok()?;
-        let info = |m: HMONITOR| {
-            let mut i = MONITORINFO { cbSize: size_of::<MONITORINFO>() as u32, ..Default::default() };
-            GetMonitorInfoW(m, &mut i).as_bool().then_some(i)
-        };
-        let dpi = |m: HMONITOR| {
-            let (mut x, mut y) = (96, 96);
-            let _ = GetDpiForMonitor(m, MDT_EFFECTIVE_DPI, &mut x, &mut y);
-            x as f32
-        };
-        let (was, to) = (MonitorFromWindow(w, MONITOR_DEFAULTTONEAREST), MonitorFromPoint(POINT { x, y }, MONITOR_DEFAULTTONEAREST));
-        let (old, new) = (info(was)?, info(to)?);
-        let hidden = IsIconic(w).as_bool();
-        let maximized = IsZoomed(w).as_bool() || hidden && p.flags.contains(WPF_RESTORETOMAXIMIZED);
-        if maximized && !hidden && was == to {
-            return None;
-        }
-        let mut place = from(p.rcNormalPosition);
-        let mut edges = [0.0; 4];
-        if !hidden && !maximized {
-            let mut r = RECT::default();
-            GetWindowRect(w, &mut r).ok()?;
-            place = from(r);
-            if r == old.rcMonitor {
-                let all = from(new.rcMonitor);
-                return (was != to).then_some(Landing { monitor: id_of(to), seen: all, place: all, maximized });
-            }
-            let mut q = RECT::default();
-            if DwmGetWindowAttribute(w, DWMWA_EXTENDED_FRAME_BOUNDS, &mut q as *mut _ as _, size_of::<RECT>() as u32).is_ok() {
-                edges = [q.left - r.left, q.top - r.top, r.right - q.right, r.bottom - q.bottom].map(|e| e.max(0) as f32);
-            }
-        }
-        let k = dpi(to) / dpi(was);
-        let [l, t, r, b] = edges;
-        let seen = land(((place.w - l - r) * k, (place.h - t - b) * k), (x as f32, y as f32), from(new.rcWork));
-        let place = rect(seen.x - l * k, seen.y - t * k, seen.w + (l + r) * k, seen.h + (t + b) * k);
-        Some(Landing { monitor: id_of(to), seen: if maximized { from(new.rcWork) } else { seen }, place, maximized })
-    }
-}
-/// Move it there. `false` when Windows does not allow it, because the program
-/// runs as administrator. A program that hangs moves when it is back.
-pub fn move_to(h: isize, l: &Landing) -> bool {
-    unsafe {
-        let (w, r) = (hwnd(h), l.place);
-        if IsIconic(w).as_bool() || IsZoomed(w).as_bool() {
-            let p = WINDOWPLACEMENT {
-                length: size_of::<WINDOWPLACEMENT>() as u32,
-                flags: WPF_ASYNCWINDOWPLACEMENT,
-                showCmd: SW_SHOWNOACTIVATE.0 as u32,
-                rcNormalPosition: RECT { left: r.x as i32, top: r.y as i32, right: r.right() as i32, bottom: r.bottom() as i32 },
-                ..Default::default()
-            };
-            if SetWindowPlacement(w, &p).is_err() {
-                return false;
-            }
-        }
-        // On a screen with another scale it changes its size by itself, so it is told twice.
-        for _ in 0..2 {
-            if SetWindowPos(w, None, r.x as i32, r.y as i32, r.w as i32, r.h as i32, SWP_NOZORDER | SWP_NOACTIVATE | SWP_ASYNCWINDOWPOS).is_err() {
-                return false;
-            }
-        }
-        if l.maximized {
-            let _ = ShowWindowAsync(w, SW_MAXIMIZE);
-        }
-        true
-    }
-}
-fn id_of(m: HMONITOR) -> isize {
-    m.0 as isize
-}
-pub fn minimize(h: isize) {
-    unsafe {
-        // A program that runs as administrator does not take this from us, but it does take the command of its own menu.
-        if !ShowWindowAsync(hwnd(h), SW_MINIMIZE).as_bool() {
-            let _ = PostMessageW(Some(hwnd(h)), WM_SYSCOMMAND, WPARAM(SC_MINIMIZE as usize), LPARAM(0));
-        }
-    }
-}
-pub fn close(h: isize) {
-    unsafe {
-        let _ = PostMessageW(Some(hwnd(h)), WM_SYSCOMMAND, WPARAM(SC_CLOSE as usize), LPARAM(0));
-    }
-}
-pub fn hung(h: isize) -> bool {
-    unsafe { IsHungAppWindow(hwnd(h)).as_bool() }
-}
 /// The process that draws the desktop.
 pub fn is_shell(pid: u32) -> bool {
     let mut p = 0;
     unsafe { GetWindowThreadProcessId(GetShellWindow(), Some(&mut p)) };
     pid == 0 || pid == p
-}
-/// End a program, but never the desktop.
-pub fn end_task(pid: u32) -> bool {
-    !is_shell(pid) && end(pid)
-}
-pub fn end(pid: u32) -> bool {
-    unsafe {
-        let Ok(p) = OpenProcess(PROCESS_TERMINATE, false, pid) else { return false };
-        let r = TerminateProcess(p, 1).is_ok();
-        let _ = CloseHandle(p);
-        r
-    }
 }
 pub fn elevated(pid: u32) -> bool {
     use windows::Win32::Security::*;
@@ -453,8 +308,6 @@ pub enum Change {
     Foreground,
     /// The window in front moved or changed size; only with `FOLLOW`.
     Moved,
-    /// A taskbar window of Explorer was shown.
-    Taskbar,
 }
 
 /// Report `Change::Moved` as well.
@@ -466,7 +319,6 @@ thread_local! {
     static POST: RefCell<Option<Post<Change>>> = const { RefCell::new(None) };
     static FOLLOWED: Cell<Option<HWINEVENTHOOK>> = const { Cell::new(None) };
     static MOVED: Cell<Option<Instant>> = const { Cell::new(None) };
-    static SHOWN: Cell<Option<Instant>> = const { Cell::new(None) };
 }
 
 /// Watch for what the shell hook does not report. Runs on its own thread; costs nothing while nothing happens.
@@ -489,18 +341,6 @@ pub fn watch(post: Post<Change>) {
                 }
                 MOVED.set(Some(now));
                 Change::Moved
-            }
-            EVENT_OBJECT_SHOW => {
-                if !matches!(class(h).as_str(), "Shell_TrayWnd" | "Shell_SecondaryTrayWnd") {
-                    return;
-                }
-                // Explorer may show it as often as we hide it. Whoever hears of it looks again a little later.
-                let now = Instant::now();
-                if SHOWN.get().is_some_and(|t| now - t < MOVES) {
-                    return;
-                }
-                SHOWN.set(Some(now));
-                Change::Taskbar
             }
             _ => Change::List,
         };
@@ -532,7 +372,6 @@ pub fn watch(post: Post<Change>) {
             (EVENT_SYSTEM_MINIMIZESTART, EVENT_SYSTEM_MINIMIZEEND),
             (EVENT_SYSTEM_MOVESIZEEND, EVENT_SYSTEM_MOVESIZEEND),
             (EVENT_SYSTEM_FOREGROUND, EVENT_SYSTEM_FOREGROUND),
-            (EVENT_OBJECT_SHOW, EVENT_OBJECT_SHOW),
         ] {
             SetWinEventHook(a, b, None, Some(hook), 0, 0, WINEVENT_OUTOFCONTEXT | WINEVENT_SKIPOWNPROCESS);
         }

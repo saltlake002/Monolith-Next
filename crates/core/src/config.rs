@@ -1,6 +1,5 @@
 //! Settings. One TOML file; anything missing or wrong falls back to its default.
 use crate::color::Color;
-use crate::feeds::Town;
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
 use std::path::Path;
@@ -31,16 +30,23 @@ choice!(
     /// Which news of the agents in T3 Code the pill tells: none, only when one cannot go on alone, or also when one is done.
     Agents { Off, Needed, All }
 );
-choice!(
-    /// Where an AI account is shown.
-    Seat { Bar, Panel, Hidden }
-);
+/// Where an AI account is shown.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "kebab-case")]
+pub enum Seat {
+    #[default]
+    #[serde(alias = "bar")]
+    Panel,
+    Hidden,
+}
+impl Seat {
+    pub const ALL: &'static [Seat] = &[Seat::Panel, Seat::Hidden];
+}
 choice!(Glass { Live, Wallpaper, Solid });
 choice!(Theme { Dark, Light, Auto });
 choice!(MotionStyle { Springy, Calm });
 choice!(MotionSpeed { Normal, Relaxed, Snappy });
 choice!(Clock { Auto, H24, H12 });
-choice!(Units { Celsius, Fahrenheit });
 choice!(Lang { Auto, En, Zh });
 choice!(Size { Normal, Small, Large, Larger });
 choice!(Engine { Google, DuckDuckGo, Bing, Brave });
@@ -79,26 +85,19 @@ impl Engine {
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, PartialOrd, Ord, Serialize, Deserialize)]
 #[serde(rename_all = "kebab-case")]
 pub enum Island {
-    Status,
     Pill,
-    Apps,
     Memory,
     Cpu,
     Disk,
     Network,
     Ai,
-    Github,
-    ScreenTime,
-    Wallpaper,
-    Tray,
 }
 
 impl Island {
-    pub const ALL: &'static [Island] =
-        &[Island::Status, Island::Pill, Island::Apps, Island::Memory, Island::Cpu, Island::Disk, Island::Network, Island::Ai, Island::Github, Island::ScreenTime, Island::Wallpaper, Island::Tray];
-    /// The pill and the apps are the bar itself; the rest can be switched off.
+    pub const ALL: &'static [Island] = &[Island::Pill, Island::Memory, Island::Cpu, Island::Disk, Island::Network, Island::Ai];
+    /// The pill is the bar itself; the rest can be switched off.
     pub fn fixed(self) -> bool {
-        matches!(self, Island::Pill | Island::Apps | Island::Status)
+        matches!(self, Island::Pill)
     }
 }
 
@@ -109,7 +108,6 @@ pub struct Config {
     pub look: Look,
     pub bar: Bar,
     pub home: Home,
-    pub weather: WeatherCfg,
     pub search: SearchCfg,
     pub alerts: Alerts,
     pub games: Games,
@@ -121,10 +119,8 @@ pub struct Config {
 #[serde(default)]
 pub struct General {
     pub language: Lang,
-    pub name: String,
     pub size: Size,
     pub clock: Clock,
-    pub week_starts_monday: bool,
 }
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
@@ -149,29 +145,14 @@ pub struct Look {
 pub struct Bar {
     pub all_screens: bool,
     pub hide: Hide,
-    /// App ids. `None` until the first change: then the taskbar's own pins are used.
-    pub pins: Option<Vec<String>>,
-    pub icons: BTreeMap<String, String>,
-    pub start_pins: Option<Vec<String>>,
 }
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct Home {
     pub media: bool,
-    pub timer: bool,
     pub stash: bool,
-    pub todo: bool,
-    pub notifications: bool,
-    pub calendar: bool,
     pub focus_minutes: i64,
-}
-
-#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
-#[serde(default)]
-pub struct WeatherCfg {
-    pub town: Option<Town>,
-    pub units: Units,
 }
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
@@ -179,9 +160,6 @@ pub struct WeatherCfg {
 pub struct SearchCfg {
     pub engine: Engine,
     pub files: bool,
-    pub recent: bool,
-    /// Every app below the pins in Start; without it the search still finds them.
-    pub all_apps: bool,
 }
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
@@ -206,8 +184,6 @@ pub struct Games {
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct Feeds {
-    pub github: String,
-    pub calendars: Vec<String>,
     pub clipboard: bool,
 }
 
@@ -228,7 +204,7 @@ pub struct Ai {
 
 impl Default for General {
     fn default() -> Self {
-        Self { language: Lang::Auto, name: String::new(), size: Size::Normal, clock: Clock::Auto, week_starts_monday: true }
+        Self { language: Lang::Auto, size: Size::Normal, clock: Clock::Auto }
     }
 }
 impl Default for Look {
@@ -249,22 +225,17 @@ impl Default for Look {
 }
 impl Default for Bar {
     fn default() -> Self {
-        Self { all_screens: true, hide: Hide::Never, pins: None, icons: BTreeMap::new(), start_pins: None }
+        Self { all_screens: true, hide: Hide::Never }
     }
 }
 impl Default for Home {
     fn default() -> Self {
-        Self { media: true, timer: true, stash: true, todo: true, notifications: true, calendar: true, focus_minutes: 25 }
-    }
-}
-impl Default for WeatherCfg {
-    fn default() -> Self {
-        Self { town: None, units: Units::Celsius }
+        Self { media: true, stash: true, focus_minutes: 25 }
     }
 }
 impl Default for SearchCfg {
     fn default() -> Self {
-        Self { engine: Engine::Google, files: true, recent: true, all_apps: true }
+        Self { engine: Engine::Google, files: true }
     }
 }
 impl Default for Alerts {
@@ -274,7 +245,7 @@ impl Default for Alerts {
 }
 impl Default for Feeds {
     fn default() -> Self {
-        Self { github: String::new(), calendars: vec![], clipboard: true }
+        Self { clipboard: true }
     }
 }
 
@@ -317,7 +288,6 @@ impl Config {
             look: section(&t, "look"),
             bar: section(&t, "bar"),
             home: section(&t, "home"),
-            weather: section(&t, "weather"),
             search: section(&t, "search"),
             alerts: section(&t, "alerts"),
             games: section(&t, "games"),
@@ -356,17 +326,19 @@ mod tests {
     #[test]
     fn round_trip() {
         let mut c = Config::default();
-        c.bar.icons.insert("app".into(), "C:\\x.png".into());
-        c.weather.town = Some(Town { name: "Łódź".into(), region: "PL".into(), lat: 51.7, lon: 19.4 });
-        c.bar.pins = Some(vec!["a".into()]);
+        c.general.language = Lang::Zh;
+        c.bar.hide = Hide::Covered;
+        c.home.focus_minutes = 45;
+        c.feeds.clipboard = false;
+        c.ai.accounts.insert("claude".into(), Seat::Hidden);
         assert!(!Config::parse("[bar]\nall_screens = false").bar.all_screens);
         assert_eq!(Config::parse(&toml::to_string_pretty(&c).unwrap()), c);
     }
 
     #[test]
     fn one_bad_value_costs_one_value() {
-        let c = Config::parse("[look]\ntint = \"lots\"\nglass = \"solid\"\n[general]\nname = \"Ola\"\nsize = \"gigantic\"\n[bar]\norder = [\"cpu\", \"cpu\"]\n");
-        assert_eq!((c.look.glass, c.look.tint, c.general.name.as_str(), c.general.size), (Glass::Solid, 0.62, "Ola", Size::Normal));
+        let c = Config::parse("[look]\ntint = \"lots\"\nglass = \"solid\"\n[general]\nclock = \"h24\"\nsize = \"gigantic\"\n[bar]\norder = [\"cpu\", \"cpu\"]\n");
+        assert_eq!((c.look.glass, c.look.tint, c.general.clock, c.general.size), (Glass::Solid, 0.62, Clock::H24, Size::Normal));
         assert_eq!(Config::parse("not toml ["), Config::default());
     }
     #[test]
@@ -374,6 +346,64 @@ mod tests {
         let c = Config::parse("[bar]\nisland = false\norder = [\"status\"]\nmagnify = false\n[general]\nreplace_taskbar = false\n");
         assert!(c.bar.all_screens);
         assert_eq!(c, Config::default());
+    }
+    #[test]
+    fn legacy_pruned_keys_parse_cleanly() {
+        let toml = r#"
+[general]
+language = "zh"
+name = "Ola"
+clock = "h12"
+week_starts_monday = false
+
+[bar]
+all_screens = false
+hide = "always"
+pins = ["a", "b"]
+start_pins = ["c"]
+[bar.icons]
+app = "C:\\x.png"
+
+[weather]
+units = "fahrenheit"
+[weather.town]
+name = "Warsaw"
+region = "PL"
+lat = 52.2
+lon = 21.0
+
+[home]
+media = false
+timer = false
+stash = false
+todo = false
+notifications = false
+calendar = false
+focus_minutes = 40
+
+[search]
+engine = "brave"
+files = false
+recent = false
+all_apps = false
+
+[feeds]
+github = "octocat"
+calendars = ["https://example.com/a.ics"]
+clipboard = false
+
+[ai.accounts]
+x = "bar"
+y = "hidden"
+"#;
+        let c = Config::parse(toml);
+        assert_eq!((c.general.language, c.general.clock), (Lang::Zh, Clock::H12));
+        assert_eq!((c.bar.all_screens, c.bar.hide), (false, Hide::Always));
+        assert_eq!((c.home.media, c.home.stash, c.home.focus_minutes), (false, false, 40));
+        assert_eq!((c.search.engine, c.search.files), (Engine::Brave, false));
+        assert!(!c.feeds.clipboard);
+        assert_eq!(c.ai.accounts.get("x"), Some(&Seat::Panel));
+        assert_eq!(c.ai.accounts.get("y"), Some(&Seat::Hidden));
     }
     #[test]
     fn limits_count_down_unless_told_otherwise() {

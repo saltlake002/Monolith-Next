@@ -49,7 +49,7 @@ pub fn now() -> i64 {
 }
 const EPOCH: i64 = 11_644_473_600;
 /// Seconds of local time for a moment in UTC, daylight saving included.
-pub fn to_local(utc: i64) -> i64 {
+fn to_local(utc: i64) -> i64 {
     unsafe {
         let t = ((utc + EPOCH) * 10_000_000) as u64;
         let ft = FILETIME { dwLowDateTime: t as u32, dwHighDateTime: (t >> 32) as u32 };
@@ -64,7 +64,7 @@ pub fn local_now() -> i64 {
     to_local(now())
 }
 
-pub fn reg_u32(root: HKEY, path: &str, name: &str) -> Option<u32> {
+fn reg_u32(root: HKEY, path: &str, name: &str) -> Option<u32> {
     let (mut v, mut n) = (0u32, 4u32);
     unsafe { RegGetValueW(root, &HSTRING::from(path), &HSTRING::from(name), RRF_RT_REG_DWORD, None, Some(&mut v as *mut _ as _), Some(&mut n)) }.is_ok().then_some(v)
 }
@@ -80,7 +80,7 @@ pub fn reg_bytes(root: HKEY, path: &str, name: &str) -> Option<Vec<u8>> {
     }
 }
 /// The names of the keys under a key.
-pub fn reg_keys(root: HKEY, path: &str) -> Vec<String> {
+pub(crate) fn reg_keys(root: HKEY, path: &str) -> Vec<String> {
     let mut out = vec![];
     unsafe {
         let mut k = HKEY::default();
@@ -218,10 +218,6 @@ pub fn cursor() -> (i32, i32) {
     }
     (p.x, p.y)
 }
-/// Whether a key was pressed since this was last asked, whoever has the keyboard.
-pub fn pressed(k: VIRTUAL_KEY) -> bool {
-    unsafe { GetAsyncKeyState(k.0 as i32) != 0 }
-}
 pub fn monitor_at(x: i32, y: i32) -> isize {
     unsafe { MonitorFromPoint(POINT { x, y }, MONITOR_DEFAULTTONEAREST).0 as isize }
 }
@@ -238,7 +234,7 @@ pub fn run(target: &str, args: &str, admin: bool) -> bool {
     }
 }
 /// Open a file with the program that changes such files.
-pub fn edit(path: &str) -> bool {
+pub(crate) fn edit(path: &str) -> bool {
     unsafe { ShellExecuteW(None, w!("edit"), &HSTRING::from(path), None, None, SW_SHOWNORMAL).0 as isize > 32 }
 }
 /// Show a file selected in its folder.
@@ -273,35 +269,8 @@ pub fn process_path(pid: u32) -> Option<String> {
         Some(String::from_utf16_lossy(&b[..n as usize]))
     }
 }
-/// SHA-256 in small hexadecimal letters; empty if Windows cannot say.
-pub fn sha256(b: &[u8]) -> String {
-    use windows::Win32::Security::Cryptography::*;
-    let mut sum = [0u8; 32];
-    let ok = unsafe { BCryptHash(BCRYPT_SHA256_ALG_HANDLE, None, b, &mut sum) }.is_ok();
-    sum.iter().filter(|_| ok).map(|b| format!("{b:02x}")).collect()
-}
 pub fn file_stem(path: &str) -> String {
     std::path::Path::new(path).file_stem().map(|s| s.to_string_lossy().into_owned()).unwrap_or_default()
-}
-
-/// Seconds since the last key press or mouse move.
-pub fn idle_seconds() -> u32 {
-    unsafe {
-        let mut i = LASTINPUTINFO { cbSize: size_of::<LASTINPUTINFO>() as u32, dwTime: 0 };
-        let _ = GetLastInputInfo(&mut i);
-        windows::Win32::System::SystemInformation::GetTickCount().wrapping_sub(i.dwTime) / 1000
-    }
-}
-
-pub fn user_name() -> String {
-    use windows::Win32::Security::Authentication::Identity::*;
-    unsafe {
-        let (mut b, mut n) = ([0u16; 256], 256u32);
-        if GetUserNameExW(NameDisplay, Some(PWSTR(b.as_mut_ptr())), &mut n) && n > 0 {
-            return text(&b);
-        }
-    }
-    std::env::var("USERNAME").unwrap_or_default()
 }
 
 pub mod session {
@@ -360,13 +329,5 @@ pub fn give_back() {
     let how = HEAP_OPTIMIZE_RESOURCES_INFORMATION { Version: HEAP_OPTIMIZE_RESOURCES_CURRENT_VERSION, Flags: 0 };
     unsafe {
         let _ = HeapSetInformation(None, HeapOptimizeResources, Some(&how as *const _ as _), size_of_val(&how));
-    }
-}
-
-#[cfg(test)]
-mod tests {
-    #[test]
-    fn sums() {
-        assert_eq!(super::sha256(b"abc"), "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad");
     }
 }

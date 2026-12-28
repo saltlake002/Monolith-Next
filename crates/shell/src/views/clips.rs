@@ -3,7 +3,7 @@
 
 mod preview;
 
-use super::home::ago;
+use super::bar::ago;
 use crate::icons::BIG;
 use crate::state::*;
 use crate::ui::*;
@@ -34,6 +34,10 @@ pub fn draw(ui: &mut Ui) {
     let (st, c) = (ui.st, ui.c);
     let mut a = ui.p.area().inset(PAD, PAD);
     let mut top = a.cut_top(TOP);
+    if st.stash.items.iter().any(|i| !i.pinned) {
+        ui.icon_button(top.cut_right(36.0).center(34.0, 34.0), g::DELETE, tr("Clear everything"), Act::StashClear).tip = Some(tr("Clear everything").into());
+        top.cut_right(6.0);
+    }
     let sorts: Vec<_> = Sort::ALL.iter().map(|s| (sort_name(*s).to_string(), *s == st.sort, Act::Sort(*s))).collect();
     let w: f32 = sorts.iter().map(|s| ui.p.measure(&s.0, 12.5, 600) + 26.0).fold(0.0, f32::max) * sorts.len() as f32;
     ui.segments(top.cut_right(w.min(top.w * 0.55)), &sorts);

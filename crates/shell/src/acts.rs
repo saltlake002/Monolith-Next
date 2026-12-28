@@ -1,16 +1,13 @@
 //! Doing what was asked for.
 use crate::app::{App, Tick};
-use crate::jobs;
 use crate::overlay::{grows_from, Slot};
 use crate::state::*;
 use crate::views::topic;
 use smooth_core::edit::TextBox;
 use smooth_core::i18n::tr;
-use smooth_core::removal::Remove;
 use smooth_core::stash::StashKind;
-use smooth_core::store::{OwnEvent, Todo};
-use smooth_core::{quickadd, Rect};
-use smooth_platform::{apps, audio, clipboard, media, net, notify, power, taskbar, util, wallpaper, wins};
+use smooth_core::Rect;
+use smooth_platform::{apps, audio, clipboard, media, notify, util, wins};
 use std::time::{Duration, Instant};
 
 /// Where an action was started.
@@ -46,10 +43,7 @@ impl App {
             }
             // It must not take the keyboard from whatever the screenshot is for.
             Act::Open(What::Shot) => self.open_soft(What::Shot, at.monitor, at.from),
-            Act::Open(w) => {
-                let from = matches!(w, What::Windows(_)).then_some(at.from);
-                self.open(w, Some(at.monitor), from)
-            }
+            Act::Open(w) => self.open(w, Some(at.monitor), None),
             Act::Toggle(w) => {
                 if self.is_open(&w, at.monitor) && !self.soft {
                     self.close(true)
@@ -59,69 +53,11 @@ impl App {
             }
             Act::Close => self.close(true),
 
-            Act::App(id) => self.app(&id, at.monitor),
-            Act::Windows(id) => self.open(What::Windows(id), Some(at.monitor), Some(at.from)),
             Act::Launch(id) => self.launch(id, false),
             Act::Admin(id) => self.launch(id, true),
-            Act::NewWindow(id) => self.launch(id, false),
-            Act::Pin(id) => {
-                let mut v = self.st.pins().to_vec();
-                if !v.contains(&id) {
-                    v.push(id);
-                }
-                self.set(|c| c.bar.pins = Some(v));
-            }
-            Act::Unpin(id) => {
-                let mut v = self.st.pins().to_vec();
-                v.retain(|p| *p != id);
-                self.set(|c| c.bar.pins = Some(v));
-            }
-            Act::StartPin(id, on) => {
-                let mut v = crate::views::start::pinned(&self.st);
-                v.retain(|p| *p != id);
-                if on {
-                    v.push(id);
-                }
-                self.set(|c| c.bar.start_pins = Some(v));
-            }
-            Act::Uninstall(id) => {
-                self.expect();
-                self.close(false);
-                if let Some(a) = self.st.app(&id).cloned() {
-                    if matches!(a.remove, Remove::Package(_)) {
-                        self.say(&tr("Uninstalling {}").replace("{}", &a.name), "");
-                    }
-                    jobs::uninstall(&self.link, a);
-                }
-            }
-            Act::ChooseIcon(id) => {
-                self.close(false);
-                jobs::choose_icon(&self.link, id);
-            }
-            Act::ResetIcon(id) => self.set(|c| {
-                c.bar.icons.remove(&id);
-            }),
-            Act::CloseApp(id) => {
-                for h in self.windows_of(&id, at.monitor) {
-                    wins::close(h);
-                }
-            }
-            Act::EndTask(id) => {
-                let mut pids: Vec<u32> = self.st.wins.iter().filter(|w| self.st.owner.get(&w.hwnd) == Some(&id)).map(|w| w.pid).collect();
-                pids.sort_unstable();
-                pids.dedup();
-                let failed = pids.into_iter().filter(|p| !wins::end_task(*p)).count();
-                if failed > 0 {
-                    self.say(tr("Windows did not allow it"), &self.st.app_name(&id));
-                }
-            }
             Act::Window(h) => {
                 self.close(false);
                 wins::activate(h);
-            }
-            Act::CloseWindow(h) => {
-                wins::close(h);
-                self.after(Tick::Windows, 200);
             }
 
             Act::Media(c) => {
@@ -154,11 +90,6 @@ impl App {
                 self.dirty |= topic::TIMER;
             }
 
-            Act::Tab(t) => {
-                self.set_field(None);
-                self.st.tab = t;
-                self.dirty |= topic::VIEW;
-            }
             Act::Paste(id) => self.paste(id),
             Act::Capture => self.request_capture(),
             Act::DismissCapture => self.drop_shot(),
@@ -180,18 +111,6 @@ impl App {
                 let gone = self.st.stash.clear();
                 self.forget_pictures(gone);
             }
-            Act::TodoDone(i) => {
-                if let Some(t) = self.st.todos.get_mut(i) {
-                    t.done ^= true;
-                }
-                self.todos_changed();
-            }
-            Act::TodoDelete(i) => {
-                if i < self.st.todos.len() {
-                    self.st.todos.remove(i);
-                }
-                self.todos_changed();
-            }
             Act::Agent(id) => {
                 if self.st.toast.as_ref().is_some_and(|t| t.to == To::Thread(id.clone())) {
                     self.st.toast = None;
@@ -211,12 +130,6 @@ impl App {
                 }
             }
             Act::NoteDismiss(id) => self.dismiss(id),
-            Act::NotesClear => {
-                let _ = self.to.notes.send(notify::Cmd::Clear);
-                self.st.notes.clear();
-                self.st.toast = None;
-                self.dirty |= topic::NOTES;
-            }
             Act::CopyCode => {
                 if let Some(c) = self.st.code.clone() {
                     if self.copy(&c.digits) {
@@ -226,22 +139,7 @@ impl App {
                 }
             }
 
-            Act::Day(d) => {
-                self.st.day = d;
-                self.dirty |= topic::VIEW;
-            }
-            Act::Month => {
-                self.st.month ^= true;
-                self.dirty |= topic::VIEW;
-            }
-            Act::EventDelete(i) => {
-                if i < self.st.own.len() {
-                    self.st.own.remove(i);
-                }
-                self.events_changed();
-            }
             Act::Field(f) => self.set_field(Some(f)),
-            Act::Submit(f) => self.submit(f),
             Act::Result(i) => {
                 if let Some(h) = self.st.results.get(i).cloned() {
                     self.act(h.act, at);
@@ -260,71 +158,12 @@ impl App {
                 }
             }
 
-            Act::Wifi(on) => {
-                self.st.net.wifi = Some(on);
-                let _ = self.to.net.send(net::Cmd::WifiPower(on));
-                self.dirty |= topic::NET;
-            }
-            Act::Bluetooth(on) => {
-                self.st.net.bluetooth = Some(on);
-                let _ = self.to.net.send(net::Cmd::BluetoothPower(on));
-                self.dirty |= topic::NET;
-            }
-            Act::Connect(ssid, ask) => {
-                if ask {
-                    self.st.drafts.insert(Field::WifiPassword, TextBox::default());
-                    self.st.wifi_ask = Some(ssid);
-                    self.set_field(Some(Field::WifiPassword));
-                    self.dirty |= topic::VIEW;
-                } else {
-                    self.st.wifi_ask = None;
-                    let _ = self.to.net.send(net::Cmd::Connect(ssid, None));
-                }
-            }
-            Act::Disconnect => {
-                let _ = self.to.net.send(net::Cmd::Disconnect);
-            }
-            Act::Output(id) => {
-                self.st.sound.device.clone_from(&id);
-                let _ = self.to.audio.send(audio::Cmd::Device(id));
-                self.dirty |= topic::SOUND;
-            }
-            Act::Mixer => {
-                self.st.mixer ^= true;
-                let _ = self.to.audio.send(audio::Cmd::Watch(self.st.mixer));
-                self.dirty |= topic::SOUND;
-            }
             Act::Mute => {
                 self.st.sound.muted ^= true;
                 let _ = self.to.audio.send(audio::Cmd::ToggleMute);
                 self.dirty |= topic::SOUND;
             }
-            Act::MuteApp(exe, on) => {
-                for s in self.st.sound.sessions.iter_mut().filter(|s| s.exe == exe) {
-                    s.muted = on;
-                }
-                let _ = self.to.audio.send(audio::Cmd::SessionMute(exe, on));
-                self.dirty |= topic::SOUND;
-            }
-            Act::Mode(m) => {
-                power::set_mode(m);
-                self.st.mode = power::mode();
-                self.dirty |= topic::POWER;
-            }
-            Act::Plan(id) => {
-                power::set_plan(id);
-                self.st.plans = power::plans();
-                self.st.mode = power::mode();
-                self.dirty |= topic::POWER;
-            }
 
-            Act::Wallpaper(p) => util::thread("set wallpaper", move || {
-                wallpaper::set(&p);
-            }),
-            Act::ScreenDay(d) => {
-                self.st.screen_day = d.clamp(-59, 0);
-                self.dirty |= topic::VIEW | topic::SCREEN;
-            }
             Act::Url(u) => {
                 self.expect();
                 self.close(false);
@@ -347,11 +186,6 @@ impl App {
                     self.close(true);
                     self.say(tr("Copied"), &t);
                 }
-            }
-            Act::Town(t) => {
-                self.st.drafts.insert(Field::Town, TextBox::default());
-                self.set_field(None);
-                self.set(|c| c.weather.town = Some(t));
             }
             Act::Set(f) => self.set(|c| f(c)),
             Act::Autostart(on) => {
@@ -388,48 +222,9 @@ impl App {
                 }
             }
             Act::Quit => self.quit(),
-            Act::RestartExplorer => util::thread("explorer", || {
-                let mut pids: Vec<u32> = taskbar::explorer_bars().into_iter().map(wins::pid).collect();
-                pids.dedup();
-                for p in pids {
-                    wins::end(p);
-                }
-                // Windows usually starts it again by itself.
-                std::thread::sleep(Duration::from_secs(3));
-                if taskbar::explorer_bars().is_empty() {
-                    util::run("explorer.exe", "", false);
-                }
-            }),
         }
     }
 
-    fn windows_of(&self, id: &str, monitor: isize) -> Vec<isize> {
-        self.st.windows_on(id, monitor).iter().map(|w| w.hwnd).collect()
-    }
-    /// A click on an app: start it, bring it forward, put it away, or go to its next window.
-    fn app(&mut self, id: &str, monitor: isize) {
-        let w = self.windows_of(id, monitor);
-        let front = w.iter().position(|h| *h == self.st.active);
-        let away = front.is_some_and(|i| self.st.wins.iter().any(|x| x.hwnd == w[i] && x.minimized));
-        let Some(first) = w.first().copied() else {
-            return self.launch(id.to_string(), false);
-        };
-        match front.filter(|_| !away) {
-            Some(i) if w.len() == 1 => {
-                self.close(false);
-                wins::minimize(w[i]);
-            }
-            Some(_) => {
-                self.close(false);
-                // The one at the very back comes next, so clicking again goes through all of them.
-                wins::activate(*w.last().unwrap());
-            }
-            None => {
-                self.close(false);
-                wins::activate(first);
-            }
-        }
-    }
     /// A click on something an app said: bring it forward. Unlike a click on its icon, this never puts it away.
     fn show(&mut self, id: &str) {
         // On whatever screen it is.
@@ -472,16 +267,6 @@ impl App {
         }
         clipboard::write(self.link_host(), &clipboard::Clip::Text(t.into()))
     }
-    fn todos_changed(&mut self) {
-        self.unsaved.todos = true;
-        self.after(Tick::Save, 500);
-        self.dirty |= topic::LISTS;
-    }
-    fn events_changed(&mut self) {
-        self.unsaved.own = true;
-        self.after(Tick::Save, 500);
-        self.dirty |= topic::AGENDA;
-    }
 
     /// Enter in a field, or the button next to it.
     pub fn submit(&mut self, f: Field) {
@@ -492,62 +277,6 @@ impl App {
         };
         match f {
             Field::Search | Field::Clips => {}
-            Field::Todo | Field::Agenda => {
-                let today = self.st.today();
-                let Some(e) = quickadd::parse(&text, today) else { return };
-                // On another day's page a day has to be named only to mean a different one.
-                let day = if f == Field::Agenda && e.day == today { self.st.day } else { e.day };
-                match (f, e.minutes) {
-                    (Field::Todo, None) => {
-                        self.st.todos.push(Todo { text: e.title, done: false, day });
-                        self.todos_changed();
-                    }
-                    (_, m) => {
-                        self.st.own.push(OwnEvent { title: e.title, start: day.at(m.unwrap_or(0)) });
-                        self.events_changed();
-                        if f == Field::Todo {
-                            self.st.day = day;
-                        }
-                    }
-                }
-                clear(self);
-            }
-            Field::Timer => {
-                if let Some(s) = quickadd::duration(&text) {
-                    clear(self);
-                    self.set_field(None);
-                    self.timer(s, false);
-                }
-            }
-            Field::WifiPassword => {
-                if let Some(ssid) = self.st.wifi_ask.take() {
-                    let _ = self.to.net.send(net::Cmd::Connect(ssid, Some(self.st.draft(f).to_string())));
-                }
-                clear(self);
-                self.set_field(None);
-                self.dirty |= topic::VIEW;
-            }
-            Field::Town => {
-                if let Some(t) = self.st.towns.first().cloned() {
-                    clear(self);
-                    self.set_field(None);
-                    self.set(|c| c.weather.town = Some(t));
-                }
-            }
-            Field::Calendar => {
-                let url = text.replacen("webcal://", "https://", 1);
-                if url.starts_with("http://") {
-                    self.say(tr("Only addresses that start with https:// work"), "");
-                } else if url.starts_with("https://") {
-                    clear(self);
-                    self.set_field(None);
-                    self.set(|c| {
-                        if !c.feeds.calendars.contains(&url) {
-                            c.feeds.calendars.push(url)
-                        }
-                    });
-                }
-            }
             Field::Limits => {
                 // Explorer copies paths in quotes.
                 let from = text.trim().trim_matches('"').to_string();
@@ -565,22 +294,15 @@ impl App {
                     self.say(tr("There is no such file"), &from);
                 }
             }
-            Field::Name | Field::Font | Field::Github => self.set_field(None),
+            Field::Font => self.set_field(None),
         }
     }
     /// Fields that hold a setting take effect when they are left.
     pub fn commit_field(&mut self) {
         let Some(f) = self.st.field else { return };
         let t = self.st.draft(f).trim().to_string();
-        match f {
-            Field::Name => self.set(|c| c.general.name = t),
-            Field::Font => self.set(|c| c.look.font = t),
-            Field::Github => {
-                // A pasted address of the profile is fine too.
-                let name = t.trim_end_matches('/').rsplit(['/', '@']).next().unwrap_or("").to_string();
-                self.set(|c| c.feeds.github = name)
-            }
-            _ => {}
+        if f == Field::Font {
+            self.set(|c| c.look.font = t);
         }
     }
 
@@ -597,13 +319,5 @@ impl App {
         } else {
             self.cursor_tip(hex, x, y);
         }
-    }
-
-    /// To-dos ticked off before today have done their duty.
-    pub fn tidy(&mut self) {
-        let today = self.st.today();
-        self.st.todos.retain(|t| !(t.done && t.day < today));
-        let old = self.st.now - 90 * 86400;
-        self.st.own.retain(|e| e.start > old);
     }
 }
