@@ -596,3 +596,7 @@ Control center = 控制中心
 Click the island = 点击灵动岛
 Windows keeps its taskbar and shortcuts = 保留 Windows 任务栏与原生快捷键
 Rest at the top centre to preview controls. Move away to close. = 鼠标在屏幕顶部中央停留可展开控制中心，移开后自动收起。
+Default shortcut = 默认快捷键
+Fallback while Alt + X is in use = Alt + X 被占用，暂用备用键
+Shortcut unavailable. Use Open or Quick settings. = 快捷键不可用，可点“打开”或从快捷设置截图
+Before selecting, press Tab to include other screens. Press Ctrl + X or F3 to pin, or Enter to copy. = 框选前按 Tab 加入其他屏幕。框选后按 Ctrl + X 或 F3 贴图，按 Enter 复制。

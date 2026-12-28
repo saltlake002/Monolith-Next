@@ -153,3 +153,21 @@ fn run(trial: bool, desktop_only: bool, display: bool) {
         }
     }
 }
+
+/// Each offscreen test runs on a thread that needs its own dispatcher queue.
+#[cfg(test)]
+fn test_gfx() -> windows::core::Result<std::rc::Rc<smooth_compose::Gfx>> {
+    use windows::Win32::System::WinRT::{CreateDispatcherQueueController, DispatcherQueueOptions, DQTAT_COM_NONE, DQTYPE_THREAD_CURRENT};
+    thread_local! {
+        static QUEUE: std::cell::OnceCell<()> = const { std::cell::OnceCell::new() };
+    }
+    QUEUE.with(|queue| {
+        queue.get_or_init(|| unsafe {
+            let opts = DispatcherQueueOptions { dwSize: size_of::<DispatcherQueueOptions>() as u32, threadType: DQTYPE_THREAD_CURRENT, apartmentType: DQTAT_COM_NONE };
+            if let Ok(c) = CreateDispatcherQueueController(opts) {
+                let _ = std::mem::ManuallyDrop::new(c);
+            }
+        });
+    });
+    smooth_compose::Gfx::new()
+}

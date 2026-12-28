@@ -213,8 +213,8 @@ fn rows(l: &mut List, p: Page) {
             );
             l.note(tr("Rest at the top centre to preview controls. Move away to close."));
             l.button(tr("Control center"), if st.control_key { "Ctrl + Alt + Space" } else { tr("Click the island") }, tr("Open"), Act::Open(What::Control));
-            l.button(tr("Screenshot"), st.capture_key.unwrap_or("快捷键不可用"), tr("Open"), Act::Capture);
-            l.note("截图时按 Tab 跨屏，框选后按 Ctrl + X 或 F3 贴图，Enter 复制。");
+            l.button(tr("Screenshot"), &capture_status(st.capture_key), tr("Open"), Act::Capture);
+            l.note(tr("Before selecting, press Tab to include other screens. Press Ctrl + X or F3 to pin, or Enter to copy."));
             l.section(tr("Windows keeps its taskbar and shortcuts"));
         }
         Page::Home => {
@@ -398,7 +398,49 @@ fn accent(l: &mut List) {
     }
 }
 
+fn capture_status(key: Option<&str>) -> String {
+    match key {
+        Some("Alt + X") => format!("Alt + X · {}", tr("Default shortcut")),
+        Some(key) => format!("{key} · {}", tr("Fallback while Alt + X is in use")),
+        None => tr("Shortcut unavailable. Use Open or Quick settings.").into(),
+    }
+}
+
 fn short_url(u: &str) -> String {
     let host = u.split("//").nth(1).unwrap_or(u).split('/').next().unwrap_or(u);
     format!("{host}/…")
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn screenshot_button_and_status_fit_the_island_page() -> windows::core::Result<()> {
+        let gfx = crate::test_gfx()?;
+        let ctx = Ctx { apps: 10, monitor: 1, w: 1920., h: 1080. };
+        let look = smooth_platform::util::SystemLook { dark: true, transparency: true, animations: true, h24: true, locale: smooth_core::i18n::Locale::En, accent: None };
+        let mut st = State::new(Default::default(), look);
+        for key in [None, Some("Alt + X"), Some("Ctrl + Alt + X")] {
+            st.capture_key = key;
+            let mut bounds = None;
+            gfx.offscreen(W as u32, H as u32, 1., |p| {
+                let mut ui = Ui::new(p, &st, ctx);
+                draw(&mut ui, Page::Bar);
+                bounds = ui.out.body;
+            })?;
+            let (area, height) = bounds.unwrap();
+            gfx.offscreen(area.w as u32, height.ceil() as u32, 1., |p| {
+                let mut ui = Ui::new(p, &st, ctx);
+                body(&mut ui, Page::Bar);
+                let button = ui.out.spots.iter().find(|s| matches!(s.act, Act::Capture)).unwrap();
+                let status = capture_status(key);
+                assert!(!status.is_empty() && key.is_none_or(|k| status.starts_with(k)));
+                assert!(button.detail.contains(key.unwrap_or_default()));
+                assert!(button.r.bottom() <= height);
+                assert!(ui.p.measure(&status, 12., 400) <= button.r.x - ROW_PAD - 14.);
+            })?;
+        }
+        Ok(())
+    }
 }

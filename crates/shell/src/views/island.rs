@@ -539,28 +539,13 @@ pub fn draw(ui: &mut Ui) {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::test_gfx;
     use smooth_compose::Gfx;
     use smooth_core::agents::{Agent, Phase};
     use smooth_core::i18n::{set_locale, Locale};
     use smooth_core::ics::Event;
     use smooth_core::stash::{Picture, StashKind};
     use std::time::{Duration, Instant};
-    use windows::Win32::System::WinRT::{CreateDispatcherQueueController, DispatcherQueueOptions, DQTAT_COM_NONE, DQTYPE_THREAD_CURRENT};
-
-    fn test_gfx() -> windows::core::Result<std::rc::Rc<Gfx>> {
-        thread_local! {
-            static DQ: std::cell::OnceCell<()> = const { std::cell::OnceCell::new() };
-        }
-        DQ.with(|cell| {
-            cell.get_or_init(|| unsafe {
-                let opts = DispatcherQueueOptions { dwSize: std::mem::size_of::<DispatcherQueueOptions>() as u32, threadType: DQTYPE_THREAD_CURRENT, apartmentType: DQTAT_COM_NONE };
-                if let Ok(c) = CreateDispatcherQueueController(opts) {
-                    let _ = std::mem::ManuallyDrop::new(c);
-                }
-            });
-        });
-        Gfx::new()
-    }
 
     fn mock_display() -> monolith_bridge::DisplayState {
         monolith_bridge::DisplayState {

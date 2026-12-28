@@ -85,13 +85,32 @@ fn wide(ui: &mut Ui, r: Rect, glyph: char, title: &str, sub: &str, on: bool, act
     ui.text(sub, rect(a.x, a.cy() + 1.0, a.w, 16.0), 11.5, 400, c.dim);
 }
 
+fn fit_shortcut(sub: &str, max_w: f32, mut measure: impl FnMut(&str) -> f32) -> Option<std::borrow::Cow<'_, str>> {
+    if measure(sub) <= max_w {
+        return Some(sub.into());
+    }
+    let compact = sub.replace(" + ", "+");
+    (compact != sub && measure(&compact) <= max_w).then(|| compact.into())
+}
+
 fn small(ui: &mut Ui, r: Rect, glyph: char, label: &str, on: Option<bool>, act: Act) {
+    let sub = if matches!(act, Act::Capture) { ui.st.capture_key } else { None };
     let c = ui.c;
     let lit = on == Some(true);
     ui.p.fill(r, 15.0, if lit { c.accent } else { c.card });
-    ui.p.icon(glyph, rect(r.x, r.y + 9.0, r.w, 24.0), 17.0, if lit { c.on_accent } else { c.text });
-    ui.center(label, rect(r.x + 3.0, r.bottom() - 25.0, r.w - 6.0, 16.0), 10.8, 400, if lit { c.on_accent } else { c.dim });
+    if let Some(key) = sub.and_then(|s| fit_shortcut(s, r.w - 6.0, |t| ui.p.measure(t, 9.5, 400))) {
+        ui.p.icon(glyph, rect(r.x, r.y + 6.0, r.w, 20.0), 15.5, if lit { c.on_accent } else { c.text });
+        ui.center(label, rect(r.x + 3.0, r.y + 29.0, r.w - 6.0, 15.0), 10.8, 400, if lit { c.on_accent } else { c.dim });
+        ui.center(&key, rect(r.x + 3.0, r.y + 45.0, r.w - 6.0, 14.0), 9.5, 400, if lit { c.on_accent.alpha(0.8) } else { c.faint });
+    } else {
+        ui.p.icon(glyph, rect(r.x, r.y + 9.0, r.w, 24.0), 17.0, if lit { c.on_accent } else { c.text });
+        ui.center(label, rect(r.x + 3.0, r.bottom() - 25.0, r.w - 6.0, 16.0), 10.8, 400, if lit { c.on_accent } else { c.dim });
+    }
     let s = ui.spot(r, label, 15.0, act);
+    if let Some(sub) = sub {
+        s.detail = sub.into();
+        s.tip = Some(format!("{label} ({sub})"));
+    }
     if let Some(v) = on {
         s.role = Role::Toggle(v);
     }
@@ -201,7 +220,7 @@ fn shortcuts(ui: &mut Ui, mut a: Rect) {
             let dark = c.dark;
             Act::Set(Rc::new(move |c| c.look.theme = if dark { smooth_core::config::Theme::Light } else { smooth_core::config::Theme::Dark }))
         }),
-        (g::PICTURE, tr("Screenshot"), None, Act::Url("ms-screenclip:".into())),
+        (g::PICTURE, tr("Screenshot"), None, Act::Capture),
         (g::PICKER, tr("Colour picker"), None, Act::ColorPicker),
         (g::NIGHT, tr("Night light"), None, Act::Url("ms-settings:nightlight".into())),
         (g::CAST, tr("Cast"), None, Act::Url("ms-settings-connectabledevices:devicediscovery".into())),
@@ -414,5 +433,41 @@ mod tests {
         st.sound.sessions = vec![smooth_platform::audio::Session { exe: String::new(), volume: 0.5, muted: false, playing: true }; 10];
         assert_eq!(size(&st, ctx, Quick::Main), closed);
         assert_eq!(session_height(&st), 560.0);
+    }
+
+    #[test]
+    fn capture_tile_keeps_its_target_and_hit_box_with_or_without_a_shortcut() -> windows::core::Result<()> {
+        let gfx = crate::test_gfx()?;
+        let ctx = Ctx { apps: 10, monitor: 1, w: 1920., h: 1080. };
+        let look = smooth_platform::util::SystemLook { dark: true, transparency: true, animations: true, h24: true, locale: smooth_core::i18n::Locale::En, accent: None };
+        let mut st = State::new(Default::default(), look);
+        let mut hit_box = None;
+        for scale in [1., 1.5, 2.] {
+            for key in [None, Some("Alt + X"), Some("Ctrl + Alt + X")] {
+                st.capture_key = key;
+                let (w, h) = size(&st, ctx, Quick::Main);
+                gfx.offscreen((w * scale) as u32, (h * scale) as u32, scale, |p| {
+                    let mut ui = Ui::new(p, &st, ctx);
+                    draw(&mut ui, Quick::Main);
+                    let mut tiles = ui.out.spots.iter().filter(|s| matches!(s.act, Act::Capture));
+                    let tile = tiles.next().unwrap();
+                    assert!(tiles.next().is_none());
+                    assert_eq!(tile.r, *hit_box.get_or_insert(tile.r));
+                    assert_eq!(tile.detail, key.unwrap_or_default());
+                    if let Some(key) = key {
+                        assert!(tile.tip.as_deref().unwrap().contains(key));
+                        assert!(fit_shortcut(key, tile.r.w - 6., |s| ui.p.measure(s, 9.5, 400)).is_some());
+                    }
+                })?;
+            }
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn shortcut_sub_fits_within_fixed_tile_width() {
+        assert_eq!(fit_shortcut("Alt + X", 76.0, |s| s.len() as f32 * 5.0).as_deref(), Some("Alt + X"));
+        assert_eq!(fit_shortcut("Ctrl + Alt + X", 76.0, |s| s.len() as f32 * 6.0).as_deref(), Some("Ctrl+Alt+X"));
+        assert_eq!(fit_shortcut("Ctrl + Alt + X", 40.0, |s| s.len() as f32 * 6.0), None);
     }
 }
