@@ -1,6 +1,7 @@
 //! What was copied: keeping it, choosing from it, putting it where the user was writing, and offering
 //! a screenshot in the pill.
 use crate::app::{file, App, Tick};
+use crate::capture::CommittedImage;
 use crate::icons::BIG;
 use crate::jobs::Copied;
 use crate::overlay::Slot;
@@ -19,6 +20,7 @@ use smooth_core::stash::{is_shot, Picture, Sort, StashKind};
 use smooth_platform::image::Pixels;
 use smooth_platform::{apps, clipboard, keys, util, wins};
 use std::rc::Rc;
+use std::sync::Arc;
 use std::time::{Duration, Instant};
 use windows::Win32::UI::Input::KeyboardAndMouse::*;
 
@@ -113,7 +115,7 @@ impl App {
                 }
             }
         }
-        if self.st.shot.is_some_and(|s| self.st.stash.get(s.id).is_none()) {
+        if self.st.shot.is_some_and(|s| s.id != 0 && self.st.stash.get(s.id).is_none()) {
             self.drop_shot();
         }
         if self.panel() == Some(&What::Clips) {
@@ -294,6 +296,40 @@ impl App {
 
     // A screenshot on offer.
 
+    pub fn native_shot(&mut self, image: Arc<CommittedImage>) {
+        if self.st.cfg.feeds.clipboard {
+            let tx = self.to.clips.get_or_insert_with(|| crate::jobs::clips(&self.link));
+            if !tx.archive(&image) {
+                self.say("截图已复制", "历史队列繁忙，此次未保存");
+            }
+        }
+        if !self.st.cfg.alerts.shots || self.game {
+            return;
+        }
+        let p = image.pixels();
+        let k = (crate::jobs::BIG as f32 / p.w.max(p.h) as f32).min(1.);
+        let p = p.shrink((p.w as f32 * k) as u32, (p.h as f32 * k) as u32);
+        let b = Bitmap::new(p.w, p.h, p.bgra);
+        self.st.native = Some((image, b.clone()));
+        self.show_shot(0, b, Instant::now());
+    }
+    pub fn archived(&mut self, image: std::sync::Weak<CommittedImage>, c: Copied) {
+        if !self.st.cfg.feeds.clipboard {
+            return;
+        }
+        self.keep_as(c.kind, c.picture);
+        let Some((current, b)) = &self.st.native else { return };
+        if !image.ptr_eq(&Arc::downgrade(current)) {
+            return;
+        }
+        let Some(item) = self.st.stash.items.first() else { return };
+        let Some(path) = item.face() else { return };
+        if let Some(s) = self.st.shot.as_mut().filter(|s| s.id == 0) {
+            self.st.icons.borrow_mut().insert(format!("{BIG}{path}"), Some(b.clone()));
+            s.id = item.id;
+            self.dirty |= topic::PILL | topic::LISTS;
+        }
+    }
     fn offer(&mut self, id: u64, p: Pixels) {
         if !self.st.cfg.alerts.shots || self.game {
             return;
@@ -303,9 +339,13 @@ impl App {
         if !self.shots.accept(id, now) {
             return;
         }
-        self.stop_flight();
+        self.st.native = None;
         let b = Bitmap::new(p.w, p.h, p.bgra);
         self.st.icons.borrow_mut().insert(format!("{BIG}{path}"), Some(b.clone()));
+        self.show_shot(id, b, now);
+    }
+    fn show_shot(&mut self, id: u64, b: Rc<Bitmap>, now: Instant) {
+        self.stop_flight();
         if self.st.toast.as_ref().is_some_and(|t| t.note.aumid.starts_with(SNIPPING)) {
             self.st.toast = None;
         }
@@ -359,6 +399,7 @@ impl App {
         }
     }
     pub fn drop_shot(&mut self) {
+        self.st.native = None;
         if self.st.shot.take().is_some() {
             self.stop_flight();
             if self.panel() == Some(&What::Shot) {

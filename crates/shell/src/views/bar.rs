@@ -211,8 +211,13 @@ pub fn music_color(st: &State) -> Color {
 
 /// Where the picture of a screenshot sits in the pill.
 pub fn shot_place(st: &State) -> Option<Rect> {
-    let p = st.stash.get(st.shot?.id)?.picture?;
-    let w = (SHOT_H * p.w as f32 / p.h.max(1) as f32).clamp(SHOT_H, 64.0).round();
+    let (w, h) = if let Some((p, _)) = &st.native {
+        (p.pixels().w, p.pixels().h)
+    } else {
+        let p = st.stash.get(st.shot?.id)?.picture?;
+        (p.w, p.h)
+    };
+    let w = (SHOT_H * w as f32 / h.max(1) as f32).clamp(SHOT_H, 64.0).round();
     Some(rect(SHOT_GAP, (PILL_H - SHOT_H) / 2.0, w, SHOT_H))
 }
 
@@ -336,11 +341,11 @@ fn pill(f: &mut Flow, st: &State) {
             f.gap(12.0);
         }
         Pill::Shot => {
-            let Some((shot, item, place)) = st.shot.and_then(|s| Some((s, st.stash.get(s.id)?, shot_place(st)?))) else { return };
+            let Some((shot, place)) = st.shot.zip(shot_place(st)) else { return };
             f.gap(SHOT_GAP);
             f.add(place.w, |ui, r| {
                 let r = r.center(place.w, place.h);
-                match item.face().and_then(|p| st.icon(&format!("{}{p}", crate::icons::BIG))) {
+                match st.native.as_ref().map(|(_, b)| b.clone()).or_else(|| st.stash.get(shot.id)?.face().and_then(|p| st.icon(&format!("{}{p}", crate::icons::BIG)))) {
                     Some(b) if !shot.away => {
                         ui.p.image(&b, r, SHOT_ROUND, 1.0);
                         ui.p.stroke(r, SHOT_ROUND, 1.0, c.line);
@@ -350,7 +355,7 @@ fn pill(f: &mut Flow, st: &State) {
                 }
             });
             f.gap(11.0);
-            let (title, sub) = (tr("Screenshot"), tr("Drag it anywhere"));
+            let (title, sub) = (tr("Screenshot"), if shot.id == 0 { tr("Copied") } else { tr("Drag it anywhere") });
             let w = f.sh.measure(title, 13.0, 600, None).0.max(f.sh.measure(sub, 11.5, 400, None).0).ceil() + 2.0;
             f.add(w, |ui, r| {
                 ui.text(title, rect(r.x, 6.0, r.w, 18.0), 13.0, 600, c.text);

@@ -252,7 +252,7 @@ pub fn pill(ui: &mut Ui) {
             // The wide bar's detail was empty for Island::Pill and its tip was only for
             // Island::Ai, so neither is lost here. A screenshot pill is dragged out, though:
             // the pickup belongs to the whole-pill spot that the pointer actually hits.
-            s.take = st.shot.map(|s| s.id).filter(|_| matches!(p, Pill::Shot));
+            s.take = st.shot.map(|s| s.id).filter(|id| *id != 0 && matches!(p, Pill::Shot));
         }
         bar::legacy_pill(ui);
         return;
@@ -704,6 +704,19 @@ mod tests {
         let spots = render_legacy(&gfx, ctx, &agents, bar::PILL_H)?;
         assert_eq!(spots.len(), 1);
         assert!(matches!(&spots[0].act, Act::Agent(id) if id == "thread-1"), "clicking the agent pill must still open its thread");
+
+        let mut memory = base_state();
+        memory.cfg.feeds.clipboard = false;
+        let pixels = smooth_platform::image::Pixels { w: 32, h: 18, bgra: vec![255; 32 * 18 * 4] };
+        let preview = smooth_compose::Bitmap::new(pixels.w, pixels.h, pixels.bgra.clone());
+        memory.native = Some((crate::capture::synthetic(pixels), preview));
+        memory.shot = Some(Shot { id: 0, until: Instant::now() + Duration::from_secs(30), away: false });
+        assert!(memory.stash.items.is_empty());
+        assert_eq!(memory.pill(), Pill::Shot);
+        let spots = render_legacy(&gfx, ctx, &memory, bar::PILL_H)?;
+        assert_eq!(spots.len(), 1);
+        assert!(matches!(spots[0].act, Act::Open(What::Shot)));
+        assert_eq!(spots[0].take, None);
 
         let mut shot = base_state();
         shot.stash.push(StashKind::Image("C:\\shot.png".into()), 0, Some(Picture { w: 160, h: 90, bytes: 1, shot: true }));

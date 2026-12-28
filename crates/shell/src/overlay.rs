@@ -113,6 +113,7 @@ pub struct Overlay {
     style: GlassStyle,
     optics: monolith_session::OpticalClock,
     live: bool,
+    capture_hidden: bool,
     final_sample: bool,
     wall: Option<Layer>,
     thumbs: Thumbs,
@@ -179,6 +180,7 @@ impl Overlay {
             touch,
             optics: Default::default(),
             live: false,
+            capture_hidden: false,
             final_sample: false,
             style: GlassStyle::new(gfx, Backdrop::Solid, scale, Self::shadow(st))?,
             wall: None,
@@ -621,7 +623,17 @@ impl Overlay {
         }
         self.mask(st);
     }
+    pub fn capture_hidden(&mut self, hidden: bool, game: bool) {
+        if std::mem::replace(&mut self.capture_hidden, hidden) == hidden {
+            return;
+        }
+        win::visible(self.show, !hidden && !game && self.side != Side::Gone);
+        win::visible(self.input, !hidden && !game);
+    }
     fn wake(&mut self) {
+        if self.capture_hidden {
+            return;
+        }
         self.hide_at = None;
         win::visible(self.show, true);
         win::raise(self.show);
@@ -734,7 +746,14 @@ impl Overlay {
             _ if !active || !self.live => Demand::Suspended,
             Side::Gone if last => Demand::Retreat,
             Side::Gone => Demand::Hidden,
-            _ if expanded => Demand::Expanded,
+            _ if expanded => {
+                let mut active = [Slot::Bar(Island::Pill), Slot::Pop, Slot::Sheet, Slot::Menu].into_iter().filter_map(|slot| self.surface(slot)).filter(|s| s.glass.has_refraction()).peekable();
+                if active.peek().is_some() && active.all(|s| s.glass.quiet_refraction()) {
+                    Demand::ExpandedQuiet
+                } else {
+                    Demand::Expanded
+                }
+            }
             _ if self.surface(Slot::Bar(Island::Pill)).is_some_and(|s| s.glass.quiet_refraction()) => Demand::Quiet,
             _ => Demand::Compact,
         };

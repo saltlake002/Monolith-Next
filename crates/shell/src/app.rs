@@ -108,7 +108,7 @@ pub struct Services {
     pub notes: Sender<notify::Cmd>,
     pub light: Option<Sender<power::Cmd>>,
     pub stats: Option<Sender<StatsReq>>,
-    pub clips: Option<Sender<()>>,
+    pub clips: Option<jobs::Clips>,
     pub loader: Loader,
 }
 
@@ -170,6 +170,7 @@ pub struct App {
     // The world outside.
     /// Screens covered by something that is full screen, and those where a window reaches the bar.
     pub covered: Vec<isize>,
+    front_full: bool,
     reached: Vec<isize>,
     /// The screen where the pointer called the bar back.
     pub revealed: Option<isize>,
@@ -177,6 +178,8 @@ pub struct App {
     control_requested: bool,
     pub game: bool,
     visible: bool,
+    visibility: monolith_session::Visibility,
+    capture_requested: bool,
     listening: bool,
     used: (String, i64),
     /// The last notification shown, and when.
@@ -186,6 +189,7 @@ pub struct App {
     // What was copied; see `clips`.
     pub pasting: Option<crate::clips::Pasting>,
     pub flight: Option<crate::clips::Flight>,
+    pub capture: crate::capture::Capture,
     pub shots: smooth_core::stash::ShotOffers,
     /// The last version of a screenshot that is being drawn on.
     pub sketch: Option<u64>,
@@ -273,18 +277,22 @@ impl App {
             passing: None,
             active: false,
             covered: vec![],
+            front_full: false,
             reached: vec![],
             revealed: None,
             edge: Edge::default(),
             control_requested: false,
             game: false,
             visible: true,
+            visibility: Default::default(),
+            capture_requested: false,
             listening: false,
             used: (String::new(), util::now()),
             said: (String::new(), Instant::now()),
             failed: 0,
             pasting: None,
             flight: None,
+            capture: Default::default(),
             shots: Default::default(),
             sketch: None,
             taking: None,
@@ -397,6 +405,20 @@ impl App {
         Desktop { active: self.visible && !self.game && !self.run.hands_off, covered: &self.covered }
     }
 
+    pub fn request_capture(&mut self) {
+        let (x, y) = util::cursor();
+        let id = util::monitor_at(x, y);
+        let top = self.st.wins.iter().find(|w| w.monitor == id && !w.minimized);
+        if self.desktop().available(id)
+            && (self.run.screens == 0 || self.screen(id).is_some())
+            && wins::fullscreen(wins::foreground()) != Some(id)
+            && !top.is_some_and(|w| wins::fullscreen(w.hwnd) == Some(id))
+        {
+            if let Some(m) = util::monitors().into_iter().find(|m| m.id == id) {
+                self.start_capture(m);
+            }
+        }
+    }
     fn control_target(&self) -> Option<isize> {
         let (x, y) = util::cursor();
         let pointer = self.screen(util::monitor_at(x, y)).map(|s| s.m.id);
@@ -416,8 +438,17 @@ impl App {
         if self.control_requested != requested {
             self.control_requested = requested;
             self.st.control_key = win::control_hotkey(self.host, requested);
+            self.dirty |= topic::VIEW;
         }
-        if available {
+        // Do not consume the screenshot shortcut while a foreground fullscreen
+        // application owns the keyboard, even with a free secondary monitor.
+        let capture = self.desktop().active && !self.run.trial && !self.capture.editing() && !self.front_full;
+        if self.capture_requested != capture {
+            self.capture_requested = capture;
+            self.st.capture_key = win::capture_hotkey(self.host, capture);
+            self.dirty |= topic::VIEW;
+        }
+        if available && !self.capture.editing() {
             let cadence = if self.panel().is_some() || self.shown.menu.is_some() { 33 } else { 65 };
             self.after(Tick::IslandEdge, cadence);
         } else {
@@ -429,6 +460,9 @@ impl App {
 
     /// Repaint what changed and find out when something happens next.
     fn settle(&mut self) -> Option<Instant> {
+        for s in &mut self.screens {
+            s.capture_hidden(self.capture.editing(), self.game);
+        }
         self.sync_input();
         let changed = self.dirty & topic::VIEW != 0;
         if self.dirty != 0 {
@@ -439,7 +473,7 @@ impl App {
         let now = Instant::now();
         let mut next = None::<Instant>;
         for s in &mut self.screens {
-            let active = self.visible && !self.game && !self.covered.contains(&s.m.id);
+            let active = self.visible && !self.game && !self.capture.editing() && !self.covered.contains(&s.m.id);
             let expanded = [&self.shown.panel, &self.shown.menu].into_iter().flatten().any(|p| p.monitor == s.m.id);
             if let Some(t) = s.tick(now, active, expanded, changed) {
                 next = Some(next.map_or(t, |n| n.min(t)));
@@ -648,6 +682,7 @@ impl App {
             }
             Tick::IslandEdge => self.island_edge(),
             Tick::IslandRest => self.aside(),
+            Tick::Reveal if self.capture.editing() => {}
             Tick::Reveal => {
                 if let Some(s) = self.screens.iter().find(|s| s.side != Side::Here && self.desktop().available(s.m.id) && self.at_edge(s)) {
                     self.revealed = Some(s.m.id);
@@ -753,7 +788,7 @@ impl App {
             Ev::Clipboard => {
                 if self.st.cfg.feeds.clipboard {
                     let tx = self.to.clips.get_or_insert_with(|| jobs::clips(&self.link));
-                    let _ = tx.send(());
+                    tx.changed();
                 }
             }
             Ev::Settings(what) => {
@@ -770,7 +805,21 @@ impl App {
                 }
                 self.after(Tick::Display, 400);
             }
-            Ev::Display => self.after(Tick::Display, 400),
+            Ev::Display => {
+                self.capture.reset();
+                self.after(Tick::Display, 400);
+            }
+            Ev::Capture if self.st.capture_key.is_some() => self.request_capture(),
+            Ev::Capture => {}
+            Ev::Snip(h, e) => {
+                let was = self.capture.editing();
+                self.capture_event(h, e);
+                if was && !self.capture.editing() {
+                    self.dirty |= topic::VIEW;
+                    self.after(Tick::Look, 0);
+                }
+            }
+            Ev::Control if self.capture.editing() => {}
             Ev::Resumed => {
                 self.after(Tick::Display, 800);
                 self.after(Tick::Minute, 0);
@@ -779,9 +828,17 @@ impl App {
                 }
                 let _ = self.to.net.send(net::Cmd::Refresh);
             }
-            Ev::Visible(on) => {
+            Ev::Visibility(e) => {
+                let on = self.visibility.update(e);
+                if self.visible == on {
+                    return;
+                }
                 self.screen_time();
                 self.visible = on;
+                if !on {
+                    self.capture.reset();
+                    self.drop_shot();
+                }
                 if on {
                     self.after(Tick::Look, 0);
                     if self.st.cfg.alerts.agents != Agents::Off {
@@ -804,6 +861,7 @@ impl App {
                 }
             }
             Ev::Ending => {
+                self.capture.reset();
                 self.screen_time();
                 self.save();
             }
@@ -830,6 +888,10 @@ impl App {
         }
         if ACTIVATED.contains(&code) {
             self.activated();
+            if self.capture.editing() {
+                self.after(Tick::Windows, 40);
+                return;
+            }
             for s in &self.screens {
                 s.raise();
             }
@@ -967,7 +1029,19 @@ impl App {
                 }
                 self.dirty |= topic::STATS;
             }
-            Msg::Copied(c) => self.copied(c),
+            Msg::Copied(sequence, c) => {
+                let Some(mut c) = c.publish() else { return };
+                // A late external thumbnail must not cover a newer native capture.
+                if sequence != os::clipboard::sequence() || !self.visible {
+                    c.small = None;
+                }
+                self.copied(c)
+            }
+            Msg::Archived(image, c) => {
+                if let Some(c) = c.publish() {
+                    self.archived(image, c);
+                }
+            }
             Msg::Dragged => self.drag_on(),
             Msg::Taken(yes) => self.taken(yes),
             Msg::Icon(k, p) => {
@@ -1219,6 +1293,7 @@ impl App {
         }
     }
     pub fn start_over(&mut self) {
+        self.capture.cancel(false);
         (self.shown, self.hover, self.pointer, self.focus) = (Shown::default(), None, None, None);
         self.grab = crate::input::Grab::None;
         self.gfx.recover();
@@ -1342,6 +1417,7 @@ impl App {
     pub fn look_around(&mut self) {
         let front = wins::foreground();
         let front_screen = wins::fullscreen(front);
+        self.front_full = front_screen.is_some();
         let mut covered: Vec<isize> = vec![];
         self.reached.clear();
         for s in &self.screens {
@@ -1365,6 +1441,7 @@ impl App {
         if game != self.game {
             self.game = game;
             if game {
+                self.capture.reset();
                 self.close(false);
             } else {
                 self.take_over();
@@ -1395,6 +1472,9 @@ impl App {
     }
     /// Show as much of the bar on each screen as is wanted there.
     pub fn aside(&mut self) {
+        if self.capture.editing() {
+            return;
+        }
         let now = Instant::now();
         for n in 0..self.screens.len() {
             let id = self.screens[n].m.id;
@@ -1478,6 +1558,9 @@ impl App {
     // Crossing the top calls back a hidden pill. A deliberate dwell over its centre
     // previews the controls without activating Monolith or taking keyboard focus.
     fn island_edge(&mut self) {
+        if self.capture.editing() {
+            return;
+        }
         use windows::Win32::UI::Input::KeyboardAndMouse::VK_LBUTTON;
         if !self.desktop().active || !matches!(self.grab, crate::input::Grab::None) || self.shown.menu.is_some() || win::held(VK_LBUTTON) {
             self.edge.reset();
@@ -1922,7 +2005,7 @@ impl App {
             self.reserve();
             self.look_around();
         }
-        if !now.alerts.shots || !now.feeds.clipboard {
+        if !now.alerts.shots || was.feeds.clipboard && !now.feeds.clipboard {
             self.drop_shot();
         }
         if was.weather.town != now.weather.town {
@@ -2007,6 +2090,8 @@ impl App {
         self.quit = true;
     }
     fn leave(&mut self) {
+        self.capture.reset();
+        win::capture_hotkey(self.host, false);
         self.screen_time();
         self.save();
         if let Some(m) = self.to.media.take() {

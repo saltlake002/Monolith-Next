@@ -160,6 +160,9 @@ impl App {
                 self.dirty |= topic::VIEW;
             }
             Act::Paste(id) => self.paste(id),
+            Act::Capture => self.request_capture(),
+            Act::DismissCapture => self.drop_shot(),
+            Act::PinCapture => self.pin_capture(),
             Act::StashCopy(id) => self.copy_item(id),
             Act::Sort(s) => self.sort_clips(s),
             Act::Edit(p) => self.draw_on(p),

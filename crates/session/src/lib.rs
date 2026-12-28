@@ -3,6 +3,30 @@
 
 use std::time::{Duration, Instant};
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum VisibilityEvent {
+    Display(bool),
+    Locked(bool),
+    Connected(bool),
+}
+
+#[derive(Default)]
+pub struct Visibility {
+    dark: bool,
+    locked: bool,
+    disconnected: bool,
+}
+impl Visibility {
+    pub fn update(&mut self, e: VisibilityEvent) -> bool {
+        match e {
+            VisibilityEvent::Display(on) => self.dark = !on,
+            VisibilityEvent::Locked(on) => self.locked = on,
+            VisibilityEvent::Connected(on) => self.disconnected = !on,
+        }
+        !self.dark && !self.locked && !self.disconnected
+    }
+}
+
 /// How much of the bar a screen shows.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Side {
@@ -104,6 +128,7 @@ pub enum Demand {
     Retreat,
     Compact,
     Quiet,
+    ExpandedQuiet,
     Expanded,
 }
 
@@ -140,6 +165,7 @@ impl OpticalClock {
             }
             Demand::Quiet => Duration::from_millis(500),
             Demand::Compact => Duration::from_millis(65),
+            Demand::ExpandedQuiet => Duration::from_millis(125),
             Demand::Expanded => Duration::from_millis(33),
         };
         if !changed && self.next.is_some_and(|t| t > now) {
@@ -166,6 +192,35 @@ impl OpticalClock {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn waking_a_display_cannot_unlock_or_reconnect_a_session() {
+        use VisibilityEvent::*;
+        let mut v = Visibility::default();
+        for e in [Locked(true), Display(false), Display(true), Connected(false), Locked(false), Display(true)] {
+            assert!(!v.update(e));
+        }
+        assert!(v.update(Connected(true)));
+        assert!(!v.update(Display(false)));
+        assert!(!v.update(Locked(false)));
+        assert!(v.update(Display(true)));
+    }
+
+    #[test]
+    fn static_panel_probes_at_eight_hz_and_wakes_on_change() {
+        let mut clock = OpticalClock::default();
+        let now = Instant::now();
+        for ms in 0..1000 {
+            let pass = clock.schedule(now + Duration::from_millis(ms), Demand::ExpandedQuiet, false);
+            assert_eq!(pass == OpticalPass::Visible, ms % 125 == 0);
+        }
+        let t = now + Duration::from_millis(1000);
+        clock.schedule(t, Demand::ExpandedQuiet, false);
+        clock.invalidate_quiet(t + Duration::from_millis(5));
+        assert_eq!(clock.schedule(t + Duration::from_millis(5), Demand::ExpandedQuiet, false), OpticalPass::Visible);
+        assert_eq!(clock.schedule(t + Duration::from_millis(6), Demand::Expanded, true), OpticalPass::Visible);
+        assert_eq!(clock.deadline(), Some(t + Duration::from_millis(39)));
+    }
 
     #[test]
     fn routing_respects_the_pointed_screen() {

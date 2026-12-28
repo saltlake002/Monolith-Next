@@ -58,6 +58,9 @@ impl App {
     }
 
     pub fn input(&mut self, e: Ev) {
+        if self.capture.editing() {
+            return;
+        }
         match e {
             Ev::Move(h, x, y) => self.moved(h, x, y),
             Ev::Leave(h) => {
@@ -208,6 +211,9 @@ impl App {
 
     /// The pointer is at a point of screen `n`, or has left it.
     pub fn point(&mut self, n: usize, at: Option<(f32, f32)>) {
+        if self.capture.editing() {
+            return;
+        }
         let win = self.screens[n].input;
         let hit = at.and_then(|(x, y)| self.screens[n].hit(&self.st, x, y)).map(|(s, p)| (win, s, p));
         self.pointer = at.map(|(x, y)| (win, x, y));
@@ -282,6 +288,9 @@ impl App {
     }
     /// The pointer has rested on something long enough.
     pub fn show_tip(&mut self) {
+        if self.capture.editing() {
+            return;
+        }
         let Some((win, slot, Some(place))) = self.hover else { return };
         let Some(n) = self.index(win) else { return };
         if !matches!(self.grab, Grab::None) || self.shown.menu.is_some() {

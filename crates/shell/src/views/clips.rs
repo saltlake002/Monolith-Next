@@ -343,18 +343,38 @@ fn shot_item(st: &State) -> Option<&StashItem> {
     st.stash.get(st.shot?.id)
 }
 pub fn shot_size(st: &State) -> (f32, f32) {
-    let size = shot_item(st).and_then(|i| i.picture).map(|p| (p.w, p.h));
+    let size = st.native.as_ref().map(|(p, _)| (p.pixels().w, p.pixels().h)).or_else(|| shot_item(st).and_then(|i| i.picture).map(|p| (p.w, p.h)));
     (SHOT_W, preview::shot_height(size))
 }
 /// The screenshot preview, ready to drag away, draw on, keep or delete.
 pub fn shot(ui: &mut Ui) {
     let (st, c) = (ui.st, ui.c);
-    let Some(i) = shot_item(st) else { return };
-    let Some(p) = i.face() else { return };
+
     let mut a = ui.p.area().inset(SHOT_PAD, SHOT_PAD);
     let mut foot = a.cut_bottom(SHOT_FOOT);
     a.cut_bottom(8.0);
     ui.p.fill(a, 18.0, c.well);
+    if let Some((_, b)) = &st.native {
+        if let Some((w, h)) = preview::fit_size((b.w, b.h), (a.w, a.h)) {
+            ui.p.image(b, a.center(w, h), 6., 1.);
+        }
+        ui.icon_button(foot.cut_right(36.).center(34., 34.), g::CLOSE, tr("Dismiss"), Act::DismissCapture);
+        ui.icon_button(foot.cut_right(36.).center(34., 34.), g::PIN, "贴到桌面", Act::PinCapture);
+        // Never swap Dismiss for Delete or desktop pin for history pin under
+        // the pointer when the optional PNG archive finishes.
+        if let Some(i) = shot_item(st) {
+            let spot = ui.spot(a, tr("Drag it anywhere"), 18., Act::None);
+            spot.take = Some(i.id);
+            spot.alt = Act::Open(What::Menu(Menu::Stash(i.id)));
+            spot.glow = None;
+            ui.text(tr("Drag it anywhere"), foot, 13., 600, c.text);
+        } else {
+            ui.text(tr("Copied"), foot, 13., 600, c.text);
+        }
+        return;
+    }
+    let Some(i) = shot_item(st) else { return };
+    let Some(p) = i.face() else { return };
     if let Some(b) = preview::select_image(p, |key| st.icon(key), |b| (b.w, b.h)) {
         if let Some((w, h)) = preview::fit_size((b.w, b.h), (a.w, a.h)) {
             let r = a.center(w, h);

@@ -160,6 +160,9 @@ pub enum Act {
     Tab(Tab),
     /// Copy it and put it where the user was writing.
     Paste(u64),
+    Capture,
+    PinCapture,
+    DismissCapture,
     StashCopy(u64),
     StashPin(u64),
     StashDelete(u64),
@@ -307,6 +310,7 @@ pub struct State {
     /// Local time in seconds.
     pub now: i64,
     pub control_key: bool,
+    pub capture_key: Option<&'static str>,
     pub user: String,
 
     pub apps: Vec<os::apps::App>,
@@ -355,6 +359,8 @@ pub struct State {
     pub agents: Option<Vec<Agent>>,
     pub code: Option<Code>,
     pub shot: Option<Shot>,
+    /// ID zero belongs to this RAM-only preview until the optional archive completes.
+    pub native: Option<(Arc<crate::capture::CommittedImage>, Rc<Bitmap>)>,
     pub volume_until: Option<Instant>,
 
     pub weather: Option<Weather>,
@@ -412,6 +418,7 @@ impl State {
             accent,
             now,
             control_key: false,
+            capture_key: None,
             user: String::new(),
             apps: vec![],
             wins: vec![],
@@ -453,6 +460,7 @@ impl State {
             toast: None,
             code: None,
             shot: None,
+            native: None,
             volume_until: None,
             weather: None,
             towns: vec![],

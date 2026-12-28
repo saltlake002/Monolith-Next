@@ -50,11 +50,13 @@ pub enum Ev {
     Clipboard,
     Settings(u32),
     Control,
+    Capture,
+    Snip(isize, crate::capture::Input),
     Display,
     /// Woke up from sleep.
     Resumed,
     /// The screen went on or off, or the session was locked or unlocked.
-    Visible(bool),
+    Visibility(monolith_session::VisibilityEvent),
     Power,
     Explorer,
     /// The session ends; keep what must be kept.
@@ -89,6 +91,11 @@ pub const STRIP: u32 = WM_APP + 2;
 pub fn push(e: Ev) {
     QUEUE.with_borrow_mut(|q| {
         if let (Ev::Move(a, ..), Some(Ev::Move(b, ..))) = (&e, q.back()) {
+            if a == b {
+                q.pop_back();
+            }
+        }
+        if let (Ev::Snip(a, crate::capture::Input::Move(_)), Some(Ev::Snip(b, crate::capture::Input::Move(_)))) = (&e, q.back()) {
             if a == b {
                 q.pop_back();
             }
@@ -219,6 +226,7 @@ unsafe extern "system" fn proc(h: HWND, m: u32, w: WPARAM, l: LPARAM) -> LRESULT
             }
             WM_CLIPBOARDUPDATE => push(Ev::Clipboard),
             WM_SETTINGCHANGE => push(Ev::Settings(w.0 as u32)),
+            WM_HOTKEY if w.0 == CAPTURE_ID as usize => push(Ev::Capture),
             WM_HOTKEY if w.0 == CONTROL_ID as usize => push(Ev::Control),
             WM_DISPLAYCHANGE | WM_DPICHANGED => push(Ev::Display),
             WM_POWERBROADCAST => match w.0 as u32 {
@@ -226,14 +234,15 @@ unsafe extern "system" fn proc(h: HWND, m: u32, w: WPARAM, l: LPARAM) -> LRESULT
                 PBT_POWERSETTINGCHANGE => {
                     let s = &*(l.0 as *const POWERBROADCAST_SETTING);
                     if s.PowerSetting == windows::Win32::System::SystemServices::GUID_CONSOLE_DISPLAY_STATE {
-                        push(Ev::Visible(s.Data[0] != 0));
+                        push(Ev::Visibility(monolith_session::VisibilityEvent::Display(s.Data[0] != 0)));
                     }
                 }
                 _ => push(Ev::Power),
             },
             WM_WTSSESSION_CHANGE => match w.0 as u32 {
-                WTS_SESSION_LOCK => push(Ev::Visible(false)),
-                WTS_SESSION_UNLOCK => push(Ev::Visible(true)),
+                WTS_SESSION_LOCK | WTS_SESSION_UNLOCK => push(Ev::Visibility(monolith_session::VisibilityEvent::Locked(w.0 as u32 == WTS_SESSION_LOCK))),
+                WTS_CONSOLE_DISCONNECT | WTS_REMOTE_DISCONNECT => push(Ev::Visibility(monolith_session::VisibilityEvent::Connected(false))),
+                WTS_CONSOLE_CONNECT | WTS_REMOTE_CONNECT => push(Ev::Visibility(monolith_session::VisibilityEvent::Connected(true))),
                 _ => {}
             },
             WM_QUERYENDSESSION => {
@@ -440,6 +449,21 @@ pub fn call(c: Call) -> Option<u32> {
         let mut pid = 0;
         GetWindowThreadProcessId(h, Some(&mut pid));
         PostMessageW(Some(h), call_message(), WPARAM(c as usize), LPARAM(0)).ok().map(|_| pid)
+    }
+}
+
+const CAPTURE_ID: i32 = 0x4d4a;
+pub fn capture_hotkey(host: isize, on: bool) -> Option<&'static str> {
+    unsafe {
+        let _ = UnregisterHotKey(Some(hwnd(host)), CAPTURE_ID);
+        if on {
+            for (mods, key) in [(MOD_ALT, "Alt + A"), (MOD_CONTROL | MOD_ALT, "Ctrl + Alt + A")] {
+                if RegisterHotKey(Some(hwnd(host)), CAPTURE_ID, mods | MOD_NOREPEAT, VK_A.0 as u32).is_ok() {
+                    return Some(key);
+                }
+            }
+        }
+        None
     }
 }
 

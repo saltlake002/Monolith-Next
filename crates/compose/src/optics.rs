@@ -161,7 +161,7 @@ pub fn prepare(gfx: &Rc<Gfx>, parent: &SpriteVisual, r: f32, min_half: f32, k: f
 }
 
 /// Precomputed per-pixel 2D optical ray-trace entry (12 bytes/pixel).
-#[derive(Clone, Copy)]
+#[derive(Clone, Copy, Default, Debug, PartialEq, Eq)]
 struct LensTap {
     /// Refracted green-channel subpixel coordinates in `1/16 px` fixed point.
     gx16: u16,
@@ -213,6 +213,36 @@ fn meniscus_curve(t: f32) -> f32 {
 /// 4. Stealthy obsidian top edge transitioning into a crisp, wet U-shaped bottom crystal meniscus highlight.
 fn build_lens_taps(frame: FullFrame, radius: f32, sub_lenses: &[Shape], k: f32, _dark: bool) -> Vec<LensTap> {
     let (w, h) = (frame.w as usize, frame.h as usize);
+    let mut taps = vec![LensTap::default(); w * h];
+    // Only the cold geometry pass fans out. Bound the burst and leave the small island serial.
+    let lanes = if w * h >= 128 * 1024 { std::thread::available_parallelism().map_or(1, usize::from).min(6).min(h / 32) } else { 1 };
+    let fill = |start, dst: &mut [LensTap]| lens_rows(frame, radius, sub_lenses, k, start, dst);
+    let done = lanes > 1
+        && std::thread::scope(|scope| {
+            let rows = h.div_ceil(lanes);
+            let mut bands = taps.chunks_mut(rows * w);
+            let first = bands.next().unwrap();
+            for (i, band) in bands.enumerate() {
+                if std::thread::Builder::new().spawn_scoped(scope, move || fill((i + 1) * rows, band)).is_err() {
+                    return false;
+                }
+            }
+            fill(0, first);
+            true
+        });
+    if !done {
+        fill(0, &mut taps);
+    }
+    taps
+}
+
+fn lens_rows(frame: FullFrame, radius: f32, sub_lenses: &[Shape], k: f32, start: usize, taps: &mut [LensTap]) {
+    let (w, h) = (frame.w as usize, frame.h as usize);
+    // Two vertical smoothing passes and a central difference need three neighbouring rows,
+    // plus one guard row so horizontal filtering also runs on the outermost neighbour.
+    // The real top and bottom borders must stay unsmoothed, just like the serial field.
+    let end = start + taps.len() / w;
+    let origin = start.saturating_sub(3);
     let (hw, hh) = (frame.w as f32 * 0.5, frame.h as f32 * 0.5);
     let r = radius.min(hw).min(hh).max(2.0);
     let small_capsule = frame.h as f32 <= 64.0 * k;
@@ -220,7 +250,7 @@ fn build_lens_taps(frame: FullFrame, radius: f32, sub_lenses: &[Shape], k: f32, 
     // 1. Precision-machined thin optical crystal sheet height field Z(x, y):
     // Gentle, natural ~5..9px meniscus refraction at edges & corners (never a thick rubbery fish-eye bumper!).
     let gw = w + 2;
-    let gh = h + 2;
+    let gh = (end + 5).min(h + 2) - origin;
     let mut z_map = vec![0.0_f32; gw * gh];
     let meniscus_w = if small_capsule { (11.0 * k).min(r * 0.85) } else { (18.0 * k).min(r * 0.78) };
     let outer_height = if small_capsule { 8.5 * k } else { 10.5 * k };
@@ -229,7 +259,7 @@ fn build_lens_taps(frame: FullFrame, radius: f32, sub_lenses: &[Shape], k: f32, 
     let inv_dome_fade = 1.0 / (3.5 * k.max(1.0));
 
     for gy in 0..gh {
-        let y = gy as f32 - 0.5;
+        let y = (gy + origin) as f32 - 0.5;
         let py = y - hh;
         let ny_norm = (py / hh.max(1.0)).clamp(-1.0, 1.0);
         let dome_y = 1.0 - 0.50 * ny_norm * ny_norm;
@@ -289,20 +319,18 @@ fn build_lens_taps(frame: FullFrame, radius: f32, sub_lenses: &[Shape], k: f32, 
     let eta2 = eta * eta;
     let base_depth = if small_capsule { 11.5 * k } else { 13.5 * k };
     let inv_h = 1.0 / (h.saturating_sub(1).max(1) as f32);
-    let mut taps = Vec::with_capacity(w * h);
-
-    for y in 0..h {
+    for (y, row) in (start..end).zip(taps.chunks_exact_mut(w)) {
         let fy = y as f32 + 0.5;
         let py = fy - hh;
         // Normalized vertical coordinate vy: 0.0 at top edge -> 1.0 at bottom edge.
         let vy = (y as f32 * inv_h).clamp(0.0, 1.0);
 
-        for x in 0..w {
+        for (x, tap) in row.iter_mut().enumerate() {
             let fx = x as f32 + 0.5;
             let px = fx - hw;
             let exact_sdf = sdf_round_box_exact(px, py, hw, hh, r);
             if exact_sdf >= 0.5 {
-                taps.push(LensTap { gx16: 0, gy16: 0, cx16: 0, cy16: 0, blur_mix: 255, obsidian: 255, caustic_q: 128, spec_add: 0, mask: 0 });
+                *tap = LensTap { blur_mix: 255, obsidian: 255, caustic_q: 128, ..Default::default() };
                 continue;
             }
             let mask = ((0.5 - exact_sdf).clamp(0.0, 1.0) * 255.0).round() as u8;
@@ -325,7 +353,7 @@ fn build_lens_taps(frame: FullFrame, radius: f32, sub_lenses: &[Shape], k: f32, 
                 }
             }
 
-            let gi = (y + 1) * gw + (x + 1);
+            let gi = (y + 1 - origin) * gw + (x + 1);
             let z_here = z_map[gi];
             let dz_dx = (z_map[gi + 1] - z_map[gi - 1]) * 0.5;
             let dz_dy = (z_map[gi + gw] - z_map[gi - gw]) * 0.5;
@@ -412,7 +440,7 @@ fn build_lens_taps(frame: FullFrame, radius: f32, sub_lenses: &[Shape], k: f32, 
             let hairline_px = bell(d_outer, 0.55, 0.58);
             let spec = (hairline_px * glass_emerge * u_lip_bias * side_glint * (if small_capsule { 0.42 } else { 0.36 })).clamp(0.0, 0.55);
 
-            taps.push(LensTap {
+            *tap = LensTap {
                 gx16: (bx * 16.0).round().clamp(16.0, max_bx * 16.0) as u16,
                 gy16: (by * 16.0).round().clamp(16.0, max_by * 16.0) as u16,
                 cx16,
@@ -422,10 +450,9 @@ fn build_lens_taps(frame: FullFrame, radius: f32, sub_lenses: &[Shape], k: f32, 
                 caustic_q,
                 spec_add: (spec * 255.0).round() as u8,
                 mask,
-            });
+            };
         }
     }
-    taps
 }
 
 /// Physical desktop coordinates, including monitors to the left or above the primary.
@@ -1136,6 +1163,24 @@ mod tests {
 
     fn recipe(w: i32, h: i32) -> Recipe {
         Recipe { frame: FullFrame { w, h, pad: 32 }, scale: 1.0, radius: 22., tone: Tone::new(true, 0.5), subs: vec![] }
+    }
+
+    #[test]
+    fn bands_are_seamless_even_across_inner_lenses() {
+        let frame = recipe(423, 429).frame;
+        let subs = [Shape { rect: smooth_shapes::rect(12., 66., 312., 83.), radius: 25. }];
+        let mut serial = vec![LensTap::default(); 423 * 429];
+        lens_rows(frame, 32., &subs, 1.25, 0, &mut serial);
+        let mut striped = serial.clone();
+        striped.fill(LensTap::default());
+        for (i, band) in striped.chunks_mut(423 * 71).enumerate() {
+            lens_rows(frame, 32., &subs, 1.25, i * 71, band);
+        }
+        let parallel = build_lens_taps(frame, 32., &subs, 1.25, true);
+        for ((a, b), c) in serial.iter().zip(striped).zip(parallel) {
+            assert_eq!(*a, b);
+            assert_eq!(*a, c);
+        }
     }
 
     #[test]

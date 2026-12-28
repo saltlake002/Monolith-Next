@@ -33,7 +33,8 @@ pub enum Msg {
     Notes(os::notify::Event),
     Windows(os::wins::Change),
     Stats(os::stats::Stats, Option<Vec<os::stats::Process>>),
-    Copied(Copied),
+    Copied(u32, Copied),
+    Archived(std::sync::Weak<crate::capture::CommittedImage>, Copied),
     /// The pointer moves with something dragged out of the stash.
     Dragged,
     /// It has been let go; `true` when somebody took it.
@@ -145,75 +146,252 @@ impl Loader {
     }
 }
 
+#[derive(Default)]
+struct ClipQueue {
+    closed: AtomicBool,
+    changed: AtomicBool,
+    archives: AtomicUsize,
+}
+pub struct Clips {
+    tx: Sender<ClipRequest>,
+    queue: Arc<ClipQueue>,
+}
+impl Drop for Clips {
+    fn drop(&mut self) {
+        self.queue.closed.store(true, SeqCst);
+    }
+}
+impl Clips {
+    pub fn changed(&self) {
+        if !self.queue.changed.swap(true, SeqCst) {
+            let _ = self.tx.send(ClipRequest::Changed);
+        }
+    }
+    pub fn archive(&self, image: &Arc<crate::capture::CommittedImage>) -> bool {
+        // A slow disk must never retain an unbounded stream of full-resolution images.
+        if self.queue.archives.fetch_add(1, SeqCst) >= 2 {
+            self.queue.archives.fetch_sub(1, SeqCst);
+            return false;
+        }
+        if self.tx.send(ClipRequest::Archive(image.clone())).is_err() {
+            self.queue.archives.fetch_sub(1, SeqCst);
+            return false;
+        }
+        true
+    }
+}
+
+enum ClipRequest {
+    Changed,
+    Archive(Arc<crate::capture::CommittedImage>),
+}
+/// An unpublished PNG belongs to one history session. Dropping a queued result
+/// (including when history was turned off and back on) discards only its staging file.
+struct PendingPng(PathBuf);
+impl PendingPng {
+    fn reserve(dir: &std::path::Path) -> Option<Self> {
+        static NEXT: AtomicU64 = AtomicU64::new(0);
+        let p = dir.join(format!(".{}-{}.pending", std::process::id(), NEXT.fetch_add(1, SeqCst)));
+        std::fs::File::create_new(&p).ok()?;
+        Some(Self(p))
+    }
+}
+impl Drop for PendingPng {
+    fn drop(&mut self) {
+        if std::fs::remove_file(&self.0).is_ok() {
+            if let Some(dir) = self.0.parent() {
+                let _ = std::fs::remove_dir(dir);
+            }
+        }
+    }
+}
+fn existing_png(dir: &std::path::Path) -> Option<PathBuf> {
+    std::fs::read_dir(dir).ok()?.flatten().map(|e| e.path()).find(|p| p.extension().is_some_and(|e| e == "png") && p.is_file())
+}
+
 pub struct Copied {
+    session: std::sync::Weak<ClipQueue>,
+    pending: Option<PendingPng>,
     pub kind: StashKind,
     pub picture: Option<Picture>,
     /// A small version of a screenshot, to show at once.
     pub small: Option<Pixels>,
 }
 
+impl Copied {
+    /// Publication and deletion are serialized by the UI. Never reinsert a
+    /// reused file which was deleted while this message was in flight.
+    pub fn publish(mut self) -> Option<Self> {
+        if self.session.upgrade()?.closed.load(SeqCst) {
+            return None;
+        }
+        if let StashKind::Image(name) = &mut self.kind {
+            let path = PathBuf::from(&*name);
+            if let Some(staged) = self.pending.take() {
+                if let Some(saved) = existing_png(path.parent()?) {
+                    *name = saved.to_string_lossy().into_owned();
+                } else {
+                    std::fs::rename(&staged.0, &path).ok()?;
+                }
+            } else if !path.is_file() {
+                return None;
+            }
+        }
+        Some(self)
+    }
+}
+
 /// Reads what was copied, when told that something was. Programs may take their time to hand it over,
 /// and a big picture takes a while to save.
-pub fn clips(link: &Link) -> Sender<()> {
-    let (tx, rx) = channel::<()>();
+pub fn clips(link: &Link) -> Clips {
+    let (tx, rx) = channel::<ClipRequest>();
+    let queue = Arc::new(ClipQueue::default());
+    let service = Clips { tx, queue: queue.clone() };
     let link = link.clone();
     thread("clipboard", move || {
         let mut sequence = 0;
-        while rx.recv().is_ok() {
-            // Of several in a row only the last is still there.
-            while rx.try_recv().is_ok() {}
+        while let Ok(req) = rx.recv() {
+            if queue.closed.load(SeqCst) {
+                break;
+            }
+            if let ClipRequest::Archive(image) = req {
+                if let Some(c) = keep_picture(image.pixels(), None, true, false, &queue) {
+                    if !queue.closed.load(SeqCst) {
+                        link.send(Msg::Archived(Arc::downgrade(&image), c));
+                    }
+                }
+                queue.archives.fetch_sub(1, SeqCst);
+                continue;
+            }
+            queue.changed.store(false, SeqCst);
             // What we copied ourselves is already where it belongs.
             if os::clipboard::owner() == link.host {
                 continue;
             }
             // Asked first: the program may be gone once its picture has been read.
             let from = os::clipboard::owner_program().unwrap_or_default();
-            let plain = |kind| Some(Copied { kind, picture: None, small: None });
-            let c = os::clipboard::read_changed(0, &mut sequence).and_then(|c| match c {
+            let shot = is_shot(&from, os::keys::since_snip());
+            let plain = |kind| Some(Copied { session: Arc::downgrade(&queue), pending: None, kind, picture: None, small: None });
+            let c = os::clipboard::read_except(0, &mut sequence, link.host).and_then(|c| match c {
                 os::clipboard::Clip::Text(t) => plain(StashKind::Text(t)),
                 os::clipboard::Clip::Files(f) => plain(StashKind::Files(f)),
-                os::clipboard::Clip::Image(p) => keep_picture(&p, None, &from),
-                os::clipboard::Clip::Png(b) => keep_picture(&os::image::decode(&b, 0).ok()?, Some(&b), &from),
+                os::clipboard::Clip::Image(p) => keep_picture(&p, None, shot, true, &queue),
+                os::clipboard::Clip::Png(b) => keep_picture(&os::image::decode(&b, 0).ok()?, Some(&b), shot, true, &queue),
             });
             if let Some(c) = c {
-                link.send(Msg::Copied(c));
+                if !queue.closed.load(SeqCst) {
+                    link.send(Msg::Copied(sequence, c));
+                }
             }
         }
     });
-    tx
+    service
 }
+
+#[test]
+fn clipboard_queue_coalesces_updates_but_bounds_explicit_images() {
+    let (tx, rx) = channel();
+    let queue = Arc::new(ClipQueue::default());
+    let clips = Clips { tx, queue: queue.clone() };
+    for _ in 0..1000 {
+        clips.changed();
+    }
+    let image = crate::capture::synthetic(Pixels { w: 2, h: 2, bgra: vec![0; 16] });
+    assert!(clips.archive(&image));
+    assert!(clips.archive(&image));
+    assert!(!clips.archive(&image));
+    assert_eq!(rx.try_iter().count(), 3);
+    drop(clips);
+    assert!(queue.closed.load(SeqCst));
+}
+
 /// The longer side of a picture that is looked at closely.
 pub const BIG: u32 = 720;
+fn picture_key(p: &Pixels) -> u64 {
+    let (pairs, tail) = p.bgra.as_chunks::<8>();
+    let mix = |h: u64, c: u64| (h.rotate_left(5) ^ c).wrapping_mul(0x517c_c1b7_2722_0a95);
+    let sum = pairs.iter().fold(p.w as u64 * 31 + p.h as u64, |h, c| mix(h, u64::from_le_bytes(*c)));
+    // An odd-sized crop has a final unpaired BGRA pixel. Include it as well.
+    if tail.is_empty() {
+        sum
+    } else {
+        let mut last = [0; 8];
+        last[..tail.len()].copy_from_slice(tail);
+        mix(sum, u64::from_le_bytes(last))
+    }
+}
+
+#[test]
+fn odd_sized_screenshots_do_not_lose_the_last_pixel() {
+    let mut p = Pixels { w: 3, h: 3, bgra: vec![255; 36] };
+    let before = picture_key(&p);
+    p.bgra[32] = 0;
+    assert_ne!(before, picture_key(&p));
+}
+
 /// Save a picture that was copied. It gets a name that says something wherever it is dragged to, in a
 /// folder of its own.
-fn keep_picture(p: &Pixels, png: Option<&[u8]>, from: &str) -> Option<Copied> {
-    let shot = is_shot(from, os::keys::since_snip());
+fn keep_picture(p: &Pixels, png: Option<&[u8]>, shot: bool, preview: bool, queue: &Arc<ClipQueue>) -> Option<Copied> {
     let dir = data_dir().join("stash");
     // The same picture gets the same name, so copying it twice keeps it once.
-    let sum = p.bgra.as_chunks::<8>().0.iter().fold(p.w as u64 * 31 + p.h as u64, |h, c| (h.rotate_left(5) ^ u64::from_le_bytes(*c)).wrapping_mul(0x517c_c1b7_2722_0a95));
+    let sum = picture_key(p);
     let own = dir.join(format!("{sum:016x}"));
     // Versions before 0.4 had no folders.
     let old = own.with_extension("png");
-    let there = || std::fs::read_dir(&own).ok()?.flatten().map(|e| e.path()).find(|p| p.extension().is_some_and(|e| e == "png"));
-    let path = match Some(old).filter(|o| o.exists()).or_else(there) {
+    let mut pending = None;
+    let path = match Some(old).filter(|o| o.is_file()).or_else(|| existing_png(&own)) {
         Some(p) => p,
         None => {
             std::fs::create_dir_all(&own).ok()?;
             let what = if shot { tr("Screenshot") } else { tr("Picture") };
             let path = own.join(format!("{what} {}.png", date::stamp(os::util::local_now())));
+            let tmp = PendingPng::reserve(&own)?;
             match png {
-                Some(b) => smooth_core::store::write_atomic(&path, b).ok()?,
-                None => os::image::save_png(&path, p).ok()?,
+                Some(b) => std::fs::write(&tmp.0, b).ok()?,
+                None => os::image::save_png(&tmp.0, p).ok()?,
             }
+            pending = Some(tmp);
             path
         }
     };
     let k = (BIG as f32 / p.w.max(p.h) as f32).min(1.0);
+    let bytes = pending.as_ref().map_or(&path, |p| &p.0).metadata().ok()?.len();
     Some(Copied {
-        picture: Some(Picture { w: p.w, h: p.h, bytes: path.metadata().map_or(0, |m| m.len()), shot }),
-        small: shot.then(|| p.shrink((p.w as f32 * k) as u32, (p.h as f32 * k) as u32)),
+        pending,
+        session: Arc::downgrade(queue),
+        picture: Some(Picture { w: p.w, h: p.h, bytes, shot }),
+        small: (shot && preview).then(|| p.shrink((p.w as f32 * k) as u32, (p.h as f32 * k) as u32)),
         kind: StashKind::Image(path.to_string_lossy().into_owned()),
     })
+}
+
+#[test]
+fn pending_history_cannot_outlive_its_session_or_revive_a_deleted_image() {
+    let root = std::env::temp_dir().join(format!("monolith-stage-{}-{}", std::process::id(), os::util::now()));
+    std::fs::create_dir(&root).unwrap();
+    let path = root.join("shot.png");
+    let queue = Arc::new(ClipQueue::default());
+    let item = |pending| Copied { session: Arc::downgrade(&queue), pending, kind: StashKind::Image(path.to_string_lossy().into_owned()), small: None, picture: None };
+    let first = PendingPng::reserve(&root).unwrap();
+    let second = PendingPng::reserve(&root).unwrap();
+    let com = unsafe { windows::Win32::System::Com::CoInitializeEx(None, windows::Win32::System::Com::COINIT_MULTITHREADED) };
+    let pixels = Pixels { w: 5, h: 3, bgra: (0..15).flat_map(|i| [i * 10, 34, 222 - i, 255]).collect() };
+    os::image::save_png(&first.0, &pixels).unwrap();
+    item(Some(first)).publish().unwrap();
+    item(Some(second)).publish().unwrap();
+    assert_eq!(os::image::load(path.to_str().unwrap(), 0).unwrap(), pixels);
+    if com.is_ok() {
+        unsafe {
+            windows::Win32::System::Com::CoUninitialize();
+        }
+    }
+    let stale = item(None);
+    std::fs::remove_file(&path).unwrap();
+    assert!(stale.publish().is_none());
+    let tmp = PendingPng::reserve(&root).unwrap();
+    queue.closed.store(true, SeqCst);
+    assert!(item(Some(tmp)).publish().is_none());
+    assert!(!root.exists());
 }
 
 /// What to sample on a stats tick.

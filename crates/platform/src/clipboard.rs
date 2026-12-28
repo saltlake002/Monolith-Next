@@ -89,8 +89,18 @@ pub fn read(owner: isize) -> Option<Clip> {
 /// Several notifications may refer to the same clipboard contents. Check while
 /// open, before copying or decoding a potentially large bitmap. Zero is unknown.
 pub fn read_changed(owner: isize, last: &mut u32) -> Option<Clip> {
+    read_except(owner, last, 0)
+}
+pub fn sequence() -> u32 {
+    unsafe { GetClipboardSequenceNumber() }
+}
+/// Verify ownership under OpenClipboard as well. It can change during a delayed read.
+pub fn read_except(reader: isize, last: &mut u32, ignore: isize) -> Option<Clip> {
     unsafe {
-        let _open = Open::new(owner)?;
+        let _open = Open::new(reader)?;
+        if ignore != 0 && owner() == ignore {
+            return None;
+        }
         let sequence = GetClipboardSequenceNumber();
         if sequence != 0 && sequence == *last {
             return None;
@@ -194,16 +204,44 @@ fn as_dib(p: &Pixels) -> Vec<u8> {
     }
     b
 }
-fn put(format: u32, data: &[u8]) -> bool {
+/// Prepare the entire crop before opening or clearing the system clipboard.
+pub fn write_image(owner: isize, p: &Pixels) -> bool {
+    if p.w == 0 || p.h == 0 || (p.w as usize).checked_mul(p.h as usize).and_then(|n| n.checked_mul(4)) != Some(p.bgra.len()) {
+        return false;
+    }
+    let data = as_dib(p);
     unsafe {
-        let Ok(g) = GlobalAlloc(GMEM_MOVEABLE, data.len()) else { return false };
+        let Some(g) = prepare(&data) else { return false };
+        if let Some(_open) = Open::new(owner) {
+            if EmptyClipboard().is_ok() && SetClipboardData(CF_DIB.0 as u32, Some(HANDLE(g.0))).is_ok() {
+                return true;
+            }
+        }
+        let _ = GlobalFree(Some(g));
+        false
+    }
+}
+fn prepare(data: &[u8]) -> Option<HGLOBAL> {
+    unsafe {
+        let g = GlobalAlloc(GMEM_MOVEABLE, data.len()).ok()?;
         let p = GlobalLock(g) as *mut u8;
         if p.is_null() {
-            return false;
+            let _ = GlobalFree(Some(g));
+            return None;
         }
         std::ptr::copy_nonoverlapping(data.as_ptr(), p, data.len());
         let _ = GlobalUnlock(g);
-        SetClipboardData(format, Some(HANDLE(g.0))).is_ok()
+        Some(g)
+    }
+}
+fn put(format: u32, data: &[u8]) -> bool {
+    unsafe {
+        let Some(g) = prepare(data) else { return false };
+        if SetClipboardData(format, Some(HANDLE(g.0))).is_ok() {
+            return true;
+        }
+        let _ = GlobalFree(Some(g));
+        false
     }
 }
 pub fn write(owner: isize, c: &Clip) -> bool {
@@ -233,6 +271,13 @@ pub fn write(owner: isize, c: &Clip) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn opaque_snip_round_trips_without_opening_the_clipboard() {
+        let p = Pixels { w: 3, h: 3, bgra: (0..9).flat_map(|i| [i * 12, 41, 255 - i, 255]).collect() };
+        let bytes = as_dib(&p);
+        assert_eq!(&bytes[40..52], &p.bgra[24..]);
+        assert_eq!(dib(&bytes), Some(p));
+    }
     #[test]
     fn transparent_pictures_lie_on_white() {
         // Clear, half red (premultiplied), solid blue, above a row of black.
