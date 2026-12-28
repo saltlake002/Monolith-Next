@@ -25,6 +25,7 @@ pub struct Gfx {
     pub shared: Rc<Shared>,
     /// Bumped when the graphics device is replaced; every surface must be painted again.
     generation: Cell<u64>,
+    pub(crate) ripples: std::cell::OnceCell<crate::optics::ripple::Worker>,
     pub(crate) optics: std::cell::OnceCell<crate::optics::Worker>,
 }
 
@@ -55,6 +56,7 @@ impl Gfx {
             let device = factory.CreateDevice(&d3d.cast::<IDXGIDevice>()?)?;
             let surfaces = compositor.cast::<ICompositorInterop>()?.CreateGraphicsDevice(&device)?;
             Ok(Rc::new(Gfx {
+                ripples: Default::default(),
                 optics: Default::default(),
                 compositor,
                 shared: Rc::new(Shared::new(&factory)?),
@@ -67,7 +69,12 @@ impl Gfx {
         }
     }
     /// If thread creation fails glass keeps its compositor material.
-    pub fn start_optics(&self, wake: impl Fn() + Send + 'static) {
+    pub fn start_optics(&self, wake: impl Fn() + Clone + Send + 'static) {
+        if self.ripples.get().is_none() {
+            if let Ok(worker) = crate::optics::ripple::Worker::start(wake.clone()) {
+                let _ = self.ripples.set(worker);
+            }
+        }
         if self.optics.get().is_none() {
             if let Ok(worker) = crate::optics::Worker::start(wake) {
                 let _ = self.optics.set(worker);

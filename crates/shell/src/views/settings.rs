@@ -209,8 +209,11 @@ fn rows(l: &mut List, p: Page) {
             );
             l.note(tr("Rest at the top centre to preview controls. Move away to close."));
             l.button(tr("Control center"), if st.control_key { "Ctrl + Alt + Space" } else { tr("Click the island") }, tr("Open"), Act::Open(What::Control));
+            l.toggle(tr("Music"), "", cfg.home.media, |c| c.home.media ^= true);
             l.button(tr("Screenshot"), &capture_status(st.capture_key), tr("Open"), Act::Capture);
             l.note(tr("Before selecting, press Tab to include other screens. Press Ctrl + X or F3 to pin, or Enter to copy."));
+            l.section(tr("Focus"));
+            l.pick(tr("Length"), "", picks!(cfg.home.focus_minutes, home.focus_minutes; "15" => 15, "25" => 25, "45" => 45, "60" => 60, "90" => 90));
         }
         Page::Search => {
             l.section(tr("Search"));

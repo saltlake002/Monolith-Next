@@ -451,6 +451,14 @@ impl Glass {
         self.rays.borrow().is_some()
     }
 
+    /// Keep the displayed pixels for a fade, but revoke in-flight work.
+    /// Clear this lens before the next reveal to get a fresh ticket.
+    pub fn freeze_refraction(&self) {
+        if let Some((_, lens)) = self.rays.borrow().as_ref() {
+            lens.freeze();
+        }
+    }
+
     pub fn clear_refraction(&self) {
         if let Some((_, rays)) = self.rays.take() {
             rays.detach(&self.refract_layer);
@@ -599,9 +607,7 @@ impl Glass {
         }
         self.visible.set(false);
         // The composition layer can fade on its own. Revoke the capture immediately.
-        if let Some((_, lens)) = self.rays.borrow().as_ref() {
-            lens.freeze();
-        }
+        self.freeze_refraction();
         self.fade_until.set(Some(Instant::now() + time));
         fade(&self.root, None, 0.0, time, Duration::ZERO)?;
         zoom(&self.root, None, 0.96, time)

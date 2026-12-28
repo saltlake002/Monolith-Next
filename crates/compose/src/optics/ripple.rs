@@ -8,6 +8,7 @@ use crate::gfx::{Gfx, Layer};
 use smooth_shapes::color::Color;
 use smooth_shapes::{rect, Rect};
 use std::rc::Rc;
+use std::sync::{mpsc, Arc, Mutex, Weak};
 use std::time::{Duration, Instant};
 use windows::core::Result;
 use windows::Win32::Graphics::Gdi::*;
@@ -34,6 +35,7 @@ pub struct Screen {
     pub capture: bool,
 }
 
+#[derive(Clone, Copy)]
 enum Mode {
     EdgeWake { origin_x: f32, started: Instant, duration: Duration },
     EdgeDwell { center_x: f32, pill_w: f32, started: Instant, duration: Duration },
@@ -42,20 +44,65 @@ enum Mode {
     PillLand { pill_local: Rect, radius: f32, started: Instant, duration: Duration },
 }
 
-struct Active {
+struct Frame {
+    source: Option<OutputBounds>,
     patch_dip: Rect,
     scale: f32,
     buf_w: u32,
     buf_h: u32,
     bg: Option<BackdropPatch>,
     out: Vec<u8>,
+}
+
+// Each animation owns exactly one buffer. A replacement gets a new mailbox,
+// so a late capture can never paint over a new ripple or a suspended display.
+type Mailbox = Mutex<Option<Frame>>;
+struct Job {
+    frame: Frame,
     mode: Mode,
+    ready: Weak<Mailbox>,
+}
+
+#[derive(Clone)]
+pub(crate) struct Worker(mpsc::SyncSender<Job>);
+
+impl Worker {
+    pub(crate) fn start(wake: impl Fn() + Send + 'static) -> std::io::Result<Self> {
+        let (tx, rx) = mpsc::sync_channel::<Job>(8);
+        std::thread::Builder::new().name("ripple".into()).spawn(move || {
+            for Job { mut frame, mode, ready } in rx {
+                if ready.strong_count() == 0 {
+                    continue;
+                }
+                if let Some(output) = frame.source.take() {
+                    frame.bg = capture_backdrop(output, frame.patch_dip, frame.scale, frame.buf_w, frame.buf_h);
+                }
+                if ready.strong_count() == 0 {
+                    continue;
+                }
+                frame.out.resize((frame.buf_w * frame.buf_h * 4) as usize, 0);
+                render_active(&mut frame, mode, Instant::now());
+                if let Some(slot) = ready.upgrade() {
+                    *slot.lock().unwrap() = Some(frame);
+                    wake();
+                }
+            }
+        })?;
+        Ok(Self(tx))
+    }
+}
+
+struct Active {
+    mode: Mode,
+    ready: Arc<Mailbox>,
+    pending: bool,
     last_paint: Option<Instant>,
 }
 
 /// One reusable compositor layer driving a single pure-optical refraction ripple.
 pub struct Ripple {
     layer: Layer,
+    worker: Option<Worker>,
     active: Option<Active>,
 }
 
@@ -64,7 +111,7 @@ impl Ripple {
         let layer = gfx.layer()?;
         layer.visual.SetIsVisible(false)?;
         parent.Children()?.InsertAtTop(&layer.visual)?;
-        Ok(Self { layer, active: None })
+        Ok(Self { layer, worker: gfx.ripples.get().cloned(), active: None })
     }
 
     pub fn recolor(&mut self, _accent: Color) {}
@@ -115,7 +162,6 @@ impl Ripple {
         let now = Instant::now();
         act.mode = Mode::DwellBurst { center_x, pill_w, started: now, duration };
         act.last_paint = None;
-        let _ = self.paint_now(now);
     }
 
     /// Smoothly relax an active dwell meniscus without disturbing a wake or release ripple.
@@ -135,7 +181,6 @@ impl Ripple {
         }
         act.mode = Mode::DwellRelax { center_x, pill_w, peak_p, started: now, duration };
         act.last_paint = None;
-        let _ = self.paint_now(now);
     }
 
     /// Capsule-conformal micro refraction ripple when a screenshot lands in the pill.
@@ -157,56 +202,71 @@ impl Ripple {
             return;
         }
         let (buf_w, buf_h) = sim_size(patch_dip, screen.scale);
-        let bg = screen.capture.then(|| capture_backdrop(screen.output, patch_dip, screen.scale, buf_w, buf_h)).flatten();
-        let out = vec![0u8; (buf_w * buf_h * 4) as usize];
-        self.active = Some(Active { patch_dip, scale: screen.scale, buf_w, buf_h, bg, out, mode, last_paint: None });
-        let _ = self.paint_now(Instant::now());
+        self.clear();
+        if self.worker.is_none() {
+            return;
+        }
+        let frame = Frame { source: screen.capture.then_some(screen.output), patch_dip, scale: screen.scale, buf_w, buf_h, bg: None, out: Vec::new() };
+        self.active = Some(Active { mode, ready: Arc::new(Mutex::new(Some(frame))), pending: false, last_paint: None });
     }
 
-    /// Advance the active ripple at ~60 fps. Returns the next wake deadline while animating.
     pub fn tick(&mut self, now: Instant) -> Option<Instant> {
-        let act = self.active.as_ref()?;
-        if act.finished(now) {
+        let act = self.active.as_mut()?;
+        let end = act.deadline();
+        if now >= end {
             self.clear();
             return None;
+        }
+        if act.pending {
+            let frame = act.ready.lock().unwrap().take();
+            // Completion wakes the UI. Keep only the expiry alarm while busy.
+            let Some(frame) = frame else { return Some(end) };
+            act.pending = false;
+            // A transition invalidates a pending frame but reuses its background.
+            if act.last_paint.is_some() && Self::upload(&self.layer, &frame).is_err() {
+                self.clear();
+                return None;
+            }
+            *act.ready.lock().unwrap() = Some(frame);
         }
         if let Some(last) = act.last_paint {
+            if let Mode::EdgeDwell { started, duration, .. } = act.mode {
+                if last >= started + duration {
+                    return Some(end);
+                }
+            }
             let next = last + FRAME_INTERVAL;
             if now < next {
-                return Some(next);
+                return Some(next.min(end));
             }
         }
-        if self.paint_now(now).is_err() {
+        let frame = act.ready.lock().unwrap().take().expect("idle ripple owns frame");
+        let job = Job { frame, mode: act.mode, ready: Arc::downgrade(&act.ready) };
+        if self.worker.as_ref()?.0.try_send(job).is_err() {
             self.clear();
             return None;
         }
-        self.active.as_ref().map(|_| now + FRAME_INTERVAL)
+        act.pending = true;
+        act.last_paint = Some(now);
+        Some(end)
     }
 
-    fn paint_now(&mut self, now: Instant) -> Result<()> {
-        let Some(act) = self.active.as_mut() else { return Ok(()) };
-        if act.finished(now) {
-            self.clear();
-            return Ok(());
-        }
-        render_active(act, now);
-        act.last_paint = Some(now);
+    fn upload(layer: &Layer, act: &Frame) -> Result<()> {
         let (bw, bh) = (act.buf_w, act.buf_h);
         let px = &act.out;
         let mut uploaded = false;
-        self.layer.paint(bw as f32, bh as f32, 1.0, |p| {
+        layer.paint(bw as f32, bh as f32, 1.0, |p| {
             uploaded = p.draw_bgra(bw, bh, px);
         })?;
         if !uploaded {
-            self.clear();
-            return Ok(());
+            return Err(windows::core::Error::empty());
         }
-        self.layer.stretch()?;
+        layer.stretch()?;
         let r = act.patch_dip;
         let k = act.scale;
-        self.layer.visual.SetOffset(Vector3 { X: (r.x * k).round(), Y: (r.y * k).round(), Z: 0.0 })?;
-        self.layer.visual.SetSize(Vector2 { X: (r.w * k).round().max(1.0), Y: (r.h * k).round().max(1.0) })?;
-        self.layer.visual.SetIsVisible(true)
+        layer.visual.SetOffset(Vector3 { X: (r.x * k).round(), Y: (r.y * k).round(), Z: 0.0 })?;
+        layer.visual.SetSize(Vector2 { X: (r.w * k).round().max(1.0), Y: (r.h * k).round().max(1.0) })?;
+        layer.visual.SetIsVisible(true)
     }
 }
 
@@ -244,12 +304,12 @@ impl RippleStage {
 }
 
 impl Active {
-    fn finished(&self, now: Instant) -> bool {
+    fn deadline(&self) -> Instant {
         match self.mode {
             Mode::EdgeWake { started, duration, .. } | Mode::DwellRelax { started, duration, .. } | Mode::DwellBurst { started, duration, .. } | Mode::PillLand { started, duration, .. } => {
-                now.saturating_duration_since(started) >= duration
+                started + duration
             }
-            Mode::EdgeDwell { started, duration, .. } => now.saturating_duration_since(started) >= duration + Duration::from_secs(2),
+            Mode::EdgeDwell { started, duration, .. } => started + duration + Duration::from_secs(2),
         }
     }
 }
@@ -346,27 +406,23 @@ fn ease_out_cubic(t: f32) -> f32 {
 }
 
 #[inline]
-fn sample_channel(bg: &[u8], stride: usize, max_x: i32, max_y: i32, fx: f32, fy: f32, ch: usize) -> f32 {
-    let x0 = (fx.floor() as i32).clamp(0, max_x);
-    let y0 = (fy.floor() as i32).clamp(0, max_y);
-    let x1 = (x0 + 1).min(max_x);
-    let y1 = (y0 + 1).min(max_y);
-    let tx = (fx - x0 as f32).clamp(0.0, 1.0);
-    let ty = (fy - y0 as f32).clamp(0.0, 1.0);
-    let r0 = y0 as usize * stride;
-    let r1 = y1 as usize * stride;
-    let c00 = bg[(r0 + x0 as usize) * 4 + ch] as f32;
-    let c10 = bg[(r0 + x1 as usize) * 4 + ch] as f32;
-    let c01 = bg[(r1 + x0 as usize) * 4 + ch] as f32;
-    let c11 = bg[(r1 + x1 as usize) * 4 + ch] as f32;
-    let top = c00 + (c10 - c00) * tx;
-    let bot = c01 + (c11 - c01) * tx;
-    top + (bot - top) * ty
-}
-
-#[inline]
 fn sample_rgb_bilinear(bg: &[u8], stride: usize, max_x: i32, max_y: i32, fx: f32, fy: f32) -> (f32, f32, f32) {
-    (sample_channel(bg, stride, max_x, max_y, fx, fy, 0), sample_channel(bg, stride, max_x, max_y, fx, fy, 1), sample_channel(bg, stride, max_x, max_y, fx, fy, 2))
+    // Clamp before truncation so all three channels share one bilinear footprint.
+    let fx = fx.clamp(0., max_x as f32);
+    let fy = fy.clamp(0., max_y as f32);
+    let (x, y) = (fx as usize, fy as usize);
+    let (tx, ty) = (fx - x as f32, fy - y as f32);
+    let right = (x + 1).min(max_x as usize);
+    let r0 = y * stride;
+    let r1 = (y + 1).min(max_y as usize) * stride;
+    let pixels = bg.as_chunks::<4>().0;
+    let (a, b, c, d) = (pixels[r0 + x], pixels[r0 + right], pixels[r1 + x], pixels[r1 + right]);
+    let channel = |ch: usize| {
+        let top = a[ch] as f32 + (b[ch] as f32 - a[ch] as f32) * tx;
+        let bot = c[ch] as f32 + (d[ch] as f32 - c[ch] as f32) * tx;
+        top + (bot - top) * ty
+    };
+    (channel(0), channel(1), channel(2))
 }
 
 /// 5-band continuous Cauchy chromatic dispersion of real background pixels:
@@ -384,15 +440,15 @@ fn sample_cauchy(bg: &BackdropPatch, fx: f32, fy: f32, dx: f32, dy: f32, spread:
     let bx = fx + dx;
     let by = fy + dy;
 
-    let r = sample_channel(&bg.bgra, stride, max_x, max_y, bx - cx, by - cy, 2) * 0.58
-        + sample_channel(&bg.bgra, stride, max_x, max_y, bx - hx, by - hy, 2) * 0.34
-        + sample_channel(&bg.bgra, stride, max_x, max_y, bx, by, 2) * 0.08;
-    let g = sample_channel(&bg.bgra, stride, max_x, max_y, bx - hx, by - hy, 1) * 0.20
-        + sample_channel(&bg.bgra, stride, max_x, max_y, bx, by, 1) * 0.60
-        + sample_channel(&bg.bgra, stride, max_x, max_y, bx + hx, by + hy, 1) * 0.20;
-    let b = sample_channel(&bg.bgra, stride, max_x, max_y, bx, by, 0) * 0.08
-        + sample_channel(&bg.bgra, stride, max_x, max_y, bx + hx, by + hy, 0) * 0.34
-        + sample_channel(&bg.bgra, stride, max_x, max_y, bx + cx, by + cy, 0) * 0.58;
+    let tap = |x, y| sample_rgb_bilinear(&bg.bgra, stride, max_x, max_y, x, y);
+    let (_, _, r0) = tap(bx - cx, by - cy);
+    let (_, g1, r1) = tap(bx - hx, by - hy);
+    let (b2, g2, r2) = tap(bx, by);
+    let (b3, g3, _) = tap(bx + hx, by + hy);
+    let (b4, _, _) = tap(bx + cx, by + cy);
+    let r = r0 * 0.58 + r1 * 0.34 + r2 * 0.08;
+    let g = g1 * 0.20 + g2 * 0.60 + g3 * 0.20;
+    let b = b2 * 0.08 + b3 * 0.34 + b4 * 0.58;
     [r * (1.0 / 255.0), g * (1.0 / 255.0), b * (1.0 / 255.0)]
 }
 
@@ -408,12 +464,12 @@ fn pack_premul(r: f32, g: f32, b: f32, a: f32) -> [u8; 4] {
     [q(b), q(g), q(r), au]
 }
 
-fn render_active(act: &mut Active, now: Instant) {
+fn render_active(act: &mut Frame, mode: Mode, now: Instant) {
     let patch = act.patch_dip;
     let (bw, bh) = (act.buf_w, act.buf_h);
     let bg = act.bg.as_ref();
     let out = &mut act.out;
-    match act.mode {
+    match mode {
         Mode::EdgeWake { origin_x, started, duration } => {
             let t = (now.saturating_duration_since(started).as_secs_f32() / duration.as_secs_f32().max(0.001)).clamp(0.0, 1.0);
             render_edge_wave(out, bg, patch, bw, bh, origin_x, 190.0, 80.0, t, 1.0);
@@ -455,7 +511,7 @@ pub fn render_edge_wave(out: &mut [u8], bg: Option<&BackdropPatch>, patch: Rect,
     let has_w2 = t > 0.15;
     let r2 = 0.04 + 0.80 * ease_out_cubic(t2);
     let sigma2 = 0.092;
-    let env2 = if has_w2 { smooth(t2 / 0.14) * (1.0 - smooth((t2 - 0.14) / 0.86)) * 0.48 * intensity } else { 0.0 };
+    let env2 = if has_w2 { smooth(t2 / 0.14) * (1.0 - smooth((t2 - 0.14) / 0.86)) * 0.34 * intensity } else { 0.0 };
 
     let dip_per_x = patch.w / bw.max(1) as f32;
     let dip_per_y = patch.h / bh.max(1) as f32;
@@ -483,8 +539,12 @@ pub fn render_edge_wave(out: &mut [u8], bg: Option<&BackdropPatch>, patch: Rect,
             }
             let dx_dip = xd - origin_x;
             let ux = dx_dip * inv_rx;
-            let rho = ux.hypot(uy);
+            let rho = (ux * ux + uy * uy).sqrt();
 
+            if yd > 5.0 && rho > r1 + 4.0 * sigma1 {
+                out[(row + x as usize) * 4..][..4].fill(0);
+                continue;
+            }
             // Physical wave height H, radial slope dH/dr (Snell deflection), and curvature d²H/dr² (caustics).
             let d1 = (rho - r1) / sigma1;
             let h1 = (-0.5 * d1 * d1).exp();
@@ -503,9 +563,7 @@ pub fn render_edge_wave(out: &mut [u8], bg: Option<&BackdropPatch>, patch: Rect,
             let curvature = curv1 * env + curv2 * 0.7;
 
             // Razor-thin colorless wet-glass meniscus glint right at y = 0..2.5 DIP.
-            let fil_x = (-(dx_dip / fil_half.max(1.0)).powi(2) * 1.6).exp();
-            let fil_y = (-yd * yd * 0.28).exp();
-            let filament = fil_x * fil_y * fil_env * 0.42;
+            let filament = if yd < 6.0 { (-(dx_dip / fil_half).powi(2) * 1.6 - yd * yd * 0.28).exp() * fil_env * 0.42 } else { 0.0 };
 
             let disp_mag = slope.abs();
             if crest < 0.006 && disp_mag < 0.006 && filament < 0.006 {
@@ -519,7 +577,7 @@ pub fn render_edge_wave(out: &mut [u8], bg: Option<&BackdropPatch>, patch: Rect,
             // Directional studio-top Fresnel glint off the curved water wave face (pure colorless light).
             let light_dot = (-0.30 * nx - 0.95 * ny) * slope;
             let spec_glint = light_dot.max(0.0).powf(1.55) * 0.30 + filament * mask;
-            let shade_lip = (-light_dot).max(0.0) * 0.16 * mask;
+            let shade_lip = (-light_dot).max(0.0) * 0.04 * mask;
 
             let (fr, fg, fb, fa) = if let Some(b) = bg {
                 // Ramp opacity to 1.0 before displacement becomes noticeable so sharp desktop text
@@ -528,8 +586,8 @@ pub fn render_edge_wave(out: &mut [u8], bg: Option<&BackdropPatch>, patch: Rect,
                 let alpha = smooth(activity / 0.28) * mask;
                 let warp_gate = smooth(activity / 0.34) * mask;
                 let shift_dip = slope * 14.5 * warp_gate;
-                let refr = sample_cauchy(b, x as f32, fy, nx * shift_dip * px_per_dip_x, ny * shift_dip * px_per_dip_y, 0.36);
-                let caustic = (1.0 + 0.18 * curvature * warp_gate).clamp(0.86, 1.24);
+                let refr = sample_cauchy(b, x as f32, fy, nx * shift_dip * px_per_dip_x, ny * shift_dip * px_per_dip_y, 0.27);
+                let caustic = 1.0 + 0.11 * curvature.max(0.0) * warp_gate;
                 let tone_mul = caustic * (1.0 - shade_lip);
                 let r = (refr[0] * tone_mul + spec_glint).min(1.0);
                 let g = (refr[1] * tone_mul + spec_glint).min(1.0);
@@ -537,9 +595,8 @@ pub fn render_edge_wave(out: &mut [u8], bg: Option<&BackdropPatch>, patch: Rect,
                 (r, g, bl, alpha)
             } else {
                 // Solid / wallpaper fallback: pure delicate colorless glass meniscus & Fresnel wave.
-                let lum = if spec_glint >= shade_lip { 1.0 } else { 0.08 };
-                let alpha = (spec_glint * 0.85 + shade_lip * 0.65 + crest * 0.08).clamp(0.0, 0.55) * mask;
-                (lum, lum, lum, alpha)
+                let alpha = (spec_glint * 0.85 + crest * 0.055).clamp(0.0, 0.55) * mask;
+                (1.0, 1.0, 1.0, alpha)
             };
             out[(row + x as usize) * 4..][..4].copy_from_slice(&pack_premul(fr, fg, fb, fa));
         }
@@ -580,18 +637,20 @@ pub fn render_edge_dwell(out: &mut [u8], bg: Option<&BackdropPatch>, patch: Rect
             }
             let dx_dip = xd - center_x;
             let ux = dx_dip * inv_hw;
-            let rho = ux.hypot(uy);
+            let rho = (ux * ux + uy * uy).sqrt();
             if rho > 1.75 {
                 out[(row + x as usize) * 4..][..4].copy_from_slice(&[0, 0, 0, 0]);
                 continue;
             }
+            // Fade both the sample offset and its coverage to zero before the crop.
+            let mask = mask * (1.0 - smooth((rho - 1.02) / 0.73));
             // Convex liquid lens swelling from y = 0: bends real background pixels with Cauchy dispersion.
             let dome = (-0.5 * rho * rho * 1.65).exp();
             let rim = (-((rho - 0.85) / 0.18).powi(2)).exp();
             let slope = rho * dome * e;
 
             // Razor-crisp pure white glass edge reflection along y = 0..2.5 DIP.
-            let fil = (-ux * ux * 1.4).exp() * (-yd * yd * 0.25).exp() * (0.22 + 0.48 * e);
+            let fil = (-ux * ux * 1.4).exp() * (-yd * yd * 0.25).exp() * (0.62 * e);
             let rim_spec = rim * 0.24 * e;
 
             let (fr, fg, fb, fa) = if let Some(b) = bg {
@@ -600,7 +659,7 @@ pub fn render_edge_dwell(out: &mut [u8], bg: Option<&BackdropPatch>, patch: Rect
                 let alpha = smooth(activity / 0.28) * mask;
                 let warp_gate = smooth(activity / 0.36) * mask;
                 let shift_dip = slope * 9.5 * warp_gate;
-                let refr = sample_cauchy(b, x as f32, fy, ux * inv_r * shift_dip * px_per_dip_x, (uy * inv_r * 0.70 + 0.30) * shift_dip * px_per_dip_y, 0.36);
+                let refr = sample_cauchy(b, x as f32, fy, ux * inv_r * shift_dip * px_per_dip_x, (uy * inv_r * 0.70 + 0.30) * shift_dip * px_per_dip_y, 0.27);
                 let caustic = 1.0 + 0.12 * dome * e * warp_gate;
                 let spec = ((fil + rim_spec) * mask).min(0.55);
                 let r = (refr[0] * caustic + spec).min(1.0);
@@ -694,24 +753,23 @@ pub fn render_pill_land(out: &mut [u8], bg: Option<&BackdropPatch>, patch: Rect,
             let (nx, ny) = round_box_normal_2d(px, py, hw, hh, r);
             let light_dot = (-0.30 * nx - 0.95 * ny) * slope;
             let spec_glint = light_dot.max(0.0).powf(1.55) * 0.28 + rim_flash * mask;
-            let shade_lip = (-light_dot).max(0.0) * 0.16 * mask;
+            let shade_lip = (-light_dot).max(0.0) * 0.04 * mask;
 
             let (fr, fg, fb, fa) = if let Some(b) = bg {
                 let activity = disp_mag * 3.6 + crest * 1.8 + rim_flash * 2.0;
                 let alpha = smooth(activity / 0.28) * mask;
                 let warp_gate = smooth(activity / 0.34) * mask;
                 let shift_dip = slope * 12.5 * warp_gate;
-                let refr = sample_cauchy(b, x as f32, fy, nx * shift_dip * px_per_dip_x, ny * shift_dip * px_per_dip_y, 0.36);
-                let caustic = (1.0 + 0.18 * curvature * warp_gate).clamp(0.86, 1.24);
+                let refr = sample_cauchy(b, x as f32, fy, nx * shift_dip * px_per_dip_x, ny * shift_dip * px_per_dip_y, 0.27);
+                let caustic = 1.0 + 0.11 * curvature.max(0.0) * warp_gate;
                 let tone_mul = caustic * (1.0 - shade_lip);
                 let r = (refr[0] * tone_mul + spec_glint).min(1.0);
                 let g = (refr[1] * tone_mul + spec_glint).min(1.0);
                 let bl = (refr[2] * tone_mul + spec_glint).min(1.0);
                 (r, g, bl, alpha)
             } else {
-                let lum = if spec_glint >= shade_lip { 1.0 } else { 0.08 };
-                let alpha = (spec_glint * 0.85 + shade_lip * 0.65 + crest * 0.08).clamp(0.0, 0.52) * mask;
-                (lum, lum, lum, alpha)
+                let alpha = (spec_glint * 0.85 + crest * 0.055).clamp(0.0, 0.52) * mask;
+                (1.0, 1.0, 1.0, alpha)
             };
             out[(row + x as usize) * 4..][..4].copy_from_slice(&pack_premul(fr, fg, fb, fa));
         }
@@ -721,6 +779,80 @@ pub fn render_pill_land(out: &mut [u8], bg: Option<&BackdropPatch>, patch: Rect,
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn outer_wave_keeps_light_surfaces_clear() {
+        let bg = uniform_backdrop(440, 124, [235; 3]);
+        let mut out = vec![0; 440 * 124 * 4];
+        for source in [Some(&bg), None] {
+            for t in [0.13, 0.35, 0.55, 0.80] {
+                render_edge_wave(&mut out, source, rect(0., 0., 440., 124.), 440, 124, 220., 190., 80., t, 1.);
+                let darkest = out.as_chunks::<4>().0.iter().map(|p| p[0] as u32 + (255 - p[3] as u32) * 235 / 255).min().unwrap();
+                assert!(darkest >= 228, "pale surface at t={t}: minimum {darkest}/235");
+            }
+        }
+    }
+
+    #[test]
+    fn outer_dwell_fades_before_the_simulation_boundary() {
+        let bg = uniform_backdrop(440, 124, [235; 3]);
+        let mut out = vec![0; 440 * 124 * 4];
+        render_edge_dwell(&mut out, Some(&bg), rect(0., 0., 440., 124.), 440, 124, 220., 243., 1.);
+        let alpha = |y: usize| out[(440 * y + 220) * 4 + 3];
+        assert!(alpha(35) > 200);
+        assert!(alpha(72) < 5, "last visible row alpha {}", alpha(72));
+        for y in 45..75 {
+            assert!(alpha(y).abs_diff(alpha(y + 1)) <= 16);
+        }
+    }
+
+    #[test]
+    fn worker_discards_revoked_jobs_and_wakes_for_the_next_animation() {
+        let (tx, rx) = mpsc::channel();
+        let worker = Worker::start(move || {
+            let _ = tx.send(());
+        })
+        .unwrap();
+        let enqueue = |ready| {
+            let frame = Frame { source: None, patch_dip: rect(0., 0., 100., 50.), scale: 1., buf_w: 100, buf_h: 50, bg: None, out: Vec::new() };
+            let mode = Mode::EdgeDwell { center_x: 50., pill_w: 80., started: Instant::now() - Duration::from_millis(50), duration: Duration::from_millis(190) };
+            worker.0.try_send(Job { frame, mode, ready }).unwrap();
+        };
+        enqueue(Weak::new());
+        let live = Arc::new(Mutex::new(None));
+        enqueue(Arc::downgrade(&live));
+        rx.recv_timeout(Duration::from_secs(3)).unwrap();
+        let frame = live.lock().unwrap().take().unwrap();
+        assert!(frame.out.as_chunks::<4>().0.iter().any(|p| p[3] > 0));
+        assert!(rx.try_recv().is_err());
+    }
+
+    #[test]
+    #[ignore = "release-only synthetic timing"]
+    fn profile_ripple() {
+        for scale in [1., 1.5] {
+            for (mode, (w, h)) in [(440., 124.), (423., 114.), (363., 161.)].into_iter().enumerate() {
+                let patch = rect(0., 0., w, h);
+                let (bw, bh) = sim_size(patch, scale);
+                let bg = striped_backdrop(bw, bh);
+                let mut out = vec![0; (bw * bh * 4) as usize];
+                let mut samples = Vec::new();
+                for i in 0..60 {
+                    let t = (i % 20) as f32 / 20.;
+                    let start = Instant::now();
+                    match mode {
+                        0 => render_edge_wave(&mut out, Some(&bg), patch, bw, bh, w / 2., 190., 80., t, 1.),
+                        1 => render_edge_dwell(&mut out, Some(&bg), patch, bw, bh, w / 2., 243., t),
+                        _ => render_pill_land(&mut out, Some(&bg), patch, bw, bh, rect(60., 8., 243., 41.), 20.5, t),
+                    }
+                    std::hint::black_box(&out);
+                    samples.push(start.elapsed());
+                }
+                samples.sort_unstable();
+                eprintln!("ripple scale {scale} mode {mode} {bw}x{bh} median {:?} p95 {:?}", samples[30], samples[57]);
+            }
+        }
+    }
 
     fn striped_backdrop(w: u32, h: u32) -> BackdropPatch {
         let mut bgra = Vec::with_capacity((w * h * 4) as usize);

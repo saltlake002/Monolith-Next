@@ -53,9 +53,9 @@ try {
                 $expected, $name = $line -split '  ', 2
                 $image = Join-Path $env:MONOLITH_EXPORT_ISLAND $name
                 if ((Get-FileHash -LiteralPath $image -Algorithm SHA256).Hash -ne $expected) {
-                    throw "Image differs from bae6161. Inspect $image on this machine."
+                    throw "Image differs from docs/next/glass.sha256. Inspect $image on this machine."
                 }
-                Write-Host "Matched bae6161  $name"
+                Write-Host "Matched docs/next/glass.sha256  $name"
             }
         } finally {
             $env:MONOLITH_EXPORT_ISLAND = $previous

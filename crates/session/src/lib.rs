@@ -137,7 +137,6 @@ impl Edge {
 pub enum Demand {
     Suspended,
     Hidden,
-    Retreat,
     Compact,
     Quiet,
     ExpandedQuiet,
@@ -148,7 +147,6 @@ pub enum Demand {
 pub enum OpticalPass {
     Idle,
     Clear,
-    LastPill,
     Visible,
 }
 
@@ -164,14 +162,10 @@ impl OpticalClock {
     pub fn schedule(&mut self, now: Instant, demand: Demand, changed: bool) -> OpticalPass {
         use OpticalPass::*;
         let interval = match demand {
-            Demand::Suspended | Demand::Hidden | Demand::Retreat => {
+            Demand::Suspended | Demand::Hidden => {
                 self.next = None;
                 if demand == Demand::Suspended && std::mem::take(&mut self.sampled) {
                     return Clear;
-                }
-                if demand == Demand::Retreat {
-                    self.sampled = true;
-                    return LastPill;
                 }
                 return Idle;
             }
@@ -310,12 +304,12 @@ mod tests {
     }
 
     #[test]
-    fn a_fade_gets_one_final_sample_and_fullscreen_clears_it_once() {
+    fn a_fade_never_resamples_and_fullscreen_clears_it_once() {
         use Demand::*;
         use OpticalPass::*;
         let mut clock = OpticalClock::default();
         let t = Instant::now();
-        for (demand, pass) in [(Compact, Visible), (Retreat, LastPill), (Hidden, Idle), (Suspended, Clear), (Suspended, Idle)] {
+        for (demand, pass) in [(Compact, Visible), (Hidden, Idle), (Hidden, Idle), (Suspended, Clear), (Suspended, Idle)] {
             assert_eq!(clock.schedule(t, demand, true), pass);
             assert_eq!(clock.deadline().is_some(), demand == Compact);
         }

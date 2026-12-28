@@ -98,7 +98,7 @@ pub struct Overlay {
     optics: monolith_session::OpticalClock,
     live: bool,
     capture_hidden: bool,
-    final_sample: bool,
+    optical_shapes: [Option<smooth_compose::Shape>; 4],
     wall: Option<Layer>,
     pub bar: Vec<(Island, Surface)>,
     /// What takes each of them over the edge and back.
@@ -155,7 +155,7 @@ impl Overlay {
             optics: Default::default(),
             live: false,
             capture_hidden: false,
-            final_sample: false,
+            optical_shapes: [None; 4],
             style: GlassStyle::new(gfx, Backdrop::Solid, scale, Self::shadow(st))?,
             wall: None,
             bar: vec![],
@@ -199,6 +199,8 @@ impl Overlay {
     /// Glass made of a blurred picture of the wallpaper; `None` for live blur or a plain colour.
     pub fn restyle(&mut self, st: &State, motion: Motion, solid: bool, wall: Option<&Rc<Bitmap>>) -> Result<()> {
         // A live lens must never capture its own window. Stay solid on affinity failure.
+        self.ripples.clear();
+        self.optical_shapes = [None; 4];
         self.live = false;
         let requested = !solid && wall.is_none();
         let excluded = win::exclude_from_capture(self.show, requested);
@@ -459,12 +461,14 @@ impl Overlay {
         let now = Instant::now();
         let time = self.carry(st, motion, from, |i| Some(side.shows(i)).filter(|on| *on != was.shows(i)));
         if side == Side::Gone {
-            // Preserve the final settled pill during its fade. The output scheduler
-            // vetoes this sample if a game or fullscreen window caused the transition.
-            self.final_sample = self.surface(Slot::Bar(Island::Pill)).is_some_and(|s| s.glass.settled(now));
-            if !self.final_sample {
-                if let Some(s) = self.surface(Slot::Bar(Island::Pill)) {
-                    s.glass.clear_refraction();
+            self.ripples.clear();
+            for slot in [Slot::Bar(Island::Pill), Slot::Pop, Slot::Sheet, Slot::Menu] {
+                if let Some(s) = self.surface(slot) {
+                    if slot == Slot::Bar(Island::Pill) && was.shows(Island::Pill) && !motion.reduced && s.glass.settled(now) {
+                        s.glass.freeze_refraction();
+                    } else {
+                        s.glass.clear_refraction();
+                    }
                 }
             }
             // Gone from the screen altogether, so the system can hand it to the video or the game.
@@ -473,6 +477,9 @@ impl Overlay {
                 win::raise(self.input);
             }
         } else if was == Side::Gone {
+            if let Some(s) = self.surface(Slot::Bar(Island::Pill)) {
+                s.glass.clear_refraction();
+            }
             self.wake();
         }
         self.mask(st);
@@ -596,7 +603,7 @@ impl Overlay {
     }
     /// Something has landed in an island: it gives way and sends a refracting chromatic ripple around its rim.
     pub fn land(&mut self, i: Island, motion: Motion) {
-        let Some((r, radius)) = self.surface(Slot::Bar(i)).filter(|_| !motion.reduced && self.side.shows(i)).map(|s| {
+        let Some((r, radius)) = self.surface(Slot::Bar(i)).filter(|_| !motion.reduced && !self.capture_hidden && !self.kept_off && self.side.shows(i)).map(|s| {
             let _ = s.glass.press(true, None).and_then(|_| s.glass.press(false, motion.bounce()));
             (s.rect, views::radius(&s.what, s.rect.h))
         }) else {
@@ -616,15 +623,17 @@ impl Overlay {
     }
 
     /// The only live sampling pass, after input and layout have settled for this turn.
-    fn update_optics(&mut self, now: Instant, active: bool, expanded: bool, changed: bool) {
+    fn update_optics(&mut self, now: Instant, active: bool, expanded: bool) {
         use monolith_session::{Demand, OpticalPass};
-        let last = std::mem::take(&mut self.final_sample);
+        // Only local geometry changes may bypass this monitor's sampling interval.
+        let slots = [Slot::Bar(Island::Pill), Slot::Pop, Slot::Sheet, Slot::Menu];
+        let shapes = slots.map(|slot| self.surface(slot).map(|s| s.glass.target()));
+        let changed = std::mem::replace(&mut self.optical_shapes, shapes) != shapes;
         let demand = match self.side {
             _ if !active || !self.live => Demand::Suspended,
-            Side::Gone if last => Demand::Retreat,
             Side::Gone => Demand::Hidden,
             _ if expanded => {
-                let mut active = [Slot::Bar(Island::Pill), Slot::Pop, Slot::Sheet, Slot::Menu].into_iter().filter_map(|slot| self.surface(slot)).filter(|s| s.glass.has_refraction()).peekable();
+                let mut active = slots.into_iter().filter_map(|slot| self.surface(slot)).filter(|s| s.glass.has_refraction()).peekable();
                 if active.peek().is_some() && active.all(|s| s.glass.quiet_refraction()) {
                     Demand::ExpandedQuiet
                 } else {
@@ -642,12 +651,12 @@ impl Overlay {
                 }
             }
         }
-        if pass == OpticalPass::Idle && (demand == Demand::Suspended || demand == Demand::Hidden && self.hide_at.is_none()) {
+        if pass == OpticalPass::Idle && (demand == Demand::Suspended || demand == Demand::Hidden) {
             return;
         }
         let output = self.output_bounds();
         let pill = Slot::Bar(Island::Pill);
-        for slot in [pill, Slot::Pop, Slot::Sheet, Slot::Menu] {
+        for slot in slots {
             let Some(s) = self.surface(slot) else { continue };
             if pass == OpticalPass::Clear || (slot != pill && self.side == Side::Gone) || (slot == pill && self.side == Side::Panel) {
                 if s.glass.has_refraction() {
@@ -664,15 +673,19 @@ impl Overlay {
     }
 
     /// Finish what was scheduled. Returns when to look again.
-    pub fn tick(&mut self, now: Instant, active: bool, expanded: bool, changed: bool) -> Option<Instant> {
-        self.update_optics(now, active, expanded, changed);
+    pub fn tick(&mut self, now: Instant, active: bool, expanded: bool) -> Option<Instant> {
+        self.update_optics(now, active, expanded);
         let mut next = self.optics.deadline();
         let mut soon = |t: Option<Instant>| {
             if let Some(t) = t {
                 next = Some(next.map_or(t, |n| n.min(t)));
             }
         };
-        soon(self.ripples.tick(now));
+        if active && !self.capture_hidden && !self.kept_off {
+            soon(self.ripples.tick(now));
+        } else {
+            self.ripples.clear();
+        }
         for s in self.bar.iter_mut().map(|b| &mut b.1).chain([&mut self.pop, &mut self.sheet, &mut self.menu, &mut self.tip].into_iter().flatten()) {
             soon(s.tick(now));
         }
@@ -729,6 +742,32 @@ impl Drop for Overlay {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn ripple_completion_survives_quick_release_and_clear() -> Result<()> {
+        let gfx = crate::test_gfx()?;
+        let (tx, rx) = std::sync::mpsc::channel();
+        gfx.start_optics(move || {
+            let _ = tx.send(());
+        });
+        let parent = gfx.compositor.CreateContainerVisual()?;
+        let mut stage = RippleStage::new(&gfx, &parent, smooth_core::color::Color::WHITE)?;
+        let screen = RippleScreen { output: smooth_compose::optics::OutputBounds { left: 0, top: 0, width: 800, height: 600 }, size_dip: (800., 600.), scale: 1., capture: false };
+        let duration = Duration::from_secs(3);
+        stage.edge.edge_dwell(screen, 400., 240., duration);
+        assert!(stage.tick(Instant::now()).is_some());
+        stage.edge.edge_dwell_release(duration);
+        assert!(!stage.edge.dwelling());
+        rx.recv_timeout(duration).unwrap();
+        // Discard the completed dwell, then upload the release through the real composition layer.
+        assert!(stage.tick(Instant::now()).is_some());
+        rx.recv_timeout(duration).unwrap();
+        assert!(stage.tick(Instant::now()).is_some());
+        assert!(stage.edge.active());
+        stage.clear();
+        assert!(stage.tick(Instant::now()).is_none());
+        Ok(())
+    }
+
     #[test]
     fn panels_grow_from_the_pill() {
         let look = smooth_platform::util::SystemLook { dark: true, transparency: true, animations: true, h24: true, locale: smooth_core::i18n::Locale::En, accent: None };

@@ -314,7 +314,22 @@ impl Config {
         Config::parse(&t)
     }
     pub fn save(&self, path: &Path) -> std::io::Result<()> {
-        let text = toml::to_string_pretty(self).map_err(std::io::Error::other)?;
+        // Preserve retired sections and keys if another build shares this file.
+        // Replace owned values as a whole so deleted accounts cannot reappear.
+        let mut merged = match std::fs::read_to_string(path) {
+            Ok(text) => text.parse::<toml::Table>().unwrap_or_default(),
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => toml::Table::new(),
+            Err(e) => return Err(e),
+        };
+        for (key, value) in toml::Table::try_from(self).map_err(std::io::Error::other)? {
+            match (merged.get_mut(&key), value) {
+                (Some(toml::Value::Table(old)), toml::Value::Table(new)) => old.extend(new),
+                (_, value) => {
+                    merged.insert(key, value);
+                }
+            }
+        }
+        let text = toml::to_string_pretty(&merged).map_err(std::io::Error::other)?;
         crate::store::write_atomic(path, text.as_bytes())
     }
 }
@@ -322,6 +337,23 @@ impl Config {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn save_keeps_retired_keys_but_replaces_account_preferences() {
+        let path = std::env::temp_dir().join(format!("monolith-config-{}-{}.toml", std::process::id(), std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_nanos()));
+        std::fs::write(&path, "[home]\nmedia = false\nlegacy = 7\n[old]\ncolor = 'blue'\n[ai.accounts]\nclaude = 'hidden'\n").unwrap();
+        let mut cfg = Config::load(&path);
+        cfg.home.focus_minutes = 45;
+        cfg.ai.accounts.clear();
+        cfg.save(&path).unwrap();
+        let stored = std::fs::read_to_string(&path).unwrap();
+        std::fs::remove_file(path).unwrap();
+        let tree = stored.parse::<toml::Table>().unwrap();
+        assert_eq!(tree["old"]["color"].as_str(), Some("blue"));
+        assert_eq!(tree["home"]["legacy"].as_integer(), Some(7));
+        assert!(!cfg.home.media);
+        assert_eq!(Config::parse(&stored), cfg);
+    }
 
     #[test]
     fn round_trip() {

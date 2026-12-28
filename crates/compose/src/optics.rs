@@ -382,10 +382,10 @@ fn lens_rows(frame: FullFrame, radius: f32, sub_lenses: &[Shape], k: f32, start:
             let slope = (1.0 - nz).clamp(0.0, 1.0).sqrt();
             let rim_taper = smooth(d_outer / (0.85 * k.max(0.5)));
             let meniscus_band = 1.0 - smooth((z_dip - if small_capsule { 11.0 } else { 20.0 }) / 6.5);
-            let disp_gain = if small_capsule { 0.44 } else { 0.38 };
+            let disp_gain = if small_capsule { 0.33 } else { 0.28 };
             let disp_scale = disp_gain * rim_taper * meniscus_band * smooth((slope - 0.08) / 0.24);
-            let cx16 = (dx * disp_scale * 16.0).round().clamp(-124.0, 124.0) as i8;
-            let cy16 = (dy * disp_scale * 16.0).round().clamp(-124.0, 124.0) as i8;
+            let cx16 = (dx * disp_scale * 16.0).round().clamp(-92.0, 92.0) as i8;
+            let cy16 = (dy * disp_scale * 16.0).round().clamp(-92.0, 92.0) as i8;
 
             // --- iOS 27 TOP-TO-BOTTOM OBSIDIAN-TO-LIQUID-GLASS TRANSMISSION CURVE ---
             // Calibrated directly to Apple's iOS 27 / macOS 27 Siri AI floating sheets & Dynamic Island capsules:

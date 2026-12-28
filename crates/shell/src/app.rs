@@ -165,6 +165,7 @@ pub struct App {
     control_requested: bool,
     pub game: bool,
     visible: bool,
+    display_changing: bool,
     visibility: monolith_session::Visibility,
     capture_binding: win::CaptureBinding,
     listening: bool,
@@ -254,6 +255,7 @@ impl App {
             control_requested: false,
             game: false,
             visible: true,
+            display_changing: false,
             visibility: Default::default(),
             capture_binding: win::CaptureBinding::default(),
             listening: false,
@@ -367,7 +369,7 @@ impl App {
     }
 
     pub(crate) fn desktop(&self) -> Desktop<'_> {
-        Desktop { active: self.visible && !self.game && !self.run.hands_off, covered: &self.covered }
+        Desktop { active: self.visible && !self.display_changing && !self.game && !self.run.hands_off, covered: &self.covered }
     }
 
     pub fn request_capture(&mut self) {
@@ -428,7 +430,6 @@ impl App {
             s.capture_hidden(self.capture.editing(), self.game);
         }
         self.sync_input();
-        let changed = self.dirty & topic::VIEW != 0;
         if self.dirty != 0 {
             self.aside();
             let dirty = std::mem::take(&mut self.dirty);
@@ -437,9 +438,9 @@ impl App {
         let now = Instant::now();
         let mut next = None::<Instant>;
         for s in &mut self.screens {
-            let active = self.visible && !self.game && !self.capture.editing() && !self.covered.contains(&s.m.id);
+            let active = self.visible && !self.display_changing && !self.game && !self.capture.editing() && !self.covered.contains(&s.m.id);
             let expanded = [&self.shown.panel, &self.shown.menu].into_iter().flatten().any(|p| p.monitor == s.m.id);
-            if let Some(t) = s.tick(now, active, expanded, changed) {
+            if let Some(t) = s.tick(now, active, expanded) {
                 next = Some(next.map_or(t, |n| n.min(t)));
             }
         }
@@ -680,7 +681,10 @@ impl App {
             }
             Tick::Save => self.save(),
             Tick::Restyle => self.restyle(),
-            Tick::Display => self.rebuild(),
+            Tick::Display => {
+                self.display_changing = false;
+                self.rebuild();
+            }
             Tick::Trim => {
                 if self.shown.panel.is_none() {
                     self.thin_out();
@@ -726,11 +730,14 @@ impl App {
                     self.restyle();
                     self.wallpaper();
                 }
-                self.after(Tick::Display, 400);
+                if !self.display_changing {
+                    self.after(Tick::Display, 400);
+                }
             }
             Ev::Display => {
                 self.capture.reset();
-                self.after(Tick::Display, 400);
+                self.display_changing = true;
+                self.later(Tick::Display, 400);
             }
             Ev::Capture(id) if self.capture_binding.accepts(id) => self.request_capture(),
             Ev::Capture(_) => {}
@@ -744,7 +751,8 @@ impl App {
             }
             Ev::Control if self.capture.editing() => {}
             Ev::Resumed => {
-                self.after(Tick::Display, 800);
+                self.display_changing = true;
+                self.later(Tick::Display, 800);
                 self.after(Tick::Minute, 0);
             }
             Ev::Visibility(e) => {

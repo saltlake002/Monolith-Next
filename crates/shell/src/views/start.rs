@@ -37,8 +37,12 @@ pub fn draw(ui: &mut Ui) {
     }
     ui.text(tr("Quick actions"), a.cut_top(22.0).inset(4.0, 0.0), 12.5, 600, c.dim);
     a.cut_top(6.0);
-    let first =
-        [(g::PICTURE, tr("Screenshot"), Act::Capture), (g::STASH, tr("Clipboard"), Act::Open(What::Clips)), (g::PICKER, tr("Colour picker"), Act::ColorPicker), (g::TIMER, tr("Timer"), Act::Focus)];
+    let focus = match &st.timer {
+        Some(t) if t.paused.is_some() => (g::PLAY, tr("Resume"), Act::TimerPause),
+        Some(_) => (g::PAUSE, tr("Pause"), Act::TimerPause),
+        None => (g::TIMER, tr("Focus"), Act::Focus),
+    };
+    let first = [(g::PICTURE, tr("Screenshot"), Act::Capture), (g::STASH, tr("Clipboard"), Act::Open(What::Clips)), (g::PICKER, tr("Colour picker"), Act::ColorPicker), focus];
     for (r, (gl, label, act)) in a.cut_top(36.0).columns(4, 8.0).into_iter().zip(first) {
         ui.button(r, Some(gl), label, Kind::Normal, act);
     }
