@@ -114,6 +114,24 @@ pub struct Overlay {
     hide_at: Option<Instant>,
 }
 
+fn samples_slot(side: Side, visible: &[Island], slot: Slot) -> bool {
+    match slot {
+        Slot::Bar(i) => side.shows_pill() && visible.contains(&i),
+        _ => side != Side::Gone,
+    }
+}
+
+#[test]
+fn ambient_peek_only_samples_the_visible_island() {
+    for i in [Island::Music, Island::Ai, Island::Shot, Island::Pill] {
+        assert_eq!(samples_slot(Side::Pill, &[Island::Music], Slot::Bar(i)), i == Island::Music);
+        assert!(!samples_slot(Side::Gone, &[i], Slot::Bar(i)));
+        assert!(!samples_slot(Side::Panel, &[i], Slot::Bar(i)));
+        assert!(samples_slot(Side::Here, &[i], Slot::Bar(i)));
+    }
+    assert!(samples_slot(Side::Panel, &[], Slot::Sheet));
+}
+
 impl Overlay {
     pub fn new(gfx: &Rc<Gfx>, st: &State, m: &Monitor) -> Result<Overlay> {
         let (show, input) = win::pair(m.x, m.y, m.w, m.h)?;
@@ -671,20 +689,23 @@ impl Overlay {
         use monolith_session::{Demand, OpticalPass};
         // Only local geometry changes may bypass this monitor's sampling interval.
         let slots = [Slot::Bar(Island::Pill), Slot::Bar(Island::Music), Slot::Bar(Island::Ai), Slot::Bar(Island::Shot), Slot::Pop, Slot::Sheet, Slot::Menu];
-        let shapes = slots.map(|slot| self.surface(slot).map(|s| s.glass.target()));
+        // Carrier opacity is independent of Glass::visible(). Only sample the
+        // islands actually on screen during a transient ambient peek.
+        let live = |slot| samples_slot(self.side, &self.visible_bar, slot);
+        let shapes = slots.map(|slot| self.surface(slot).filter(|_| live(slot)).map(|s| s.glass.target()));
         let changed = std::mem::replace(&mut self.optical_shapes, shapes) != shapes;
         let demand = match self.side {
             _ if !active || !self.live => Demand::Suspended,
             Side::Gone => Demand::Hidden,
             _ if expanded => {
-                let mut active = slots.into_iter().filter_map(|slot| self.surface(slot)).filter(|s| s.glass.has_refraction()).peekable();
+                let mut active = slots.into_iter().filter(|slot| live(*slot)).filter_map(|slot| self.surface(slot)).filter(|s| s.glass.has_refraction()).peekable();
                 if active.peek().is_some() && active.all(|s| s.glass.quiet_refraction()) {
                     Demand::ExpandedQuiet
                 } else {
                     Demand::Expanded
                 }
             }
-            _ if !self.bar.is_empty() && self.bar.iter().all(|(_, s)| s.glass.quiet_refraction()) => Demand::Quiet,
+            _ if !self.visible_bar.is_empty() && self.bar.iter().filter(|(i, _)| self.visible_bar.contains(i)).all(|(_, s)| s.glass.quiet_refraction()) => Demand::Quiet,
             _ => Demand::Compact,
         };
         let pass = self.optics.schedule(now, demand, changed);
@@ -701,8 +722,7 @@ impl Overlay {
         let output = self.output_bounds();
         for slot in slots {
             let Some(s) = self.surface(slot) else { continue };
-            let is_bar = matches!(slot, Slot::Bar(_));
-            if pass == OpticalPass::Clear || (!is_bar && self.side == Side::Gone) || (is_bar && self.side == Side::Panel) {
+            if pass == OpticalPass::Clear || !live(slot) {
                 if s.glass.has_refraction() {
                     s.glass.clear_refraction();
                 }

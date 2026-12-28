@@ -139,7 +139,7 @@ pub fn results(st: &State, query: &str) -> Vec<Hit> {
             }
         }
     }
-    if q.chars().count() >= 2 {
+    if st.cfg.feeds.clipboard && st.cfg.feeds.screenshot_index && q.chars().count() >= 2 {
         let q_low = q.to_lowercase();
         let generic = q_low == "screenshot" || q_low == "shot" || q_low == "截图";
         let q_words: Vec<String> = q.split_whitespace().map(|w| w.chars().map(search::fold).collect()).collect();
@@ -148,7 +148,7 @@ pub fn results(st: &State, query: &str) -> Vec<Hit> {
             if !item.shot() || item.face().is_none() {
                 continue;
             }
-            let ocr_folded: String = item.ocr.as_deref().unwrap_or("").chars().take(12_000).map(search::fold).collect();
+            let ocr_folded: String = item.ocr.as_deref().unwrap_or("").chars().take(smooth_core::stash::OCR_LIMIT).map(search::fold).collect();
             let src_folded: String = item.source.as_deref().unwrap_or("").chars().map(search::fold).collect();
             let ocr_match = !ocr_folded.is_empty() && q_words.iter().all(|w| ocr_folded.contains(w.as_str()));
             let src_match = !src_folded.is_empty() && q_words.iter().all(|w| src_folded.contains(w.as_str()));
@@ -259,6 +259,14 @@ mod tests {
         let hits_cn = results(&st, "订单超时");
         assert!(hits_cn.iter().any(|h| matches!(h.act, Act::Paste(x) if x == id)));
         assert!(matches!(results(&st, "Screenshot")[0].act, Act::Capture));
+        for (clipboard, index) in [(false, true), (true, false)] {
+            st.cfg.feeds.clipboard = clipboard;
+            st.cfg.feeds.screenshot_index = index;
+            for q in ["502", "Billing", "Screenshot"] {
+                assert!(!results(&st, q).iter().any(|h| matches!(h.icon, IconRef::Shot(_))));
+            }
+            assert!(st.stash.get(id).unwrap().ocr.is_some());
+        }
     }
     #[test]
     fn an_app_can_be_found_and_removed() {

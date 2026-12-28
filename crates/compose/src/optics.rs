@@ -410,14 +410,15 @@ fn lens_rows(frame: FullFrame, radius: f32, sub_lenses: &[Shape], k: f32, start:
             let slope = (1.0 - nz).clamp(0.0, 1.0).sqrt();
             let rim_taper = smooth(d_outer / (0.85 * k.max(0.5)));
             let meniscus_band = 1.0 - smooth((z_dip - if small_capsule { 11.0 } else { 20.0 }) / 6.5);
-            let disp_gain = if small_capsule { 0.33 } else { 0.28 };
+            // Keep compact islands vivid but avoid broad colour fringes around panel text.
+            let (disp_gain, limit) = if small_capsule { (0.33, 92.0) } else { (0.21, 64.0) };
             // Curvature from the same height field as the surface normal. Keep
             // planar slopes achromatic and avoid over-separation in tight bends.
             let curvature = ((z_map[gi - 1] + z_map[gi + 1] - 2. * z_here).abs() + (z_map[gi - gw] + z_map[gi + gw] - 2. * z_here).abs()) * k;
             let angular_gain = 0.82 + 0.18 * smooth(curvature / 0.75);
             let disp_scale = angular_gain * disp_gain * rim_taper * meniscus_band * smooth((slope - 0.08) / 0.24);
-            let cx16 = (dx * disp_scale * 16.0).round().clamp(-92.0, 92.0) as i8;
-            let cy16 = (dy * disp_scale * 16.0).round().clamp(-92.0, 92.0) as i8;
+            let cx16 = (dx * disp_scale * 16.0).round().clamp(-limit, limit) as i8;
+            let cy16 = (dy * disp_scale * 16.0).round().clamp(-limit, limit) as i8;
 
             // --- iOS 27 TOP-TO-BOTTOM OBSIDIAN-TO-LIQUID-GLASS TRANSMISSION CURVE ---
             // Calibrated directly to Apple's iOS 27 / macOS 27 Siri AI floating sheets & Dynamic Island capsules:
@@ -1324,6 +1325,14 @@ mod tests {
         let top_rim = taps[210_usize];
         let bot_rim = taps[(427 * frame.w + 210) as usize];
         assert!(bot_rim.spec_add > top_rim.spec_add + 25 && bot_rim.spec_add < 130, "bottom hairline must be subtle & natural: top={} bot={}", top_rim.spec_add, bot_rim.spec_add);
+    }
+
+    #[test]
+    fn panel_dispersion_stays_subtle_at_high_dpi() {
+        let frame = FullFrame { w: 420, h: 296, pad: 64 };
+        let taps = build_lens_taps(frame, 52.0, &[], 2.0, true);
+        let peak = taps.iter().flat_map(|t| [t.cx16.unsigned_abs(), t.cy16.unsigned_abs()]).max().unwrap();
+        assert!((1..=64).contains(&peak));
     }
 
     #[test]

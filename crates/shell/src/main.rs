@@ -10,6 +10,7 @@ mod input;
 mod install;
 mod jobs;
 mod layout;
+mod ocr;
 mod overlay;
 mod pick;
 mod search;

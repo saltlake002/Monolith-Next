@@ -305,6 +305,9 @@ fn rows(l: &mut List, p: Page) {
             l.section(tr("What stays here"));
             l.note(tr("Notes, codes and clipboard live in one folder on this PC and are never sent anywhere."));
             l.toggle(tr("Remember what I copy"), tr("Passwords from password managers are always skipped"), cfg.feeds.clipboard, |c| c.feeds.clipboard ^= true);
+            l.toggle(tr("Index new screenshots"), tr("With history on, save local OCR and window titles. Existing entries are kept."), cfg.feeds.screenshot_index, |c| {
+                c.feeds.screenshot_index ^= true
+            });
             l.button(tr("Clipboard"), "", tr("Clear everything"), Act::StashClear);
             l.section(tr("What goes online"));
             l.note(tr("Only user-added HTTPS AI limit sources go online. Web searches open in your browser."));

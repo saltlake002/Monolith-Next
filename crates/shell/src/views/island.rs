@@ -873,6 +873,27 @@ mod tests {
     }
 
     #[test]
+    fn running_agent_is_clickable_on_both_island_and_control_card() -> windows::core::Result<()> {
+        let gfx = test_gfx()?;
+        let ctx = Ctx { monitor: 0, w: 1920.0, h: 1080.0 };
+        let mut st = base_state();
+        st.cfg.alerts.agents = smooth_core::config::Agents::All;
+        st.agents = Some(vec![Agent { id: "live".into(), title: "Running task".into(), project: "Test".into(), run: "run".into(), phase: Phase::Working }]);
+        st.stats.tasks = Some(monolith_bridge::Tasks { phase: monolith_bridge::TaskPhase::Thinking, codex: 1, ..Default::default() });
+        let spots = render_island(&gfx, ctx, &st, Island::Ai, 38.0)?;
+        let (w, h) = island_size(&st, &gfx.shared, Island::Ai);
+        assert!(matches!(top_at(&spots, w / 2., h / 2.).map(|s| &s.act), Some(Act::OpenAgentTool)));
+        let (w, h) = control_size(&st);
+        gfx.offscreen(w as u32, h as u32, 1.0, |p| {
+            let card = ControlLayout::of(&st, p.area()).ai_status;
+            let mut ui = Ui::new(p, &st, ctx);
+            draw(&mut ui);
+            assert!(matches!(top_at(&ui.out.spots, card.cx(), card.cy()).map(|s| &s.act), Some(Act::OpenAgentTool)));
+        })?;
+        Ok(())
+    }
+
+    #[test]
     fn ai_and_media_split_out_without_hijacking_the_anchor_pill() {
         let mut st = base_state();
         st.agents = Some(vec![Agent { id: "thread-1".into(), title: "Fix".into(), project: "Monolith".into(), run: "run-1".into(), phase: Phase::Question }]);

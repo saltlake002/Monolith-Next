@@ -20,6 +20,37 @@ pub struct At {
     pub y: f32,
 }
 
+/// A thread link navigates inside T3, but dispatching it does not ensure that
+/// the existing desktop window is restored or brought to the foreground.
+#[derive(Debug, PartialEq)]
+struct T3Target {
+    window: Option<isize>,
+    thread: Option<String>,
+    launcher: Option<String>,
+}
+
+impl T3Target {
+    fn resolve(st: &State, explicit: Option<String>) -> Self {
+        let launcher = st.t3().map(|a| a.id.clone());
+        let windows: Vec<_> = st
+            .wins
+            .iter()
+            .filter(|w| {
+                if launcher.as_ref().is_some_and(|id| st.owner.get(&w.hwnd) == Some(id)) {
+                    return true;
+                }
+                // AppsFolder can lag behind the running app, especially after a Nightly update.
+                let exe = util::file_stem(&w.exe);
+                exe.eq_ignore_ascii_case("T3 Code") || exe.eq_ignore_ascii_case("T3 Code (Nightly)")
+            })
+            .map(|w| w.hwnd)
+            .collect();
+        let window = smooth_core::tasks::to_show(&windows, st.active);
+        let thread = explicit.or_else(|| st.busy_agents().first().map(|a| a.id.clone()));
+        Self { window, thread, launcher }
+    }
+}
+
 impl App {
     pub fn device(&mut self, choice: monolith_bridge::Choice) {
         if !choice.send() {
@@ -53,7 +84,7 @@ impl App {
             }
             Act::Back => self.go_back(Some(at.monitor)),
             Act::Close => self.close(true),
-            Act::OpenAgentTool => self.open_agent_tool(at.monitor),
+            Act::OpenAgentTool => self.open_agent_tool(at.monitor, None),
 
             Act::Launch(id) => self.launch(id, false),
             Act::Admin(id) => self.launch(id, true),
@@ -123,9 +154,7 @@ impl App {
                     self.st.toast = None;
                     self.dirty |= topic::NOTES;
                 }
-                if let Some(link) = smooth_platform::agents::root().and_then(|r| smooth_platform::agents::link(&r, &id)) {
-                    self.act(Act::Url(link), at);
-                }
+                self.open_agent_tool(at.monitor, Some(id));
             }
             Act::NoteOpen(id) => {
                 let note = self.st.notes.iter().find(|n| n.id == id).or(self.st.toast.as_ref().map(|t| &t.note)).cloned();
@@ -227,20 +256,30 @@ impl App {
         }
     }
 
-    /// Jump straight to the user's AI agent tool (active T3 thread -> T3 window/launch -> other open agent IDE -> AI panel).
-    fn open_agent_tool(&mut self, monitor: isize) {
-        if let Some(thread) = self.st.busy_agents().first().copied().cloned() {
-            if let Some(link) = smooth_platform::agents::root().and_then(|r| smooth_platform::agents::link(&r, &thread.id)) {
+    fn open_agent_tool(&mut self, monitor: isize, explicit: Option<String>) {
+        let T3Target { window, thread, launcher } = T3Target::resolve(&self.st, explicit);
+        let window = window.filter(|&h| wins::exists(h));
+        let link = thread.and_then(|id| smooth_platform::agents::root().and_then(|r| smooth_platform::agents::link(&r, &id)));
+        if window.is_some() || link.is_some() || launcher.is_some() {
+            if window.is_none() {
                 self.expect();
-                self.close(false);
-                util::thread("open", move || {
-                    util::open(&link);
-                });
-                return;
             }
-        }
-        if let Some(t3_id) = self.st.t3().map(|a| a.id.clone()) {
-            return self.show(&t3_id);
+            self.close(false);
+            // Keep activation on the input thread, inside the original click.
+            if let Some(h) = window {
+                wins::activate(h);
+            }
+            if link.is_some() || window.is_none() {
+                util::thread("open-agent", move || {
+                    if link.as_deref().is_some_and(util::open) {
+                        return;
+                    }
+                    if let Some(id) = launcher.filter(|_| window.is_none()) {
+                        apps::launch(&id, false);
+                    }
+                });
+            }
+            return;
         }
         const AGENT_TOOLS: [&str; 6] = ["t3 code", "antigravity", "claude", "codex", "cursor", "windsurf"];
         if let Some(w) = self.st.wins.iter().find(|w| {
@@ -365,5 +404,51 @@ impl App {
         } else {
             self.cursor_tip(hex, x, y);
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use smooth_core::agents::{Agent, Phase};
+    use smooth_core::config::Agents;
+    fn state() -> State {
+        let look = util::SystemLook { transparency: true, animations: true, h24: true, locale: smooth_core::i18n::Locale::En };
+        let mut st = State::new(Default::default(), look);
+        st.cfg.alerts.agents = Agents::All;
+        st.agents = Some(vec![Agent { id: "live".into(), title: "Test".into(), project: String::new(), run: "run".into(), phase: Phase::Working }]);
+        st
+    }
+    fn window(hwnd: isize, exe: &str) -> wins::Win {
+        wins::Win { hwnd, title: "T3 Code".into(), exe: exe.into(), aumid: String::new(), pid: 0, minimized: true, monitor: 1 }
+    }
+
+    #[test]
+    fn running_and_finished_jump_to_the_same_minimized_window() {
+        let mut st = state();
+        st.wins = vec![window(1, "browser.exe"), window(2, r"C:\Programs\T3 Code (Nightly).exe")];
+        for phase in [Phase::Working, Phase::Approval, Phase::Question, Phase::Done] {
+            st.agents.as_mut().unwrap()[0].phase = phase;
+            let target = T3Target::resolve(&st, None);
+            assert_eq!(target.window, Some(2));
+            assert_eq!(target.thread.as_deref(), (phase != Phase::Done).then_some("live"));
+        }
+    }
+
+    #[test]
+    fn explicit_thread_overrides_busy_and_app_owner_survives_renames() {
+        let mut st = state();
+        st.apps.push(apps::App { id: "t3".into(), name: "T3 Code".into(), target: String::new(), place: String::new() });
+        st.wins = vec![window(1, "T3 Code.exe"), window(2, "custom.exe")];
+        st.active = 2;
+        st.owner.insert(2, "t3".into());
+        let target = T3Target::resolve(&st, Some("chosen".into()));
+        assert_eq!(target.window, Some(2));
+        assert_eq!(target.thread.as_deref(), Some("chosen"));
+        st.wins.clear();
+        let cold = T3Target::resolve(&st, None);
+        assert_eq!(cold.window, None);
+        assert_eq!(cold.launcher.as_deref(), Some("t3"));
+        assert_eq!(cold.thread.as_deref(), Some("live"));
     }
 }

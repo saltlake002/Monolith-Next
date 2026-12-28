@@ -87,8 +87,8 @@ impl App {
         let source = c.source.clone();
         self.keep_as(c.kind, c.picture);
         let Some(id) = self.st.stash.items.first().map(|i| i.id) else { return };
-        if let Some(src) = source {
-            self.st.stash.set_source(id, src);
+        if shot {
+            self.index_shot(id, source);
         }
         if editing {
             self.sketch = Some(id);
@@ -162,9 +162,25 @@ impl App {
         self.sort_clips(Sort::Shots);
         self.set_field(Some(Field::Clips));
     }
-    pub fn ocr_result(&mut self, text: Option<String>, copy: bool, path: Option<String>) {
-        if let (Some(p), Some(t)) = (&path, &text) {
-            if self.st.stash.set_ocr(p, t.clone()) {
+    fn index_shot(&mut self, id: u64, source: Option<String>) {
+        if !self.st.cfg.feeds.screenshot_index || !self.st.cfg.feeds.clipboard {
+            return;
+        }
+        if let Some(src) = source {
+            self.st.stash.set_source(id, src);
+        }
+        // Only decode after publication, using the final filename (including deduplication).
+        if let Some(path) = self.st.stash.get(id).filter(|i| i.ocr.is_none()).and_then(|i| i.face()) {
+            self.ocr.index(&self.link, id, path.to_owned());
+        }
+    }
+    pub fn ocr_result(&mut self, text: Option<String>) {
+        let Some(ticket) = self.ocr.complete(&self.link) else { return };
+        if let Some((id, p)) = ticket.file {
+            if self.st.stash.get(id).and_then(|i| i.face()) != Some(p.as_str()) {
+                return;
+            }
+            if self.st.cfg.feeds.clipboard && self.st.cfg.feeds.screenshot_index && text.as_ref().is_some_and(|t| self.st.stash.set_ocr(&p, t.clone())) {
                 self.unsaved.stash = true;
                 self.after(crate::app::Tick::Save, 500);
                 if self.panel() == Some(&What::Clips) {
@@ -175,12 +191,13 @@ impl App {
                 self.dirty |= topic::LISTS | topic::VIEW;
             }
         }
-        if !copy {
+        let Some(sequence) = ticket.copy else { return };
+        if self.run.hands_off || sequence != clipboard::sequence() {
             return;
         }
         match text.map(|t| t.trim().to_string()).filter(|t| !t.is_empty()) {
             Some(t) => {
-                if self.copy(&t) {
+                if clipboard::write_if_unchanged(self.link_host(), &clipboard::Clip::Text(t.clone()), Some(sequence)) {
                     if self.st.cfg.feeds.clipboard {
                         self.keep(StashKind::Text(t.clone()));
                     }
@@ -359,9 +376,7 @@ impl App {
         let source = c.source.clone();
         self.keep_as(c.kind, c.picture);
         if let Some(id) = self.st.stash.items.first().map(|i| i.id) {
-            if let Some(src) = source {
-                self.st.stash.set_source(id, src);
-            }
+            self.index_shot(id, source);
         }
         let Some((current, b)) = &self.st.native else { return };
         if !image.ptr_eq(&Arc::downgrade(current)) {

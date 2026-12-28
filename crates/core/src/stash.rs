@@ -231,6 +231,8 @@ pub struct Stash {
     next: u64,
 }
 
+pub const OCR_LIMIT: usize = 12_000;
+
 impl Stash {
     /// How many are kept, not counting pinned ones: pictures, and everything else.
     pub const PICTURES: usize = 60;
@@ -295,7 +297,7 @@ impl Stash {
             (dir.len() == 16 && dir.bytes().all(|b| b.is_ascii_hexdigit())).then_some(dir)
         }
         let clean = text.trim();
-        let next = (!clean.is_empty()).then(|| clean.chars().take(12_000).collect::<String>());
+        let next = (!clean.is_empty()).then(|| clean.chars().take(OCR_LIMIT).collect::<String>());
         let key = parent_key(path);
         let idx = self.items.iter().position(|i| i.face() == Some(path)).or_else(|| {
             let k = key?;

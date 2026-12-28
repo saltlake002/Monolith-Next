@@ -276,6 +276,10 @@ fn put(format: u32, data: &[u8]) -> bool {
     }
 }
 pub fn write(owner: isize, c: &Clip) -> bool {
+    write_if_unchanged(owner, c, None)
+}
+
+pub fn write_if_unchanged(owner: isize, c: &Clip, expected: Option<u32>) -> bool {
     // Decode/encode before acquiring or emptying the system clipboard so corrupt payloads never
     // stall other apps or destroy previous clipboard contents.
     let prepared_dib = match c {
@@ -285,6 +289,10 @@ pub fn write(owner: isize, c: &Clip) -> bool {
     };
     unsafe {
         let Some(_open) = Open::new(owner) else { return false };
+        // Check after OpenClipboard, including any retries, before destroying the old data.
+        if expected.is_some_and(|n| n != sequence()) {
+            return false;
+        }
         if EmptyClipboard().is_err() {
             return false;
         }

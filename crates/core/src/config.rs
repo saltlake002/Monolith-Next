@@ -180,6 +180,7 @@ pub struct Games {
 #[serde(default)]
 pub struct Feeds {
     pub clipboard: bool,
+    pub screenshot_index: bool,
 }
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
@@ -229,7 +230,7 @@ impl Default for Alerts {
 }
 impl Default for Feeds {
     fn default() -> Self {
-        Self { clipboard: true }
+        Self { clipboard: true, screenshot_index: true }
     }
 }
 

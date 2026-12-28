@@ -181,6 +181,7 @@ pub struct App {
     pub pasting: Option<crate::clips::Pasting>,
     pub flight: Option<crate::clips::Flight>,
     pub capture: crate::capture::Capture,
+    pub ocr: crate::ocr::Ocr,
     pub shots: smooth_core::stash::ShotOffers,
     /// The last version of a screenshot that is being drawn on.
     pub sketch: Option<u64>,
@@ -269,6 +270,7 @@ impl App {
             pasting: None,
             flight: None,
             capture: Default::default(),
+            ocr: Default::default(),
             shots: Default::default(),
             sketch: None,
             taking: None,
@@ -837,6 +839,7 @@ impl App {
                     return;
                 }
                 self.visible = on;
+                self.ocr.set_active(on);
                 if !on {
                     self.capture.cancel(false);
                     self.drop_shot();
@@ -1127,7 +1130,7 @@ impl App {
             }
             Msg::Picked(p) => self.picked(p),
             Msg::SnapControls(gen, extra) => self.capture.merge_uia(gen, extra),
-            Msg::OcrResult { text, copy, path } => self.ocr_result(text, copy, path),
+            Msg::OcrResult(text) => self.ocr_result(text),
         }
     }
 
@@ -1955,6 +1958,9 @@ impl App {
                     bar.publish(None);
                 }
             }
+        }
+        if was.feeds != now.feeds {
+            self.ocr.cancel();
         }
         if was.feeds.clipboard != now.feeds.clipboard {
             if now.feeds.clipboard {

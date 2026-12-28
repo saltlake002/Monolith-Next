@@ -628,3 +628,5 @@ Take a screenshot first = 请先截取一张图片
 Now playing = 正在播放
 Click to jump = 点击直达
 Open details = 查看明细
+Index new screenshots = 自动索引新截图
+With history on, save local OCR and window titles. Existing entries are kept. = 开启历史时在本机保存识别文字和窗口标题。关闭后保留已有记录。

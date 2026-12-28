@@ -11,7 +11,7 @@ use smooth_platform::util::{data_dir, hwnd, thread};
 use smooth_platform::Post;
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering::SeqCst};
-use std::sync::mpsc::{channel, sync_channel, Receiver, Sender, SyncSender};
+use std::sync::mpsc::{channel, Receiver, Sender};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 use windows::Win32::Foundation::{LPARAM, WPARAM};
@@ -47,12 +47,7 @@ pub enum Msg {
     Picked(Option<(Color, i32, i32, bool)>),
     /// UI Automation control bounds for active screenshot capture session.
     SnapControls(u64, Vec<(isize, Vec<os::snap::SnapRect>)>),
-    /// Local OCR recognition result (either on-demand copy or background history indexing).
-    OcrResult {
-        text: Option<String>,
-        copy: bool,
-        path: Option<String>,
-    },
+    OcrResult(Option<String>),
 }
 
 /// A way back to the interface's thread, which it wakes up.
@@ -245,51 +240,12 @@ impl Copied {
     }
 }
 
-struct OcrJob {
-    session: std::sync::Weak<ClipQueue>,
-    path: String,
-    pixels: OcrPixels,
-}
-enum OcrPixels {
-    Shared(Arc<crate::capture::CommittedImage>),
-    Owned(Pixels),
-}
-impl OcrPixels {
-    fn as_pixels(&self) -> &Pixels {
-        match self {
-            Self::Shared(img) => img.pixels(),
-            Self::Owned(px) => px,
-        }
-    }
-}
-
-/// Dedicated bounded background OCR worker so slow WinRT OCR never blocks clipboard reads
-/// or holds archive queue permits.
-fn start_ocr_worker(link: &Link) -> SyncSender<OcrJob> {
-    let (tx, rx) = sync_channel::<OcrJob>(4);
-    let link = link.clone();
-    thread("ocr-index", move || {
-        while let Ok(job) = rx.recv() {
-            if job.session.upgrade().is_none_or(|q| q.closed.load(SeqCst)) {
-                continue;
-            }
-            if let Some(text) = os::ocr::recognize(job.pixels.as_pixels()) {
-                if job.session.upgrade().is_some_and(|q| !q.closed.load(SeqCst)) {
-                    link.send(Msg::OcrResult { text: Some(text), copy: false, path: Some(job.path) });
-                }
-            }
-        }
-    });
-    tx
-}
-
 /// Reads what was copied, when told that something was. Programs may take their time to hand it over,
 /// and a big picture takes a while to save.
 pub fn clips(link: &Link) -> Clips {
     let (tx, rx) = channel::<ClipRequest>();
     let queue = Arc::new(ClipQueue::default());
     let service = Clips { tx, queue: queue.clone() };
-    let ocr_tx = start_ocr_worker(link);
     let link = link.clone();
     thread("clipboard", move || {
         let mut sequence = 0;
@@ -302,15 +258,8 @@ pub fn clips(link: &Link) -> Clips {
                 // Release archive permit immediately once disk staging completes (never hold across OCR).
                 queue.archives.fetch_sub(1, SeqCst);
                 if let Some(c) = saved {
-                    let ocr_path = match &c.kind {
-                        StashKind::Image(p) => Some(p.clone()),
-                        _ => None,
-                    };
                     if !queue.closed.load(SeqCst) {
                         link.send(Msg::Archived(Arc::downgrade(&image), c));
-                    }
-                    if let Some(path) = ocr_path.filter(|_| !queue.closed.load(SeqCst)) {
-                        let _ = ocr_tx.try_send(OcrJob { session: Arc::downgrade(&queue), path, pixels: OcrPixels::Shared(image) });
                     }
                 }
                 continue;
@@ -321,40 +270,22 @@ pub fn clips(link: &Link) -> Clips {
             let shot = || is_shot(&exe, None);
             let src_name = || (!exe.is_empty()).then(|| os::util::file_stem(&exe));
             let plain = |kind| Some(Copied { session: Arc::downgrade(&queue), pending: None, kind, picture: None, small: None, source: None });
-            let mut ocr_job: Option<(String, Pixels)> = None;
             let c = match clip {
                 os::clipboard::Clip::Text(t) => plain(StashKind::Text(t)),
                 os::clipboard::Clip::Files(f) => plain(StashKind::Files(f)),
                 os::clipboard::Clip::Image(p) => {
                     let is_s = shot();
-                    let copied = keep_picture(&p, None, is_s, true, is_s.then(src_name).flatten(), &queue);
-                    if is_s {
-                        if let Some(StashKind::Image(path)) = copied.as_ref().map(|c| &c.kind) {
-                            ocr_job = Some((path.clone(), p));
-                        }
-                    }
-                    copied
+                    keep_picture(&p, None, is_s, true, is_s.then(src_name).flatten(), &queue)
                 }
                 os::clipboard::Clip::Png(b) => {
                     let is_s = shot();
-                    os::image::decode(&b, 0).ok().and_then(|p| {
-                        let copied = keep_picture(&p, Some(&b), is_s, true, is_s.then(src_name).flatten(), &queue);
-                        if is_s {
-                            if let Some(StashKind::Image(path)) = copied.as_ref().map(|c| &c.kind) {
-                                ocr_job = Some((path.clone(), p));
-                            }
-                        }
-                        copied
-                    })
+                    os::image::decode(&b, 0).ok().and_then(|p| keep_picture(&p, Some(&b), is_s, true, is_s.then(src_name).flatten(), &queue))
                 }
             };
             if let Some(c) = c {
                 if !queue.closed.load(SeqCst) {
                     link.send(Msg::Copied(sequence, c));
                 }
-            }
-            if let Some((path, px)) = ocr_job.filter(|_| !queue.closed.load(SeqCst)) {
-                let _ = ocr_tx.try_send(OcrJob { session: Arc::downgrade(&queue), path, pixels: OcrPixels::Owned(px) });
             }
         }
     });
@@ -447,24 +378,6 @@ pub fn snap_uia(link: &Link, gen: u64, targets: Vec<(isize, os::snap::SnapRect)>
         if !extra.is_empty() && !cancel.load(SeqCst) {
             link.send(Msg::SnapControls(gen, extra));
         }
-    });
-}
-
-/// Runs local Windows OCR on an in-memory capture image and reports back to copy/notify.
-pub fn ocr_capture(link: &Link, image: Arc<crate::capture::CommittedImage>) {
-    let link = link.clone();
-    thread("ocr", move || {
-        let text = os::ocr::recognize(image.pixels());
-        link.send(Msg::OcrResult { text, copy: true, path: None });
-    });
-}
-
-/// Runs local Windows OCR on an archived screenshot file, caching the result and optionally copying it.
-pub fn ocr_file(link: &Link, path: String, copy: bool) {
-    let link = link.clone();
-    thread("ocr", move || {
-        let text = os::image::load(&path, 0).ok().and_then(|p| os::ocr::recognize(&p));
-        link.send(Msg::OcrResult { text, copy, path: Some(path) });
     });
 }
 

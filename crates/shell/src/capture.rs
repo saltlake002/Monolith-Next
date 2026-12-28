@@ -175,6 +175,12 @@ pub struct Capture {
     editor: Option<Editor>,
     pins: Vec<Pin>,
 }
+// Fit the window to the monitor, never the backing image. The decoder
+// enforces the same 128 MiB budget as the editor even at original size.
+fn load_pin(path: &str) -> windows::core::Result<CommittedImage> {
+    smooth_platform::image::load(path, 0).map(CommittedImage::from_pixels)
+}
+
 impl Capture {
     pub fn editing(&self) -> bool {
         self.editor.is_some()
@@ -425,11 +431,11 @@ impl App {
     }
     pub fn pin_stash(&mut self, id: u64) {
         let Some(path) = self.st.stash.get(id).and_then(|i| i.face()).map(str::to_string) else { return };
-        let Ok(pixels) = smooth_platform::image::load(&path, 4096) else {
+        let Ok(original) = load_pin(&path) else {
             self.say(tr("It is no longer there"), tr("The file was moved or deleted"));
             return;
         };
-        let image = Arc::new(CommittedImage::from_pixels(pixels));
+        let image = Arc::new(original);
         if self.capture.pin_centered(image) {
             self.sync_pins_visible();
             self.close(false);
@@ -441,14 +447,16 @@ impl App {
         let Some((p, _)) = &self.st.native else { return };
         let img = p.clone();
         self.drop_shot();
-        jobs::ocr_capture(&self.link, img);
+        self.ocr.copy_image(&self.link, img);
     }
     pub fn ocr_stash(&mut self, id: u64) {
         let Some(item) = self.st.stash.get(id) else { return };
-        let existing = item.ocr.clone().filter(|t| !t.trim().is_empty());
+        // Search metadata may be truncated. Never copy an incomplete index as the full result.
+        let existing = item.ocr.clone().filter(|t| !t.trim().is_empty() && t.chars().count() < smooth_core::stash::OCR_LIMIT);
         let excerpt = item.ocr_line();
         let path = item.face().map(str::to_string);
         if let Some(text) = existing {
+            self.ocr.cancel_copy();
             if self.copy(&text) {
                 self.close(true);
                 self.say(tr("Text copied"), &excerpt);
@@ -457,7 +465,7 @@ impl App {
         }
         let Some(path) = path else { return };
         self.close(true);
-        jobs::ocr_file(&self.link, path, true);
+        self.ocr.copy_file(&self.link, id, path);
     }
     pub fn start_capture(&mut self, monitor: Monitor) {
         if self.capture.editing() || win::captured() || self.taking.is_some() {
@@ -528,13 +536,13 @@ impl App {
         if wins::foreground() != h || !ed.layout.matches(&util::monitors()) {
             return self.cancel_capture(false);
         }
-        let source = ed.source_label();
+        let source = (self.st.cfg.feeds.clipboard && self.st.cfg.feeds.screenshot_index).then(|| ed.source_label()).flatten();
         let Some(image) = ed.finish().map(Arc::new) else { return };
         let at = (ed.layout.bounds.x + ed.selection.x, ed.layout.bounds.y + ed.selection.y);
         match action {
             Action::Ocr => {
                 self.cancel_capture(true);
-                jobs::ocr_capture(&self.link, image);
+                self.ocr.copy_image(&self.link, image);
             }
             Action::Pin => {
                 if !self.capture.pin(image, at) {
@@ -570,6 +578,22 @@ pub fn synthetic(p: Pixels) -> Arc<CommittedImage> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn history_pin_retains_every_pixel_beyond_4096() {
+        let (tx, rx) = std::sync::mpsc::channel();
+        assert!(util::thread("pin-test", move || {
+            let path = std::env::temp_dir().join(format!("monolith-pin-test-{}-{}.png", std::process::id(), util::now()));
+            let frame = Pixels { w: 5120, h: 2, bgra: (0..10240u32).flat_map(|n| [n as u8, (n >> 8) as u8, 91, 255]).collect() };
+            smooth_platform::image::save_png(&path, &frame).unwrap();
+            let pin = load_pin(path.to_str().unwrap());
+            std::fs::remove_file(path).unwrap();
+            let pin = pin.unwrap();
+            assert_eq!((pin.0.w, pin.0.h), (frame.w, frame.h));
+            assert_eq!(pin.0.bgra, frame.bgra);
+            tx.send(()).unwrap();
+        }));
+        rx.recv_timeout(std::time::Duration::from_secs(10)).unwrap();
+    }
     #[test]
     fn reverse_clipped_selection_exports_only_original_pixels() {
         let p = FrozenFrame(Pixels { w: 5, h: 4, bgra: (0..80).collect() });
