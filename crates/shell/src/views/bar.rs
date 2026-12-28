@@ -181,6 +181,43 @@ pub fn shot_place(st: &State) -> Option<Rect> {
     Some(rect(SHOT_GAP, (PILL_H - SHOT_H) / 2.0, w, SHOT_H))
 }
 
+fn shot_flow(f: &mut Flow, st: &State) {
+    let c = f.c;
+    let Some((shot, place)) = st.shot.zip(shot_place(st)) else { return };
+    f.gap(SHOT_GAP);
+    f.add(place.w, |ui, r| {
+        let r = r.center(place.w, place.h);
+        match st.native.as_ref().map(|(_, b)| b.clone()).or_else(|| st.stash.get(shot.id)?.face().and_then(|p| st.icon(&format!("{}{p}", crate::icons::BIG)))) {
+            Some(b) if !shot.away => {
+                ui.p.image(&b, r, SHOT_ROUND, 1.0);
+                ui.p.stroke(r, SHOT_ROUND, 1.0, c.line);
+            }
+            // Its place, until it is there.
+            _ => ui.p.fill(r, SHOT_ROUND, c.track),
+        }
+    });
+    f.gap(11.0);
+    let (title, sub) = (tr("Screenshot"), if shot.id == 0 { tr("Copied") } else { tr("Drag it anywhere") });
+    let w = f.sh.measure(title, 13.0, 600, None).0.max(f.sh.measure(sub, 11.5, 400, None).0).ceil() + 2.0;
+    f.add(w, |ui, r| {
+        ui.text(title, rect(r.x, 6.0, r.w, 18.0), 13.0, 600, c.text);
+        ui.text(sub, rect(r.x, 23.0, r.w, 16.0), 11.5, 400, c.dim);
+    });
+    f.gap(20.0);
+}
+
+pub fn shot_pill_size(st: &State, sh: &Shared) -> (f32, f32) {
+    let mut f = Flow { ui: None, sh, c: st.pal, x: 0.0, h: PILL_H };
+    shot_flow(&mut f, st);
+    (f.x.ceil().max(150.0), PILL_H)
+}
+
+pub fn draw_shot_pill(ui: &mut Ui) {
+    let (st, c, h) = (ui.st, ui.c, ui.p.area().h);
+    let sh = ui.p.shared();
+    shot_flow(&mut Flow { ui: Some(ui), sh, c, x: 0.0, h }, st);
+}
+
 fn pill(f: &mut Flow, st: &State) {
     let c = f.c;
     match st.pill() {
@@ -304,29 +341,7 @@ fn pill(f: &mut Flow, st: &State) {
             });
             f.gap(12.0);
         }
-        Pill::Shot => {
-            let Some((shot, place)) = st.shot.zip(shot_place(st)) else { return };
-            f.gap(SHOT_GAP);
-            f.add(place.w, |ui, r| {
-                let r = r.center(place.w, place.h);
-                match st.native.as_ref().map(|(_, b)| b.clone()).or_else(|| st.stash.get(shot.id)?.face().and_then(|p| st.icon(&format!("{}{p}", crate::icons::BIG)))) {
-                    Some(b) if !shot.away => {
-                        ui.p.image(&b, r, SHOT_ROUND, 1.0);
-                        ui.p.stroke(r, SHOT_ROUND, 1.0, c.line);
-                    }
-                    // Its place, until it is there.
-                    _ => ui.p.fill(r, SHOT_ROUND, c.track),
-                }
-            });
-            f.gap(11.0);
-            let (title, sub) = (tr("Screenshot"), if shot.id == 0 { tr("Copied") } else { tr("Drag it anywhere") });
-            let w = f.sh.measure(title, 13.0, 600, None).0.max(f.sh.measure(sub, 11.5, 400, None).0).ceil() + 2.0;
-            f.add(w, |ui, r| {
-                ui.text(title, rect(r.x, 6.0, r.w, 18.0), 13.0, 600, c.text);
-                ui.text(sub, rect(r.x, 23.0, r.w, 16.0), 11.5, 400, c.dim);
-            });
-            f.gap(20.0);
-        }
+        Pill::Shot => shot_flow(f, st),
         Pill::Code => {
             let Some(k) = &st.code else { return };
             f.gap(18.0);

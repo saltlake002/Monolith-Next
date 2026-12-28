@@ -93,6 +93,7 @@ pub struct Edge {
     entered: Option<(isize, Instant)>,
     last: Option<(isize, Instant, f32, f32)>,
     anchor: Option<f32>,
+    grace_until: Option<Instant>,
     exit_drift: f32,
     impact: f32,
 }
@@ -107,6 +108,8 @@ pub struct Intent {
 
 impl Edge {
     pub const DWELL: Duration = Duration::from_millis(190);
+    /// Calm pause after waking a hidden island cluster so touching the edge reveals pills without blasting Control Center open.
+    pub const REVEAL_GRACE: Duration = Duration::from_millis(280);
 
     pub fn reset(&mut self) {
         self.entered = None;
@@ -116,22 +119,65 @@ impl Edge {
         self.impact = 0.;
     }
 
+    pub fn clear_grace(&mut self) {
+        self.grace_until = None;
+    }
+
+    pub fn arm_grace(&mut self, now: Instant) {
+        self.grace_until = Some(now + Self::REVEAL_GRACE);
+        self.entered = None;
+        self.anchor = None;
+    }
+
+    pub fn in_grace(&self, now: Instant) -> bool {
+        self.grace_until.is_some_and(|t| now < t)
+    }
+
     /// Track lateral motion in screen-local DIPs. A quick pass along a
     /// tab strip should not open the panel or start a preview timer.
     pub fn track(&mut self, now: Instant, monitor: isize, x: f32, depth: f32, overhang: f32) -> Intent {
+        let in_reveal = (0.0..=6.0).contains(&depth);
+        let in_preview = in_reveal && depth <= 5.0 && overhang <= 12.0;
+        self.track_zone(now, monitor, x, depth, in_reveal, in_preview)
+    }
+
+    /// Track motion with decoupled top-edge reveal and island-body hover-to-preview zones.
+    pub fn track_zone(&mut self, now: Instant, monitor: isize, x: f32, y: f32, in_reveal: bool, in_preview: bool) -> Intent {
         let mut dx = 0.;
         let mut impact = 0.;
         let mut sweeping = false;
         if let Some((_, at, px, py)) = self.last.filter(|(id, at, ..)| *id == monitor && now.saturating_duration_since(*at) < Duration::from_millis(180)) {
             let dt = now.saturating_duration_since(at).as_secs_f32().max(0.008);
             dx = x - px;
-            impact = ((py - depth) / dt / 1400.).clamp(0., 1.);
-            sweeping = dx.abs() > 9. && dx.abs() / dt > 330. && dx.abs() > (py - depth).abs() * 1.3;
+            impact = ((py - y) / dt / 1400.).clamp(0., 1.);
+            sweeping = dx.abs() > 9. && dx.abs() / dt > 330. && dx.abs() > (py - y).abs() * 1.3;
         }
         if sweeping || self.anchor.is_some_and(|a| (a - x).abs() > 15.) {
             self.reset();
         }
-        let intent = if sweeping { Intent::default() } else { self.sample(now, monitor, depth, overhang) };
+        let intent = if sweeping {
+            Intent::default()
+        } else {
+            let reveal = in_reveal;
+            if !in_preview || self.in_grace(now) {
+                self.entered = None;
+                self.anchor = None;
+                Intent { reveal, preview: false, dwelling: false }
+            } else {
+                let preview = match self.entered {
+                    Some((id, start)) if id == monitor => now.duration_since(start) >= Self::DWELL,
+                    _ => {
+                        self.entered = Some((monitor, now));
+                        false
+                    }
+                };
+                if preview {
+                    self.entered = None;
+                    self.anchor = None;
+                }
+                Intent { reveal, preview, dwelling: !preview }
+            }
+        };
         if intent.dwelling {
             if self.anchor.is_none() {
                 self.impact = impact;
@@ -142,7 +188,7 @@ impl Edge {
             self.impact = impact;
         }
         self.exit_drift = dx.clamp(-18., 18.);
-        self.last = Some((monitor, now, x, depth));
+        self.last = Some((monitor, now, x, y));
         intent
     }
     pub fn drift(&self) -> f32 {
@@ -316,6 +362,22 @@ mod tests {
         assert!(e.track(at(340), 1, 272., 1., -10.).dwelling);
         assert!(!e.track(at(529), 1, 273., 0., -10.).preview);
         assert!(e.track(at(530), 1, 273., 0., -10.).preview);
+    }
+
+    #[test]
+    fn reveal_grace_separates_edge_wake_from_control_center_preview() {
+        let mut e = Edge::default();
+        let t = Instant::now();
+        let at = |ms| t + Duration::from_millis(ms);
+
+        // Waking a hidden bar arms the grace window so Control Center does not immediately blast open.
+        e.arm_grace(t);
+        assert_eq!(e.track_zone(at(100), 1, 500., 2., true, true), Intent { reveal: true, preview: false, dwelling: false });
+        assert_eq!(e.track_zone(at(270), 1, 500., 20., false, true), Intent { reveal: false, preview: false, dwelling: false });
+        // Once grace expires, resting steadily on the visible pill body (y=24) dwells and opens preview.
+        assert_eq!(e.track_zone(at(290), 1, 500., 24., false, true), Intent { reveal: false, preview: false, dwelling: true });
+        assert_eq!(e.track_zone(at(479), 1, 502., 24., false, true), Intent { reveal: false, preview: false, dwelling: true });
+        assert_eq!(e.track_zone(at(480), 1, 502., 24., false, true), Intent { reveal: false, preview: true, dwelling: false });
     }
 
     #[test]

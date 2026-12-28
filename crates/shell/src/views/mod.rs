@@ -1,5 +1,6 @@
 //! What each piece of glass shows. Views only read the state; clicking returns an `Act`.
 pub mod bar;
+pub mod chrome;
 pub mod clips;
 pub mod island;
 pub mod menu;
@@ -34,13 +35,16 @@ pub fn topics(w: &What) -> u32 {
     use smooth_core::config::Island as I;
     use topic::*;
     match w {
-        What::Island(I::Pill) => STATS | LIMITS | PILL | MEDIA | TIMER | NOTES | ICONS | CLOCK | SOUND | LISTS,
+        What::Island(I::Pill) => STATS | LIMITS | PILL | TIMER | NOTES | ICONS | CLOCK | SOUND,
+        What::Island(I::Music) | What::Music => MEDIA | SOUND | ICONS | VIEW,
+        What::Island(I::Ai) => STATS | LIMITS | APPS | PILL | CLOCK,
+        What::Island(I::Shot) => PILL | LISTS | ICONS | VIEW,
         What::Island(I::Memory | I::Cpu | I::Disk | I::Network) => STATS,
-        What::Widget(I::Memory | I::Cpu | I::Disk | I::Network) => STATS | ICONS,
-        What::Island(I::Ai) | What::Widget(I::Ai) => LIMITS | CLOCK,
+        What::Widget(I::Memory | I::Cpu | I::Disk | I::Network) => STATS | ICONS | VIEW,
+        What::Widget(I::Ai) => LIMITS | STATS | CLOCK | APPS | VIEW,
         What::Widget(_) => VIEW,
-        What::Control => STATS | LIMITS | MEDIA | SOUND | VIEW | CLOCK | ICONS | TIMER,
-        What::Start => SEARCH | ICONS | APPS | EDIT | VIEW | TIMER,
+        What::Control => STATS | LIMITS | MEDIA | SOUND | VIEW | CLOCK | ICONS | LISTS | APPS,
+        What::Start => SEARCH | ICONS | APPS | EDIT | VIEW,
         What::Code => PILL | VIEW,
         What::Clips => LISTS | ICONS | EDIT | VIEW | CLOCK,
         What::Shot => PILL | LISTS | ICONS | VIEW,
@@ -82,7 +86,7 @@ pub fn key(st: &State, w: &What) -> Key {
     use smooth_core::config::Island as I;
     let (shell, content) = match w {
         What::Island(I::Pill) => ("capsule".into(), String::new()),
-        What::Island(i) => (format!("{i:?}"), String::new()),
+        What::Island(i) => (format!("island-{i:?}"), String::new()),
         What::Clips => ("clips".into(), format!("{:?}", st.sort)),
         // The results are chrome, not a list, and the panel changes size: a page change.
         What::Start => (format!("start{}", st.draft(Field::Search).is_empty()), String::new()),
@@ -95,8 +99,9 @@ pub fn key(st: &State, w: &What) -> Key {
 /// Size in units of the interface, before scaling.
 pub fn size(st: &State, sh: &Shared, ctx: Ctx, w: &What) -> (f32, f32) {
     match w {
-        What::Island(_) => island::size(st, sh),
-        What::Control => (420., 428.),
+        What::Island(i) => island::island_size(st, sh, *i),
+        What::Control => island::control_size(st),
+        What::Music => island::MUSIC_SIZE,
         What::Start => start::size(st, ctx),
         What::Code => bar::CODE_SIZE,
         What::Clips => clips::size(ctx),
@@ -121,26 +126,31 @@ fn swatch(t: &str) -> Option<smooth_core::color::Color> {
 pub fn radius(w: &What, h: f32) -> f32 {
     match w {
         What::Island(_) => (h / 2.0).min(24.0),
-        What::Control => 36.0,
+        What::Control => 34.0,
+        What::Music => 26.0,
         What::Menu(_) => 18.0,
         What::Tip(_) => 11.0,
-        What::Widget(_) => 24.0,
+        What::Widget(_) => 28.0,
         _ => 28.0,
     }
 }
 
 /// Inner secondary liquid-glass lenses inside a panel (in panel-local DIPs).
-pub fn sub_lenses(w: &What, area: smooth_core::Rect) -> Vec<smooth_compose::Shape> {
+pub fn sub_lenses(st: &State, w: &What, area: smooth_core::Rect) -> Vec<smooth_compose::Shape> {
     match w {
-        What::Control => island::sub_lenses(area),
+        What::Control => island::sub_lenses(st, area),
+        What::Music => island::music_sub_lenses(area),
+        What::Clips => clips::sub_lenses(area),
+        What::Start => start::sub_lenses(st, area),
         _ => Vec::new(),
     }
 }
 
 pub fn draw(ui: &mut Ui, w: &What) {
     match w {
-        What::Island(_) => island::pill(ui),
+        What::Island(i) => island::pill_for(ui, *i),
         What::Control => island::draw(ui),
+        What::Music => island::draw_music(ui),
         What::Start => start::draw(ui),
         What::Code => bar::code(ui),
         What::Clips => clips::draw(ui),

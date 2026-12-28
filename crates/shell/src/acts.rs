@@ -51,7 +51,9 @@ impl App {
                     self.open(w, Some(at.monitor), None)
                 }
             }
+            Act::Back => self.go_back(Some(at.monitor)),
             Act::Close => self.close(true),
+            Act::OpenAgentTool => self.open_agent_tool(at.monitor),
 
             Act::Launch(id) => self.launch(id, false),
             Act::Admin(id) => self.launch(id, true),
@@ -94,6 +96,7 @@ impl App {
             Act::Capture => self.request_capture(),
             Act::DismissCapture => self.drop_shot(),
             Act::PinCapture => self.pin_capture(),
+            Act::PinLatest => self.pin_latest(),
             Act::PinStash(id) => self.pin_stash(id),
             Act::OcrCapture => self.ocr_capture(),
             Act::OcrStash(id) => self.ocr_stash(id),
@@ -221,6 +224,49 @@ impl App {
                 }
             }
             Act::Quit => self.quit(),
+        }
+    }
+
+    /// Jump straight to the user's AI agent tool (active T3 thread -> T3 window/launch -> other open agent IDE -> AI panel).
+    fn open_agent_tool(&mut self, monitor: isize) {
+        if let Some(thread) = self.st.busy_agents().first().copied().cloned() {
+            if let Some(link) = smooth_platform::agents::root().and_then(|r| smooth_platform::agents::link(&r, &thread.id)) {
+                self.expect();
+                self.close(false);
+                util::thread("open", move || {
+                    util::open(&link);
+                });
+                return;
+            }
+        }
+        if let Some(t3_id) = self.st.t3().map(|a| a.id.clone()) {
+            return self.show(&t3_id);
+        }
+        const AGENT_TOOLS: [&str; 6] = ["t3 code", "antigravity", "claude", "codex", "cursor", "windsurf"];
+        if let Some(w) = self.st.wins.iter().find(|w| {
+            let exe = w.exe.to_lowercase();
+            let title = w.title.to_lowercase();
+            AGENT_TOOLS.iter().any(|k| exe.contains(k) || title.contains(k))
+        }) {
+            let hwnd = w.hwnd;
+            self.close(false);
+            wins::activate(hwnd);
+            return;
+        }
+        self.open(What::Widget(smooth_core::config::Island::Ai), Some(monitor), None);
+    }
+
+    /// Pin the newest available screenshot (live RAM capture first, then latest screenshot/image in stash).
+    fn pin_latest(&mut self) {
+        if self.st.native.is_some() {
+            self.pin_capture();
+            self.close(false);
+            return;
+        }
+        let id = self.st.stash.items.iter().find(|i| i.shot() && i.face().is_some()).or_else(|| self.st.stash.items.iter().find(|i| i.face().is_some())).map(|i| i.id);
+        match id {
+            Some(id) => self.pin_stash(id),
+            None => self.say(tr("No recent screenshot"), tr("Take a screenshot first")),
         }
     }
 

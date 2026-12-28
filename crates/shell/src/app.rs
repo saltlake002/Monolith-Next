@@ -128,6 +128,7 @@ pub struct App {
     pub to: Services,
     pub screens: Vec<Overlay>,
     pub shown: Shown,
+    back: Option<What>,
     pub dirty: u32,
     timers: Vec<(Tick, Instant)>,
     pub unsaved: Unsaved,
@@ -214,6 +215,7 @@ impl App {
         st.stash.repair();
         st.claude_ready = crate::install::claude_ready();
         st.autostart = crate::install::autostart();
+        st.agent_present = monolith_bridge::agent_running();
         let media = st.cfg.home.media.then(|| media::start(link.post(Msg::Track)));
         let clips = st.cfg.feeds.clipboard.then(|| jobs::clips(&link));
         let to = Services { audio: audio::start(link.post(Msg::Sound)), media, notes: notify::start(link.post(Msg::Notes)), stats: None, clips, loader: Loader::new(&link) };
@@ -229,6 +231,7 @@ impl App {
             to,
             screens: vec![],
             shown: Shown::default(),
+            back: None,
             dirty: topic::ALL,
             timers: vec![],
             unsaved: Unsaved::default(),
@@ -279,7 +282,7 @@ impl App {
         a.windows();
         a.build()?;
         a.take_over();
-        if !a.run.trial && !a.run.hands_off && !a.run.desktop_only && !monolith_bridge::agent_running() {
+        if !a.run.trial && !a.run.hands_off && !a.run.desktop_only && !a.st.agent_present {
             let link = a.link.clone();
             util::thread("display startup", move || {
                 if !case_subscreen_agent::scheduled_agent() {
@@ -295,6 +298,9 @@ impl App {
         let now = Instant::now();
         for t in [Tick::Minute, Tick::Limits, Tick::Agents, Tick::Look] {
             a.at(t, now);
+        }
+        if a.st.agent_present {
+            a.at(Tick::Stats, now);
         }
         a.arrived();
         if a.run.display {
@@ -512,11 +518,14 @@ impl App {
             self.after(Tick::Device, 0);
         }
         let stats = self.visible && !self.game && !self.capture.editing() && (control || widget.is_some_and(|i| measured(&i)) || bar);
-        if stats && !self.waiting(Tick::Stats) {
+        let ai_watch = self.visible && !self.game && !self.capture.editing() && !stats && (self.st.agent_present || self.st.stats.activity.is_some());
+        if (stats || ai_watch) && !self.waiting(Tick::Stats) {
             // Real numbers as soon as possible: the processor's load needs two looks.
             self.after(
                 Tick::Stats,
-                if self.st.cpu.len() < 2 {
+                if ai_watch {
+                    1000
+                } else if self.st.cpu.len() < 2 {
                     250
                 } else if widget.is_some() || control || self.st.stats.activity.is_some_and(|a| a.active > 0) {
                     1000
@@ -524,22 +533,31 @@ impl App {
                     2000
                 },
             );
-        } else if !stats {
+        } else if !stats && !ai_watch {
             self.cancel(Tick::Stats);
         }
         // The second hand: a running timer, or a song that is being looked at.
-        let control_open = self.panel() == Some(&What::Control);
+        let music_open = matches!(self.panel(), Some(What::Control | What::Music));
         let playing = self.st.track.as_ref().is_some_and(|t| t.playing);
         let running = self.st.timer.as_ref().filter(|t| t.paused.is_none()).map(|t| t.left());
         if let Some(left) = running {
             let ms = left.subsec_millis() as u64 + 2;
             self.after(Tick::Second, if ms > 990 || left.is_zero() { 1 } else { ms });
-        } else if control_open && playing {
+        } else if music_open && playing {
             self.after(Tick::Second, 1000);
         }
         // When does what the pill shows run out?
         let now = Instant::now();
-        let ends = [self.st.volume_until, self.st.toast.as_ref().map(|t| t.until), self.st.code.as_ref().map(|c| c.until), self.st.shot.map(|s| s.until)];
+        let ends = [
+            self.st.volume_until,
+            self.st.toast.as_ref().map(|t| t.until),
+            self.st.code.as_ref().map(|c| c.until),
+            self.st.shot.map(|s| s.until),
+            self.st.music_peek_until,
+            self.st.ai_peek_until,
+            self.st.music_hold_until,
+            self.st.ai_hold_until,
+        ];
         if let Some(t) = ends.into_iter().flatten().filter(|t| *t > now).min() {
             self.cancel(Tick::Pill);
             self.at(Tick::Pill, t);
@@ -603,7 +621,9 @@ impl App {
                     _ => None,
                 };
                 let control = matches!(self.panel(), Some(What::Settings(Page::Display) | What::Control));
-                let want = |i: Island| widget == Some(i) || bar && matches!(i, Island::Cpu | Island::Ai) || control && matches!(i, Island::Ai | Island::Cpu | Island::Memory);
+                let ai_watch = !bar && !control && widget.is_none() && (self.st.agent_present || self.st.stats.activity.is_some());
+                let want =
+                    |i: Island| widget == Some(i) || bar && matches!(i, Island::Cpu | Island::Ai) || control && matches!(i, Island::Ai | Island::Cpu | Island::Memory) || ai_watch && i == Island::Ai;
                 let mask = os::stats::SampleMask { ai: want(Island::Ai), cpu: want(Island::Cpu), mem: want(Island::Memory), disks: want(Island::Disk), net: want(Island::Network) };
                 if mask != os::stats::SampleMask::default() {
                     let top = match widget {
@@ -626,6 +646,26 @@ impl App {
                         self.close(false);
                     }
                 }
+                if self.st.music_peek_until.is_some_and(|t| t <= now) {
+                    if self.st.hovered_island == Some(Island::Music) || self.panel() == Some(&What::Music) {
+                        self.st.music_peek_until = Some(now + Duration::from_secs(2));
+                    } else {
+                        self.st.music_peek_until = None;
+                    }
+                }
+                if self.st.ai_peek_until.is_some_and(|t| t <= now) {
+                    if self.st.hovered_island == Some(Island::Ai) {
+                        self.st.ai_peek_until = Some(now + Duration::from_secs(2));
+                    } else {
+                        self.st.ai_peek_until = None;
+                    }
+                }
+                if self.st.music_hold_until.is_some_and(|t| t <= now) {
+                    self.st.music_hold_until = None;
+                }
+                if self.st.ai_hold_until.is_some_and(|t| t <= now) {
+                    self.st.ai_hold_until = None;
+                }
                 self.shot_expires();
                 self.dirty |= topic::PILL | topic::NOTES;
             }
@@ -647,6 +687,13 @@ impl App {
             Tick::Look => {
                 if let Some(bar) = &self.bar_lease {
                     bar.publish(self.st.single_player());
+                }
+                let present = monolith_bridge::agent_running();
+                if present != self.st.agent_present {
+                    self.st.agent_present = present;
+                    if present && self.visible && !self.game && !self.capture.editing() {
+                        self.after(Tick::Stats, 0);
+                    }
                 }
                 if self.visible {
                     self.look_around();
@@ -685,7 +732,7 @@ impl App {
                     // Coalesce reads and bound the delay even if the file size is stable.
                     if !self.agents_pending && (now != self.agents_at || now.is_some() && (Instant::now() >= self.agents_refresh || self.panel() == Some(&What::Widget(Island::Ai)))) {
                         self.agents_at = now;
-                        self.agents_refresh = Instant::now() + Duration::from_secs(30);
+                        self.agents_refresh = Instant::now() + Duration::from_secs(5);
                         self.agents_pending = true;
                         jobs::agents(&self.link);
                     }
@@ -891,6 +938,8 @@ impl App {
                 }
             }
             Msg::Track(t) => {
+                let was_playing = st.track.as_ref().is_some_and(|x| x.playing);
+                let old_key = st.track.as_ref().map(|x| (x.app.clone(), x.title.clone(), x.artist.clone()));
                 let new = t.as_ref().and_then(|t| t.cover.clone());
                 match new {
                     Some(p) => {
@@ -901,8 +950,21 @@ impl App {
                     None => st.cover = None,
                 }
                 st.track = t;
+                let now = Instant::now();
+                let now_playing = st.track.as_ref().is_some_and(|x| x.playing);
+                let new_key = st.track.as_ref().map(|x| (x.app.clone(), x.title.clone(), x.artist.clone()));
+                if now_playing {
+                    st.music_hold_until = None;
+                    if (!was_playing || old_key != new_key) && self.visible && !self.game && st.cfg.home.media && !self.quiet() {
+                        self.st.music_peek_until = Some(now + Duration::from_secs(4));
+                        self.dirty |= topic::PILL;
+                    }
+                } else if was_playing && self.visible && !self.game && st.cfg.home.media {
+                    self.st.music_hold_until = Some(now + Duration::from_millis(2200));
+                    self.dirty |= topic::PILL;
+                }
                 if let Some(bar) = &self.bar_lease {
-                    bar.publish(st.single_player());
+                    bar.publish(self.st.single_player());
                 }
                 self.dirty |= topic::MEDIA;
             }
@@ -930,6 +992,8 @@ impl App {
                 }
             }
             Msg::Stats(s, top) => {
+                let was_active = st.stats.activity.is_some_and(|a| a.active > 0);
+                let was_attn = st.ai_attention();
                 st.cpu.push_back(s.cpu);
                 if let Some(v) = s.hardware.and_then(|h| h.gpu) {
                     st.gpu.push_back((v / 100.).clamp(0., 1.));
@@ -952,6 +1016,31 @@ impl App {
                 st.stats = s;
                 if let Some(t) = top {
                     st.top = t;
+                }
+                let now_active = st.stats.activity.is_some_and(|a| a.active > 0);
+                let now_attn = st.ai_attention();
+                let now = Instant::now();
+                if now_active || now_attn {
+                    st.ai_hold_until = None;
+                }
+                if (was_active != now_active || was_attn != now_attn) && self.st.cfg.alerts.agents != Agents::Off {
+                    self.agents_refresh = now;
+                    self.after(Tick::Agents, 0);
+                }
+                if self.visible && !self.game && !self.quiet() {
+                    if !was_attn && now_attn {
+                        self.st.ai_peek_until = Some(now + Duration::from_secs(8));
+                        self.dirty |= topic::PILL;
+                    } else if !was_active && now_active {
+                        self.st.ai_peek_until = Some(now + Duration::from_secs(4));
+                        self.dirty |= topic::PILL;
+                    } else if was_active && !now_active {
+                        self.st.ai_hold_until = Some(now + Duration::from_millis(2500));
+                        if self.st.stats.tasks.is_some_and(|t| t.phase == monolith_bridge::TaskPhase::Finished) {
+                            self.st.ai_peek_until = Some(now + Duration::from_secs(4));
+                        }
+                        self.dirty |= topic::PILL;
+                    }
                 }
                 self.dirty |= topic::STATS;
             }
@@ -1255,6 +1344,7 @@ impl App {
             if game {
                 self.capture.cancel(false);
                 self.close(false);
+                self.st.clear_notifications();
             } else {
                 self.take_over();
             }
@@ -1270,6 +1360,7 @@ impl App {
             let busy = self.shown.panel.is_some() || self.shown.menu.is_some() || !matches!(self.grab, crate::input::Grab::None);
             if !near && !busy {
                 self.revealed = None;
+                self.edge.clear_grace();
             } else {
                 self.after(Tick::Look, 400);
             }
@@ -1305,7 +1396,7 @@ impl App {
             let taking = self.taking.as_ref().is_some_and(|t| s.touches(t.size, t.at));
             let menu = self.shown.menu.as_ref().is_some_and(|p| p.monitor == id);
             // Nor does the pill, while it is pointed at.
-            let pointed = s.side == Side::Pill && matches!(self.hover, Some((w, Slot::Bar(Island::Pill), _)) if w == s.input);
+            let pointed = s.side == Side::Pill && matches!(self.hover, Some((w, Slot::Bar(_), _)) if w == s.input);
             let side = if full {
                 Side::Gone
             } else {
@@ -1328,8 +1419,12 @@ impl App {
                         self.after(Tick::IslandRest, 16);
                     }
                 } else {
+                    let was_shown = self.screens[n].side.shows_pill();
                     let from = self.along(&self.screens[n]);
                     self.screens[n].step_aside(&self.st, self.motion, side, from);
+                    if !was_shown && side.shows_pill() && self.visible && !self.game && !self.capture.editing() {
+                        self.after(Tick::Stats, 0);
+                    }
                     self.dirty |= topic::CLOCK;
                 }
             }
@@ -1338,14 +1433,9 @@ impl App {
             }
         }
     }
-    /// Has the pill something to say that is worth coming out for? Over a video only the volume is.
+    /// Has any top island something worth peeking out for while hidden? Over a video only volume peeks.
     fn news(&self, full: bool) -> bool {
-        let (st, now) = (&self.st, Instant::now());
-        let secs = Duration::from_secs(st.cfg.alerts.seconds as u64);
-        // A code is offered for longer than anyone wants the pill in the way.
-        let code = st.code.as_ref().is_some_and(|c| c.until > now && (c.copied || c.until - now + secs > CODE));
-        let shot = st.shot.is_some_and(|s| s.until > now);
-        st.volume_until.is_some_and(|t| t > now) || !full && (shot || st.toast.as_ref().is_some_and(|t| t.until > now) || code)
+        self.st.any_news(Instant::now(), full)
     }
     /// Where the pointer is on the desktop. Automatic checks only pretend to have one.
     pub fn pointer(&self) -> (i32, i32) {
@@ -1394,9 +1484,16 @@ impl App {
             .and_then(|(idx, s)| Some((idx, s.m.id, s.side, s.point(x - s.m.x, y - s.m.y), s.island(Island::Pill)?)));
         if self.panel().is_some() {
             self.reset_edge(true);
-            if self.soft && self.panel() == Some(&What::Control) {
-                let near =
-                    target.is_some_and(|(_, id, _, (x, y), r)| self.shown.panel.as_ref().is_some_and(|p| p.monitor == id) && x >= r.x - 6. && x <= r.right() + 6. && y >= 0. && y <= r.bottom() + 8.);
+            if self.soft && matches!(self.panel(), Some(What::Control | What::Music | What::Shot)) {
+                let owner = self.panel().and_then(crate::overlay::panel_owner).unwrap_or(Island::Pill);
+                let near = self.screens.iter().find(|s| s.m.id == monitor && !self.covered.contains(&monitor)).is_some_and(|s| {
+                    let (px, py) = s.point(x - s.m.x, y - s.m.y);
+                    let on_panel =
+                        self.shown.panel.as_ref().is_some_and(|p| p.monitor == s.m.id) && s.island(owner).is_some_and(|r| px >= r.x - 8. && px <= r.right() + 8. && py >= 0. && py <= r.bottom() + 10.);
+                    let on_neighbor =
+                        s.bar.iter().any(|(i, surf)| *i != owner && matches!(i, Island::Pill | Island::Music | Island::Shot) && s.shows_island(&self.st, *i) && surf.rect.contains(px, py));
+                    on_panel || on_neighbor
+                });
                 if near {
                     self.cancel(Tick::Unhover);
                 } else {
@@ -1409,10 +1506,21 @@ impl App {
             self.reset_edge(true);
             return;
         };
-        let intent = self.edge.track(Instant::now(), id, x, y, (x - r.cx()).abs() - r.w / 2.);
+        let now = Instant::now();
         let was_hidden = !side.shows_pill();
+        let pill_visible = self.screens[idx].shows_island(&self.st, Island::Pill);
+        let in_reveal = (0.0..=6.0).contains(&y);
+        // Two-stage feel: touching the top edge first wakes a hidden cluster cleanly;
+        // once the anchor Pill is visible, resting steadily on the Pill body (or top-center above it) previews Control Center.
+        let on_pill_body = pill_visible && x >= r.x - 4.0 && x <= r.right() + 4.0 && y >= 0.0 && y <= r.bottom() + 2.0;
+        let in_top_center = pill_visible && in_reveal && y <= 5.0 && (x - r.cx()).abs() - r.w / 2.0 <= 12.0;
+        let in_preview = (on_pill_body || in_top_center) && self.st.hovered_island.is_none_or(|i| i == Island::Pill);
+        let intent = self.edge.track_zone(now, id, x, y, in_reveal, in_preview);
         if intent.reveal && side != Side::Here {
             self.revealed = Some(id);
+            if was_hidden {
+                self.edge.arm_grace(now);
+            }
             self.look_around();
         }
         if intent.dwelling {
@@ -1497,10 +1605,20 @@ impl App {
         });
         let from = from.or_else(|| {
             let s = self.screen(monitor)?;
-            s.island(Island::Pill)
+            let owner = crate::overlay::grows_from(&self.st, &what).unwrap_or(Island::Pill);
+            s.island(owner).or_else(|| s.island(Island::Pill))
         });
-        let fresh = self.panel() != Some(&what);
+        let prev = self.shown.panel.as_ref().map(|p| p.what.clone());
+        let fresh = prev.as_ref() != Some(&what);
         let was = std::mem::take(&mut self.soft);
+        if fresh {
+            match (&prev, &what) {
+                (Some(What::Control), What::Widget(_) | What::Settings(_)) => self.back = Some(What::Control),
+                (Some(What::Widget(_)), What::Widget(_)) | (Some(What::Settings(_)), What::Settings(_)) => {}
+                _ => self.back = None,
+            }
+            self.st.can_back = self.back.is_some();
+        }
         self.shown.panel = Some(Panel { what: what.clone(), monitor, from: from.unwrap_or(rect(0.0, 0.0, 0.0, 0.0)) });
         self.passing = None;
         self.shown.tip = None;
@@ -1523,8 +1641,19 @@ impl App {
             }
         }
     }
+    /// Return to the previous panel in the back stack, or close if at the root.
+    pub fn go_back(&mut self, monitor: Option<isize>) {
+        if let Some(prev) = self.back.take() {
+            self.st.can_back = false;
+            self.open(prev, monitor, None);
+        } else {
+            self.close(true);
+        }
+    }
     /// Open by pointing: no keyboard, and it leaves with the pointer.
     pub fn open_soft(&mut self, what: What, monitor: isize, from: Rect) {
+        self.back = None;
+        self.st.can_back = false;
         self.shown.panel = Some(Panel { what, monitor, from });
         self.shown.tip = None;
         self.st.monitor = monitor;
@@ -1577,6 +1706,8 @@ impl App {
     pub fn close(&mut self, back: bool) {
         self.close_menu();
         self.shown.tip = None;
+        self.back = None;
+        self.st.can_back = false;
         let Some(_p) = self.shown.panel.take() else { return };
         self.st.panel_light = None;
         self.commit_field();
@@ -1714,7 +1845,15 @@ impl App {
     }
     /// Agents have moved on. What matters most is told, unless the user is looking at T3 Code anyway.
     fn agents(&mut self, now: Option<Vec<Agent>>) {
+        let had_busy = !self.st.busy_agents().is_empty();
         let was = std::mem::replace(&mut self.st.agents, now);
+        let has_busy = !self.st.busy_agents().is_empty();
+        let t_now = Instant::now();
+        if has_busy {
+            self.st.ai_hold_until = None;
+        } else if had_busy && self.visible && !self.game {
+            self.st.ai_hold_until = Some(t_now + Duration::from_millis(2500));
+        }
         if self.panel() == Some(&What::Widget(Island::Ai)) {
             self.dirty |= topic::LIMITS;
         }
@@ -1727,6 +1866,9 @@ impl App {
         let looking = !app.is_empty() && self.st.owner.get(&self.st.active) == Some(&app);
         if looking || self.quiet() {
             return;
+        }
+        if self.visible && !self.game {
+            self.st.ai_peek_until = Some(t_now + Duration::from_secs(if a.phase.waits() || a.phase == Phase::Failed { 8 } else { 4 }));
         }
         let body = [crate::views::bar::doing(a.phase), a.project.as_str()].into_iter().filter(|t| !t.is_empty()).collect::<Vec<_>>().join(" · ");
         let note = notify::Note { id: 0, app: "T3 Code".into(), aumid: app, title: a.title, body, at: util::now(), face: None, link: None };
@@ -1932,5 +2074,60 @@ mod start_tests {
         assert!(!Side::Pill.waits_for_retreat(false, false, false));
         assert!(!Side::Gone.waits_for_retreat(true, false, false));
         assert!(!Side::Gone.waits_for_retreat(false, true, false));
+    }
+
+    #[test]
+    fn ambient_event_peeks_isolate_their_own_satellite_and_respect_fullscreen() {
+        let look = smooth_platform::util::SystemLook { transparency: true, animations: true, h24: true, locale: smooth_core::i18n::Locale::En };
+        let mut st = State::new(Default::default(), look);
+        let now = Instant::now();
+        let soon = now + Duration::from_secs(4);
+
+        // Music change only peeks the Music satellite.
+        st.music_peek_until = Some(soon);
+        assert!(st.island_news(Island::Music, now, false));
+        assert!(!st.island_news(Island::Pill, now, false));
+        assert!(!st.island_news(Island::Ai, now, false));
+        assert!(!st.island_news(Island::Music, now, true), "fullscreen suppresses music peek");
+
+        // AI attention only peeks the AI satellite; clear_notifications wipes both on lock/game.
+        st.music_peek_until = None;
+        st.ai_peek_until = Some(soon);
+        assert!(st.island_news(Island::Ai, now, false));
+        assert!(!st.island_news(Island::Pill, now, false));
+        assert!(!st.island_news(Island::Ai, now, true));
+
+        // Volume still peeks on Pill even over fullscreen video.
+        st.volume_until = Some(soon);
+        assert!(st.island_news(Island::Pill, now, true));
+
+        st.clear_notifications();
+        assert!(!st.any_news(now, false));
+    }
+
+    #[test]
+    fn low_quota_idle_does_not_trigger_ai_attention() {
+        use monolith_bridge::{Activity, TaskPhase, Tasks};
+        let look = smooth_platform::util::SystemLook { transparency: true, animations: true, h24: true, locale: smooth_core::i18n::Locale::En };
+        let mut st = State::new(Default::default(), look);
+
+        // Passive low-quota-only attention published by older background agents must stay calm.
+        st.stats.activity = Some(Activity { active: 0, seconds: 0, attention: true, tokens: None });
+        st.stats.tasks = Some(Tasks { phase: TaskPhase::Idle, codex: 0, gemini: 0, exhausted: 0, low: 1 });
+        assert!(!st.ai_attention());
+
+        // Real attention states (approval, input, failed, active quota exhaustion, or waiting thread) still alert.
+        for phase in [TaskPhase::Approval, TaskPhase::Input, TaskPhase::Failed, TaskPhase::Quota, TaskPhase::Alert] {
+            st.stats.tasks = Some(Tasks { phase, codex: 0, gemini: 0, exhausted: 0, low: 1 });
+            assert!(st.ai_attention(), "phase {phase:?} must require attention");
+        }
+        st.stats.tasks = Some(Tasks { phase: TaskPhase::Idle, codex: 0, gemini: 0, exhausted: 1, low: 1 });
+        assert!(st.ai_attention());
+
+        st.stats.activity = Some(Activity { active: 0, seconds: 0, attention: false, tokens: None });
+        st.stats.tasks = Some(Tasks { phase: TaskPhase::Idle, codex: 0, gemini: 0, exhausted: 0, low: 0 });
+        assert!(!st.ai_attention());
+        st.agents = Some(vec![smooth_core::agents::Agent { id: "t1".into(), title: "Waiting".into(), project: "Monolith".into(), run: "r1".into(), phase: smooth_core::agents::Phase::Approval }]);
+        assert!(st.ai_attention());
     }
 }

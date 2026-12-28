@@ -222,7 +222,7 @@ impl App {
             return false;
         }
         let (n, at) = (self.st.clips.len(), self.st.selected);
-        let grid = self.st.sort == Sort::Pictures;
+        let grid = matches!(self.st.sort, Sort::Pictures | Sort::Shots);
         let row = if grid { clips::COLS } else { 1 };
         let last = n.saturating_sub(1);
         let on = self.st.clips.get(at).copied();
@@ -419,7 +419,8 @@ impl App {
         self.dirty |= topic::PILL;
         for screen in &mut self.screens {
             if screen.end_flight() {
-                screen.land(Island::Pill, self.motion);
+                let target = if screen.island(Island::Shot).is_some() { Island::Shot } else { Island::Pill };
+                screen.land(target, self.motion);
             }
         }
     }
@@ -436,7 +437,7 @@ impl App {
     pub fn shot_expires(&mut self) {
         let now = Instant::now();
         let Some(s) = self.st.shot.filter(|s| s.until <= now) else { return };
-        let looking = self.panel() == Some(&What::Shot) || self.taking.is_some() || matches!(self.hover, Some((_, Slot::Bar(Island::Pill), _)));
+        let looking = self.panel() == Some(&What::Shot) || self.taking.is_some() || matches!(self.hover, Some((_, Slot::Bar(Island::Shot | Island::Pill), _)));
         if looking {
             self.st.shot = Some(Shot { until: now + LINGER, ..s });
         } else {

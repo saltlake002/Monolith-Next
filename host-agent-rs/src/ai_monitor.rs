@@ -25,6 +25,7 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 // Fixed wire order: beacon, six quotas, three usage periods, three models and history.
 pub const FRAME_COUNT: usize = 14;
 const HEARTBEAT: Duration = Duration::from_secs(5);
+const DB_IDLE_POLL: Duration = Duration::from_secs(2);
 const SOURCE_GRACE: Duration = Duration::from_secs(15);
 const AI_STATE_STANDBY: u8 = 0;
 const AI_STATE_WORKING: u8 = 1;
@@ -213,7 +214,6 @@ fn resolve_beacon_display(
     cached_db: &T3Snapshot,
     cdx: &CodexTurns,
     lanes: (u8, u8),
-    low_quota: bool,
     acked: bool,
     hook: &WebhookOverride,
     native_ok: bool,
@@ -244,8 +244,6 @@ fn resolve_beacon_display(
         AI_STATE_ATTN
     } else if !acked && (agy_st == AI_STATE_READY || cdx_st == AI_STATE_READY) {
         AI_STATE_READY
-    } else if !acked && low_quota {
-        AI_STATE_ATTN
     } else {
         AI_STATE_STANDBY
     };
@@ -290,7 +288,7 @@ fn resolve_beacon_display(
             } else if agy_st == AI_STATE_ATTN || cdx_st == AI_STATE_ATTN {
                 "RUN FAILED • CHECK APP".into()
             } else {
-                "LOW QUOTA WARNING".into()
+                "ATTENTION REQUIRED".into()
             }
         }
         _ if !native_ok && !t3_ok => "SOURCES OFFLINE".into(),
@@ -314,10 +312,10 @@ fn should_poll_t3_db(
         || t3.codex.as_ref().is_some_and(|c| c.running > 0)
         || t3.agy_running_cnt > 0
         || t3.pending_req_kind.is_some()
-        || elapsed_since_poll >= HEARTBEAT
+        || elapsed_since_poll >= DB_IDLE_POLL
 }
 
-fn lane_state(running: bool, failed: bool, done: Option<i64>, now: i64) -> (u8, u32) {
+fn lane_state(running: bool, outcome: TurnOutcome, done: Option<i64>, now: i64) -> (u8, u32) {
     if running {
         return (AI_STATE_WORKING, 0);
     }
@@ -326,10 +324,12 @@ fn lane_state(running: bool, failed: bool, done: Option<i64>, now: i64) -> (u8, 
         .unwrap_or(604800);
     let state = if age > 180 {
         AI_STATE_STANDBY
-    } else if failed {
-        AI_STATE_ATTN
     } else {
-        AI_STATE_READY
+        match outcome {
+            TurnOutcome::Failed => AI_STATE_ATTN,
+            TurnOutcome::Completed => AI_STATE_READY,
+            TurnOutcome::Interrupted | TurnOutcome::None => AI_STATE_STANDBY,
+        }
     };
     (state, age)
 }
@@ -430,6 +430,15 @@ struct Notices {
     hook: Option<Instant>,
 }
 impl Notices {
+    fn on_work_started(&mut self) {
+        if matches!(
+            self.last,
+            Some((TaskPhase::Finished | TaskPhase::Failed, _))
+        ) {
+            self.last = None;
+        }
+    }
+
     fn update(
         &mut self,
         now: Instant,
@@ -569,14 +578,13 @@ fn run_monitor(
             .min();
         let (agy_st, agy_age) = lane_state(
             agy_working,
-            cached_db.agy_last_failed,
+            cached_db.agy_last_outcome,
             cached_db.agy_last_done_epoch,
             now_epoch,
         );
-        let (cdx_st, cdx_age) = lane_state(cdx_working, cdx.failed, cdx.last_result, now_epoch);
+        let (cdx_st, cdx_age) = lane_state(cdx_working, cdx.outcome, cdx.last_result, now_epoch);
 
         let (exhausted, low) = quota_masks(&cached_quotas);
-        let low_quota = low | exhausted != 0;
 
         let latest_done_ep = cached_db
             .agy_last_done_epoch
@@ -584,23 +592,28 @@ fn run_monitor(
             .max(cdx.last_result.unwrap_or(0));
         let cur_req_ep = cached_db.pending_req_epoch.unwrap_or(0);
         let any_working_raw = agy_working || cdx_working;
+        let started_working = any_working_raw && !prev_working;
         let result = (latest_done_ep > last_seen_done_ep
             && (0..=5).contains(&(now_epoch - latest_done_ep)))
         .then(|| {
-            let failed = if cdx.last_result == Some(latest_done_ep) {
-                cdx.failed
+            let outcome = if cdx.last_result == Some(latest_done_ep) {
+                cdx.outcome
             } else {
-                cached_db.agy_last_failed
+                cached_db.agy_last_outcome
             };
-            if failed {
-                TaskPhase::Failed
-            } else {
-                TaskPhase::Finished
+            match outcome {
+                TurnOutcome::Failed => Some(TaskPhase::Failed),
+                TurnOutcome::Completed => Some(TaskPhase::Finished),
+                TurnOutcome::Interrupted | TurnOutcome::None => None,
             }
-        });
+        })
+        .flatten();
+        if started_working {
+            notices.on_work_started();
+        }
         let new_event = exhausted & !notices.exhausted != 0
-            || (any_working_raw && !prev_working)
-            || latest_done_ep > last_seen_done_ep
+            || started_working
+            || (latest_done_ep > last_seen_done_ep && result.is_some())
             || (cur_req_ep > last_seen_req_ep && cur_req_ep > 0);
         if latest_done_ep > last_seen_done_ep {
             last_seen_done_ep = latest_done_ep;
@@ -625,7 +638,6 @@ fn run_monitor(
             cached_db,
             &cdx,
             (agy_st, cdx_st),
-            low_quota,
             acked,
             &hook,
             native.success.is_some(),
@@ -645,7 +657,9 @@ fn run_monitor(
                 headline = "APPROVAL REQUIRED • T3".into();
                 TaskPhase::Approval
             }
-        } else if let Some(p) = notice.filter(|p| *p != TaskPhase::Finished || !any_working) {
+        } else if let Some(p) =
+            notice.filter(|p| !any_working || matches!(p, TaskPhase::Alert | TaskPhase::Quota))
+        {
             if p == TaskPhase::Quota {
                 beacon_state = AI_STATE_ATTN;
                 let idx = notices.quota_slot;
@@ -681,20 +695,6 @@ fn run_monitor(
         } else {
             TaskPhase::Idle
         };
-        if !acked
-            && beacon_state == AI_STATE_ATTN
-            && hook.state.is_none()
-            && cached_db.pending_req_kind.is_none()
-            && agy_st != AI_STATE_ATTN
-            && cdx_st != AI_STATE_ATTN
-            && phase != TaskPhase::Quota
-            && phase != TaskPhase::Failed
-            && low_quota
-        {
-            let idx = if exhausted != 0 { exhausted } else { low }.trailing_zeros() as usize;
-            let q = &cached_quotas[idx];
-            headline = format!("{} {}% {}", QUOTA_NAMES[idx], q.rem_pct, q.reset_str);
-        }
         if let Some(f) = &task_feed {
             f.publish(monolith_bridge::Tasks {
                 phase,

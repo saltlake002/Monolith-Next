@@ -7,7 +7,9 @@ pub(super) struct FileSig {
 }
 
 pub(super) fn file_sig(path: &Path) -> FileSig {
-    fs::metadata(path)
+    fs::File::open(path)
+        .and_then(|f| f.metadata())
+        .or_else(|_| fs::metadata(path))
         .ok()
         .map(|md| {
             let mtime_ms = md
@@ -32,6 +34,15 @@ pub(super) fn t3_db_signature(home: &Path) -> (FileSig, FileSig) {
     )
 }
 
+#[derive(Default, Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum TurnOutcome {
+    #[default]
+    None,
+    Completed,
+    Failed,
+    Interrupted,
+}
+
 #[derive(Default, Clone)]
 pub(super) struct T3Snapshot {
     pub(super) work: Option<monolith_bridge::TaskPhase>,
@@ -41,7 +52,7 @@ pub(super) struct T3Snapshot {
     pub(super) agy_running_cnt: u8,
     pub(super) agy_started_epoch: Option<i64>,
     pub(super) agy_last_done_epoch: Option<i64>,
-    pub(super) agy_last_failed: bool,
+    pub(super) agy_last_outcome: TurnOutcome,
     pub(super) agy_live_model: Option<String>,
     pub(super) pending_req_kind: Option<String>,
     pub(super) pending_req_epoch: Option<i64>,
@@ -195,8 +206,12 @@ fn scan_t3(db: &Db, now_epoch: i64) -> T3Snapshot {
             }
             latest_done = Some(done);
             snap.agy_last_done_epoch = Some(done.0);
-            snap.agy_last_failed =
-                matches!(stmt.text(1).as_deref(), Some("failed" | "interrupted"));
+            snap.agy_last_outcome = match stmt.text(1).as_deref() {
+                Some("completed") => TurnOutcome::Completed,
+                Some("failed") => TurnOutcome::Failed,
+                Some("interrupted") => TurnOutcome::Interrupted,
+                _ => TurnOutcome::None,
+            };
             if snap.agy_running_cnt == 0 {
                 latest_payload = stmt.text(2);
             }
@@ -302,7 +317,7 @@ pub(super) struct CodexTurns {
     pub(super) running: u8,
     pub(super) started: Option<i64>,
     pub(super) last_result: Option<i64>,
-    pub(super) failed: bool,
+    pub(super) outcome: TurnOutcome,
     pub(super) model: Option<String>,
     newest_running: Option<i64>,
 }
@@ -348,7 +363,7 @@ impl CodexTurns {
             running: self.running.saturating_add(other.running),
             started: self.started.into_iter().chain(other.started).min(),
             last_result: result.last_result,
-            failed: result.failed,
+            outcome: result.outcome,
             model: if newest_running.is_some() {
                 live
             } else {
@@ -389,7 +404,12 @@ impl CodexTurns {
                     end.filter(|&v| v >= start && v <= now + 5 && v > self.last_result.unwrap_or(0))
                 {
                     self.last_result = Some(ep);
-                    self.failed = state != "completed";
+                    self.outcome = match state {
+                        "completed" => TurnOutcome::Completed,
+                        "failed" => TurnOutcome::Failed,
+                        "interrupted" => TurnOutcome::Interrupted,
+                        _ => TurnOutcome::None,
+                    };
                     if self.running == 0 {
                         self.model = model;
                     }

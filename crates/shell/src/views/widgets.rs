@@ -1,5 +1,6 @@
-//! The panels that open above the smaller islands.
+//! The panels that open from the top island (Hardware & AI detail views).
 use super::bar::*;
+use super::chrome::*;
 use crate::state::*;
 use crate::ui::*;
 use smooth_core::agents::{Agent, Phase};
@@ -9,8 +10,9 @@ use smooth_core::i18n::{plural, tr};
 use smooth_core::usage::{seats, Plan, Window};
 use smooth_core::{rect, Rect};
 
-const PAD: f32 = 18.0;
+const PAD: f32 = 16.0;
 const TOP: usize = 6;
+const HW_TABS: f32 = 38.0;
 
 pub fn size(st: &State, ctx: Ctx, w: &What) -> (f32, f32) {
     let max = ctx.h - 90.0;
@@ -18,23 +20,40 @@ pub fn size(st: &State, ctx: Ctx, w: &What) -> (f32, f32) {
         What::Widget(i) => match i {
             Island::Memory | Island::Cpu => {
                 let rows = if *i == Island::Cpu { hardware_height(st) } else { 0.0 };
-                (340.0, (PAD * 2.0 + 30.0 + 92.0 + rows + 34.0 + TOP as f32 * 38.0).min(max))
+                (380.0, (PAD * 2.0 + 34.0 + HW_TABS + 92.0 + rows + 34.0 + TOP as f32 * 38.0).min(max))
             }
-            Island::Network => (340.0, PAD * 2.0 + 30.0 + 150.0 + 66.0),
-            Island::Disk => (330.0, PAD * 2.0 + 34.0 + st.stats.disks.len().max(1) as f32 * 72.0 + 40.0),
-            Island::Ai => (404.0, (PAD * 2.0 + 34.0 + activity_height(st) + limits_height(st) - 10.0).min(max).min(620.0)),
-            Island::Pill => (300.0, 200.0),
+            Island::Network => (380.0, PAD * 2.0 + 34.0 + HW_TABS + 150.0 + 66.0),
+            Island::Disk => (380.0, (PAD * 2.0 + 34.0 + HW_TABS + st.stats.disks.len().max(1) as f32 * 72.0 + 44.0).min(max)),
+            Island::Ai => (416.0, (PAD * 2.0 + 38.0 + activity_height(st) + limits_height(st) - 10.0).min(max).min(620.0)),
+            Island::Pill | Island::Music | Island::Shot => (300.0, 200.0),
         },
         _ => (300.0, 200.0),
     }
 }
 
 fn title(ui: &mut Ui, a: &mut Rect, s: &str, right: &str) {
-    let mut h = a.cut_top(24.0);
+    let mut h = a.cut_top(28.0);
     a.cut_top(6.0);
-    let w = ui.p.measure(right, 12.5, 400) + 4.0;
-    ui.right(right, h.cut_right(w), 12.5, 400, ui.c.dim);
-    ui.text(s, h, 15.0, 600, ui.c.text);
+    if ui.st.can_back {
+        let back = h.cut_left(28.0).center(28.0, 28.0);
+        glass_circle_btn(ui, back, g::BACK, 12.0, tr("Back"), false, Act::Back);
+        h.cut_left(8.0);
+    }
+    if !right.is_empty() {
+        let w = ui.p.measure(right, 12.0, 500) + 4.0;
+        lright(ui, right, h.cut_right(w), 12.0, 500, ink_secondary());
+        h.cut_right(6.0);
+    }
+    ltext(ui, s, h, 15.0, 600, INK_PRIMARY);
+}
+
+fn hw_tabs(ui: &mut Ui, a: &mut Rect, current: Island) {
+    let row = a.cut_top(28.0);
+    a.cut_top(10.0);
+    let items = [(Island::Cpu, "CPU"), (Island::Memory, tr("Memory")), (Island::Disk, tr("Disks")), (Island::Network, tr("Network"))];
+    for (r, (isl, label)) in row.columns(4, 6.0).into_iter().zip(items) {
+        glass_chip(ui, r, label, isl == current, None, Act::Open(What::Widget(isl)));
+    }
 }
 
 pub fn draw(ui: &mut Ui, w: &What) {
@@ -46,16 +65,18 @@ pub fn draw(ui: &mut Ui, w: &What) {
             let s = &st.stats;
             let v = if s.mem_total > 0 { s.mem_used as f32 / s.mem_total as f32 } else { 0.0 };
             title(ui, &mut a, tr("Memory"), &format!("{} / {}", bytes(s.mem_used), bytes(s.mem_total)));
+            hw_tabs(ui, &mut a, Island::Memory);
             big(ui, &mut a, v, tr("in use"));
             top(ui, a, true);
         }
         Island::Cpu => {
             title(ui, &mut a, tr("Processor"), "");
+            hw_tabs(ui, &mut a, Island::Cpu);
             let mut r = a.cut_top(80.0);
             a.cut_top(12.0);
-            ui.card(r);
+            platter(ui, r, 16.0);
             r = r.inset(14.0, 12.0);
-            ui.text(&percent(st.stats.cpu), r.cut_left(86.0), 26.0, 600, c.text);
+            ltext(ui, &percent(st.stats.cpu), r.cut_left(86.0), 26.0, 600, INK_PRIMARY);
             let mut h: Vec<f32> = st.cpu.iter().copied().collect();
             while h.len() < 60 {
                 h.insert(0, 0.0);
@@ -66,9 +87,10 @@ pub fn draw(ui: &mut Ui, w: &What) {
         }
         Island::Network => {
             title(ui, &mut a, tr("Network"), "");
+            hw_tabs(ui, &mut a, Island::Network);
             let r = a.cut_top(138.0);
             a.cut_top(12.0);
-            ui.card(r);
+            platter(ui, r, 16.0);
             let peak = st.traffic.iter().flat_map(|t| [t.0, t.1]).fold(64.0 * 1024.0, f32::max);
             for (k, col) in [(0, c.accent), (1, c.good)] {
                 let mut h: Vec<f32> = st.traffic.iter().map(|t| if k == 0 { t.0 } else { t.1 } / peak).collect();
@@ -77,25 +99,26 @@ pub fn draw(ui: &mut Ui, w: &What) {
                 }
                 ui.p.chart(r.inset(12.0, 16.0), &h, 2.0, col, k == 0);
             }
-            ui.right(&speed(peak as f64), rect(r.x, r.y + 5.0, r.w - 10.0, 14.0), 10.5, 400, c.faint);
+            lright(ui, &speed(peak as f64), rect(r.x, r.y + 5.0, r.w - 10.0, 14.0), 10.5, 400, ink_faint());
             for (r, (l, v, col)) in a.columns(2, 10.0).into_iter().zip([(tr("Download"), st.stats.down, c.accent), (tr("Upload"), st.stats.up, c.good)]) {
-                ui.card(r);
+                platter(ui, r, 16.0);
                 ui.p.circle(r.x + 17.0, r.y + 21.0, 4.0, col);
-                ui.text(l, rect(r.x + 28.0, r.y + 11.0, r.w - 34.0, 18.0), 12.0, 400, c.dim);
-                ui.text(&speed(v), rect(r.x + 14.0, r.y + 31.0, r.w - 20.0, 22.0), 15.0, 600, c.text);
+                ltext(ui, l, rect(r.x + 28.0, r.y + 11.0, r.w - 34.0, 18.0), 12.0, 400, ink_secondary());
+                ltext(ui, &speed(v), rect(r.x + 14.0, r.y + 31.0, r.w - 20.0, 22.0), 15.0, 600, INK_PRIMARY);
             }
         }
         Island::Disk => {
             title(ui, &mut a, tr("Disks"), "");
-            a.cut_top(4.0);
+            hw_tabs(ui, &mut a, Island::Disk);
+            a.cut_top(2.0);
             for d in &st.stats.disks {
                 let r = a.cut_top(72.0).inset(0.0, 4.0);
-                ui.card(r);
+                platter(ui, r, 16.0);
                 let mut q = r.inset(14.0, 11.0);
                 let name = if d.label.is_empty() { format!("{} {}:", tr("Disk"), d.letter) } else { format!("{} ({}:)", d.label, d.letter) };
                 let mut t = q.cut_top(20.0);
-                ui.right(&format!("{} {} · {} {}", percent(d.busy), tr("active"), bytes(d.free), tr("free")), t.cut_right(180.0), 12.0, 400, c.dim);
-                ui.text(&name, t, 13.0, 600, c.text);
+                lright(ui, &format!("{} {} · {} {}", percent(d.busy), tr("active"), bytes(d.free), tr("free")), t.cut_right(190.0), 12.0, 400, ink_secondary());
+                ltext(ui, &name, t, 13.0, 600, INK_PRIMARY);
                 let b = rect(q.x, q.bottom() - 10.0, q.w, 7.0);
                 let v = 1.0 - d.free as f32 / d.total.max(1) as f32;
                 ui.p.fill(b, 3.5, c.track);
@@ -106,7 +129,7 @@ pub fn draw(ui: &mut Ui, w: &What) {
             ui.button(a.cut_top(34.0), None, tr("Free up space"), Kind::Normal, Act::Url("ms-settings:storagesense".into()));
         }
         Island::Ai => limits(ui, a),
-        Island::Pill => {}
+        Island::Pill | Island::Music | Island::Shot => {}
     }
 }
 
@@ -114,13 +137,13 @@ fn big(ui: &mut Ui, a: &mut Rect, v: f32, what: &str) {
     let c = ui.c;
     let r = a.cut_top(80.0);
     a.cut_top(12.0);
-    ui.card(r);
+    platter(ui, r, 16.0);
     let mut q = r.inset(16.0, 0.0);
     let ring = q.cut_left(56.0);
     ui.p.ring(ring.cx(), ring.cy(), 24.0, 6.0, v, load_color(&c, v), c.track);
     q.cut_left(16.0);
-    ui.text(&percent(v), rect(q.x, q.cy() - 25.0, q.w, 32.0), 26.0, 600, c.text);
-    ui.text(what, rect(q.x, q.cy() + 7.0, q.w, 18.0), 12.5, 400, c.dim);
+    ltext(ui, &percent(v), rect(q.x, q.cy() - 25.0, q.w, 32.0), 26.0, 600, INK_PRIMARY);
+    ltext(ui, what, rect(q.x, q.cy() + 7.0, q.w, 18.0), 12.5, 400, ink_secondary());
 }
 
 /// Small loads with a digit after the point, or everything would be 0%.
@@ -144,7 +167,7 @@ fn hardware(ui: &mut Ui, a: &mut Rect) {
     let Some(h) = ui.st.stats.hardware else { return };
     let card = a.cut_top(92.0);
     a.cut_top(10.0);
-    ui.card(card);
+    platter(ui, card, 16.0);
     let mut rows = card.inset(14.0, 7.0);
     let val = |n: Option<f32>, unit: &str| n.map_or_else(|| "—".into(), |v| format!("{v:.0}{unit}"));
     let cpu = format!("{}    {}", val(h.cpu_temp, "°C"), val(h.cpu_watts, " W"));
@@ -171,10 +194,10 @@ fn activity(ui: &mut Ui, a: &mut Rect) {
     let Some(b) = ui.st.stats.activity else { return };
     let card = a.cut_top(activity_height(ui.st) - 10.0);
     a.cut_top(10.0);
-    ui.card(card);
+    platter(ui, card, 16.0);
     let mut r = card.inset(13.0, 6.0);
     let mut head = r.cut_top(22.0);
-    let (label, color) = if b.attention {
+    let (label, color) = if ui.st.ai_attention() {
         (tr("Needs attention"), ui.c.warn)
     } else if b.active > 0 {
         (tr("Running"), ui.c.good)
@@ -260,19 +283,29 @@ fn limits_height(st: &State) -> f32 {
 
 fn limits(ui: &mut Ui, mut a: Rect) {
     let st = ui.st;
-    let gear = rect(a.right() - 26.0, a.y - 3.0, 30.0, 30.0);
+    let mut head = a.cut_top(30.0);
+    a.cut_top(8.0);
+    if st.can_back {
+        let back = head.cut_left(28.0).center(28.0, 28.0);
+        glass_circle_btn(ui, back, g::BACK, 12.0, tr("Back"), false, Act::Back);
+        head.cut_left(8.0);
+    }
+    let gear = head.cut_right(30.0).center(28.0, 28.0);
+    glass_circle_btn(ui, gear, g::SETTINGS, 13.0, tr("Settings"), false, Act::Open(What::Settings(Page::Ai)));
+    head.cut_right(6.0);
+    let jump = head.cut_right(30.0).center(28.0, 28.0);
+    glass_circle_btn(ui, jump, g::WINDOW, 12.5, tr("Open AI tool"), false, Act::OpenAgentTool);
+    head.cut_right(8.0);
+    let w = ui.p.measure(tr("AI limits"), 15.0, 600) + 8.0;
+    ltext(ui, tr("AI limits"), head.cut_left(w.min(head.w)), 15.0, 600, INK_PRIMARY);
     let what = if st.cfg.ai.count == Count::Left { tr("what is left") } else { tr("what is used") };
-    let w = ui.p.measure(tr("AI limits"), 15.0, 600) + 9.0;
-    ui.text(what, rect(a.x + w, a.y + 1.0, a.w - w - 30.0, 24.0), 12.5, 400, ui.c.faint);
-    title(ui, &mut a, tr("AI limits"), "");
-    ui.icon_button(gear, g::SETTINGS, tr("Settings"), Act::Open(What::Settings(Page::Ai)));
-    a.cut_top(4.0);
+    ltext(ui, what, head, 12.0, 400, ink_faint());
     activity(ui, &mut a);
     ui.out.body = Some((a, limits_height(st)));
 }
 fn plan(ui: &mut Ui, r: Rect, p: &Plan) {
     let (st, c, now) = (ui.st, ui.c, utc(ui.st));
-    ui.card(r);
+    platter(ui, r, 16.0);
     let mut q = r.inset(15.0, 13.0);
     let mut h = q.cut_top(HEAD).inset(0.0, 1.0);
     h.h = 22.0;
@@ -343,7 +376,7 @@ pub fn body(ui: &mut Ui, w: &What) {
     let mut a = ui.p.area();
     for thread in live_threads(st) {
         let line = a.cut_top(TASK_H).inset(0., 3.);
-        ui.card(line);
+        platter(ui, line, 14.0);
         let mut row = line.inset(13., 2.);
         let title = if thread.title.is_empty() { "T3 Code" } else { &thread.title };
         let status = doing(thread.phase);

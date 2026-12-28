@@ -29,6 +29,8 @@ pub mod g {
     pub const CLOSE: char = '\u{E711}';
     pub const CHECK: char = '\u{E73E}';
     pub const RIGHT: char = '\u{E76C}';
+    pub const BACK: char = '\u{E72B}';
+    pub const MUSIC: char = '\u{E8D6}';
     pub const FOLDER: char = '\u{E8B7}';
     pub const FILE: char = '\u{E8A5}';
     pub const GLOBE: char = '\u{E774}';
@@ -157,9 +159,6 @@ impl<'a, 'p> Ui<'a, 'p> {
         let h = self.p.shared().measure(s, size, 400, Some(r.w)).1;
         self.p.text(s, rect(r.x, r.y, r.w, h.min(r.h) + 1.0), TextStyle { size, weight: 400, align: Align::Left, color, wrap: true });
         h
-    }
-    pub fn card(&self, r: Rect) {
-        self.p.fill(r, 16.0, self.c.card);
     }
     /// Make an area clickable.
     pub fn spot(&mut self, r: Rect, label: &str, glow: f32, act: Act) -> &mut Spot {

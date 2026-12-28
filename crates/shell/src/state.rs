@@ -19,6 +19,7 @@ use std::time::{Duration, Instant};
 pub enum What {
     Island(Island),
     Control,
+    Music,
     Start,
     Code,
     /// What was copied, to choose from.
@@ -89,7 +90,9 @@ pub enum Act {
     None,
     Open(What),
     Toggle(What),
+    Back,
     Close,
+    OpenAgentTool,
     Launch(String),
     Admin(String),
     Window(isize),
@@ -102,6 +105,7 @@ pub enum Act {
     Paste(u64),
     Capture,
     PinCapture,
+    PinLatest,
     PinStash(u64),
     OcrCapture,
     OcrStash(u64),
@@ -261,6 +265,13 @@ pub struct State {
     /// ID zero belongs to this RAM-only preview until the optional archive completes.
     pub native: Option<(Arc<crate::capture::CommittedImage>, Rc<Bitmap>)>,
     pub volume_until: Option<Instant>,
+    /// Short ambient peeks when the bar is hidden (track change, AI start/attention/finish).
+    pub music_peek_until: Option<Instant>,
+    pub ai_peek_until: Option<Instant>,
+    /// Brief anti-flicker hysteresis holds across track switches or between AI turns.
+    pub music_hold_until: Option<Instant>,
+    pub ai_hold_until: Option<Instant>,
+    pub hovered_island: Option<Island>,
 
     pub stash: Stash,
     pub accounts: Vec<Plan>,
@@ -277,11 +288,15 @@ pub struct State {
     /// Which of them, in search and in that list.
     pub selected: usize,
     pub monitor: isize,
+    pub can_back: bool,
     pub claude_ready: bool,
     pub autostart: bool,
 }
 
 impl State {
+    pub fn has_latest_shot(&self) -> bool {
+        self.native.is_some() || self.stash.items.iter().any(|i| i.face().is_some())
+    }
     pub fn single_player(&self) -> Option<bool> {
         self.track.as_ref().filter(|t| self.cfg.home.media && t.sources == 1).map(|t| t.playing)
     }
@@ -324,6 +339,11 @@ impl State {
             shot: None,
             native: None,
             volume_until: None,
+            music_peek_until: None,
+            ai_peek_until: None,
+            music_hold_until: None,
+            ai_hold_until: None,
+            hovered_island: None,
             stash: Default::default(),
             accounts: vec![],
             found: Default::default(),
@@ -335,6 +355,7 @@ impl State {
             sort: Sort::All,
             selected: 0,
             monitor: 0,
+            can_back: false,
             claude_ready: false,
             autostart: false,
         }
@@ -409,6 +430,38 @@ impl State {
         self.toast = None;
         self.volume_until = None;
         self.code = None;
+        self.music_peek_until = None;
+        self.ai_peek_until = None;
+        self.music_hold_until = None;
+        self.ai_hold_until = None;
+    }
+
+    /// Whether a specific top island has active ambient news worth peeking out while the bar is hidden.
+    pub fn island_news(&self, i: Island, now: Instant, full: bool) -> bool {
+        const CODE_TTL: Duration = Duration::from_secs(45);
+        let secs = Duration::from_secs(self.cfg.alerts.seconds as u64);
+        match i {
+            Island::Pill => {
+                let code = self.code.as_ref().is_some_and(|c| c.until > now && (c.copied || c.until - now + secs > CODE_TTL));
+                self.volume_until.is_some_and(|t| t > now) || !full && (self.toast.as_ref().is_some_and(|t| t.until > now) || code)
+            }
+            Island::Shot => !full && self.shot.is_some_and(|s| s.until > now),
+            Island::Music => !full && self.music_peek_until.is_some_and(|t| t > now),
+            Island::Ai => !full && self.ai_peek_until.is_some_and(|t| t > now),
+            _ => false,
+        }
+    }
+
+    pub fn any_news(&self, now: Instant, full: bool) -> bool {
+        [Island::Pill, Island::Shot, Island::Music, Island::Ai].into_iter().any(|i| self.island_news(i, now, full))
+    }
+
+    pub fn music_island_visible(&self, now: Instant) -> bool {
+        self.track.as_ref().is_some_and(|t| t.playing) || self.music_hold_until.is_some_and(|t| t > now) || self.music_peek_until.is_some_and(|t| t > now)
+    }
+
+    pub fn ai_island_held(&self, now: Instant) -> bool {
+        self.ai_hold_until.is_some_and(|t| t > now) || self.ai_peek_until.is_some_and(|t| t > now)
     }
     pub fn discard_note(&mut self, id: u32) {
         self.pending_toasts.retain(|t| t.note.id != id);
@@ -478,5 +531,25 @@ impl State {
         } else {
             waiting
         }
+    }
+    /// Whether AI genuinely needs attention (approval, user input, failure, active alert/quota
+    /// notice, or a waiting agent thread). Passive low-quota-only flags published by older
+    /// background agents while `TaskPhase::Idle` are suppressed so idle sessions stay calm.
+    pub fn ai_attention(&self) -> bool {
+        if self.busy_agents().iter().any(|a| a.phase.waits()) {
+            return true;
+        }
+        let Some(a) = self.stats.activity else {
+            return false;
+        };
+        if !a.attention {
+            return false;
+        }
+        if let Some(t) = self.stats.tasks {
+            if t.phase == monolith_bridge::TaskPhase::Idle && t.exhausted == 0 && t.low != 0 {
+                return false;
+            }
+        }
+        true
     }
 }

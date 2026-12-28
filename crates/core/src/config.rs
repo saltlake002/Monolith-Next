@@ -89,10 +89,12 @@ pub enum Island {
     Disk,
     Network,
     Ai,
+    Music,
+    Shot,
 }
 
 impl Island {
-    pub const ALL: &'static [Island] = &[Island::Pill, Island::Memory, Island::Cpu, Island::Disk, Island::Network, Island::Ai];
+    pub const ALL: &'static [Island] = &[Island::Pill, Island::Memory, Island::Cpu, Island::Disk, Island::Network, Island::Ai, Island::Music, Island::Shot];
     /// The pill is the bar itself; the rest can be switched off.
     pub fn fixed(self) -> bool {
         matches!(self, Island::Pill)

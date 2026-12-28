@@ -1,6 +1,7 @@
 //! Settings. Each page is a list of rows; every change applies at once.
 mod display;
 use super::bar::{limit, utc};
+use super::chrome::*;
 use crate::state::*;
 use crate::ui::*;
 use smooth_core::config::*;
@@ -56,8 +57,13 @@ pub fn draw(ui: &mut Ui, p: Page) {
     ui.p.fill(rect(a.x, a.y + 16.0, 1.0, a.h - 32.0), 0.0, c.line);
     let mut a = a.inset(26.0, 16.0);
     let mut head = a.cut_top(42.0);
-    ui.icon_button(head.cut_right(34.0).center(32.0, 32.0), g::CLOSE, tr("Close"), Act::Close);
-    ui.text(page(p).1, head, 20.0, 600, c.text);
+    glass_circle_btn(ui, head.cut_right(34.0).center(32.0, 32.0), g::CLOSE, 13.5, tr("Close"), false, Act::Close);
+    if ui.st.can_back {
+        let back = head.cut_left(32.0).center(30.0, 30.0);
+        glass_circle_btn(ui, back, g::BACK, 13.0, tr("Back"), false, Act::Back);
+        head.cut_left(10.0);
+    }
+    ltext(ui, page(p).1, head, 20.0, 600, INK_PRIMARY);
     a.cut_top(8.0);
     // Measure the page by laying it out without painting.
     let h = {
@@ -99,7 +105,7 @@ impl List<'_, '_, '_> {
             return None;
         }
         let c = self.ui.c;
-        self.ui.p.fill(r, ROW_RADIUS, c.card);
+        platter(self.ui, r, ROW_RADIUS);
         let q = r.inset(ROW_PAD, 0.0);
         let w = q.w - ctl - 14.0;
         if sub.is_empty() {

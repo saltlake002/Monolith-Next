@@ -113,7 +113,8 @@ impl App {
         self.pointer = at.map(|(x, y)| (win, x, y));
         if !self.motion.reduced {
             let top = hit.map(|(_, slot, _)| slot);
-            for slot in [Slot::Menu, Slot::Sheet, Slot::Pop, Slot::Bar(Island::Pill)] {
+            let bar_slots: Vec<Slot> = self.screens[n].bar.iter().map(|(i, _)| Slot::Bar(*i)).collect();
+            for slot in [Slot::Menu, Slot::Sheet, Slot::Pop].into_iter().chain(bar_slots) {
                 if let Some(s) = self.screens[n].surface(slot) {
                     let r = s.rect;
                     let light = at.filter(|(x, y)| top == Some(slot) && r.w > 0.0 && r.h > 0.0 && r.contains(*x, *y)).map(|(x, y)| ((x - r.x) / r.w, (y - r.y) / r.h));
@@ -125,6 +126,10 @@ impl App {
             return;
         }
         let was = std::mem::replace(&mut self.hover, hit);
+        self.st.hovered_island = match hit {
+            Some((_, Slot::Bar(i), _)) => Some(i),
+            _ => None,
+        };
         // Another surface than before: that one loses its highlight and sheen.
         if let Some((w, slot, _)) = was.filter(|w| hit.is_none_or(|h| (h.0, h.1) != (w.0, w.1))) {
             if let Some(k) = self.index(w) {
@@ -142,26 +147,37 @@ impl App {
         self.previews(hit, spot.map(|s| (s.act, s.tip)));
     }
 
-    /// Tooltips, and the screenshot preview when pointing at it.
+    /// Tooltips, and per-island hover-to-preview (Control Center, Mini Music Player, Screenshot bubble).
     fn previews(&mut self, hit: Option<(isize, Slot, Option<Place>)>, spot: Option<(Act, Option<String>)>) {
         self.hide_tip();
         // Whoever has just called the bar is still looking for something, not pointing at it.
         let calling = self.revealed.is_some() && self.screens.iter().any(|s| self.at_edge(s));
-        let rest = if calling { 1000 } else { 450 };
+        let rest = if calling { 700 } else { 360 };
         if self.soft {
+            let switching = match &spot {
+                Some((Act::Toggle(What::Music), _)) if self.panel() != Some(&What::Music) => Some(160),
+                Some((Act::Open(What::Shot), _)) if self.panel() != Some(&What::Shot) => Some(140),
+                Some((Act::Toggle(What::Control), _)) if self.panel() != Some(&What::Control) => Some(180),
+                _ => None,
+            };
             let over_it = self.shown.menu.is_some()
+                || switching.is_some()
                 || matches!(hit, Some((_, s, _)) if matches!(s, Slot::Pop | Slot::Menu) || matches!(s, Slot::Bar(i) if self.panel().and_then(crate::overlay::panel_owner) == Some(i)));
             if over_it {
                 self.cancel(Tick::Unhover);
             } else {
                 self.after(Tick::Unhover, 260);
             }
-            if spot.as_ref().is_some_and(|s| s.1.is_some()) {
+            if let Some(delay) = switching {
+                self.after(Tick::Tip, delay);
+            } else if spot.as_ref().is_some_and(|s| s.1.is_some()) {
                 self.after(Tick::Tip, rest);
             }
         } else if self.shown.panel.is_none() && matches!(spot, Some((Act::Open(What::Shot), _))) {
             // Long enough for a pointer that only passes by.
             self.after(Tick::Tip, 140);
+        } else if self.shown.panel.is_none() && matches!(spot, Some((Act::Toggle(What::Music), _))) {
+            self.after(Tick::Tip, 180);
         } else if spot.is_some_and(|s| s.1.is_some()) {
             self.after(Tick::Tip, rest);
         }
@@ -184,8 +200,15 @@ impl App {
         }
         let Some((s, r)) = self.screens[n].spot(slot, place).map(|(s, r)| (s.clone(), r)) else { return };
         let mon = self.screens[n].m.id;
-        if matches!(s.act, Act::Open(What::Shot)) && self.shown.panel.is_none() {
+        let can_soft = self.shown.panel.is_none() || self.soft;
+        if can_soft && matches!(s.act, Act::Open(What::Shot)) && self.panel() != Some(&What::Shot) {
             return self.open_soft(What::Shot, mon, r);
+        }
+        if can_soft && matches!(s.act, Act::Toggle(What::Music)) && self.panel() != Some(&What::Music) {
+            return self.open_soft(What::Music, mon, r);
+        }
+        if can_soft && matches!(s.act, Act::Toggle(What::Control)) && self.panel() != Some(&What::Control) && self.soft {
+            return self.open_soft(What::Control, mon, r);
         }
         if let Some(t) = s.tip.filter(|t| !t.is_empty()) {
             self.shown.tip = Some(Panel { what: What::Tip(t), monitor: mon, from: r });
@@ -211,7 +234,7 @@ impl App {
             // On an empty part of the bar the right button still means the bar's menu.
             if self.is_island(n, slot) && button == Button::Right {
                 self.open_menu(What::Menu(Menu::Bar), self.screens[n].m.id, x, y);
-            } else if self.soft && button == Button::Left && self.panel() == Some(&What::Control) {
+            } else if self.soft && button == Button::Left && matches!(self.panel(), Some(What::Control | What::Music)) {
                 self.keep_open(h);
             } else {
                 self.set_field(self.home_field());
@@ -548,6 +571,7 @@ impl App {
                         self.dirty |= topic::EDIT;
                         self.edited(f);
                     }
+                    _ if self.st.can_back => self.go_back(None),
                     _ => self.close(true),
                 }
                 return;

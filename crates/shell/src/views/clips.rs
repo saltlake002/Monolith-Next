@@ -4,10 +4,11 @@
 mod preview;
 
 use super::bar::ago;
+use super::chrome::*;
 use crate::icons::BIG;
 use crate::state::*;
 use crate::ui::*;
-use smooth_compose::{Align, TextStyle};
+use smooth_compose::{Align, Shape, TextStyle};
 use smooth_core::i18n::{plural, tr};
 use smooth_core::stash::{Sort, StashItem, StashKind};
 use smooth_core::{rect, Rect};
@@ -17,17 +18,24 @@ const TOP: f32 = 44.0;
 const LIST: f32 = 440.0;
 const ROW: f32 = 56.0;
 const HEAD: f32 = 28.0;
-/// Pictures stand next to each other when there is nothing else in the list.
-pub const COLS: usize = 4;
-const CELL: f32 = 138.0;
+/// Two-column visual thumbnail stream in the left pane so the right preview & actions never disappear.
+pub const COLS: usize = 2;
+const CELL: f32 = 148.0;
 /// How many rows Page Up and Page Down go.
 pub const PAGE: usize = 6;
 
 pub fn size(ctx: Ctx) -> (f32, f32) {
-    (800.0f32.min(ctx.w - 24.0), (PAD + TOP + 12.0 + LIST + 12.0 + 20.0 + PAD).min(ctx.h - 24.0))
+    (820.0f32.min(ctx.w - 24.0), (PAD + TOP + 12.0 + LIST + 12.0 + 20.0 + PAD).min(ctx.h - 24.0))
+}
+pub fn sub_lenses(area: Rect) -> Vec<Shape> {
+    let mut a = area.inset(PAD, PAD);
+    a.cut_top(TOP + 12.0);
+    a.cut_bottom(20.0 + 12.0);
+    let side = a.cut_right(a.w * 0.42);
+    vec![Shape { rect: side, radius: R_PLATTER }]
 }
 fn grid(st: &State) -> bool {
-    st.sort == Sort::Pictures
+    matches!(st.sort, Sort::Pictures | Sort::Shots)
 }
 
 pub fn draw(ui: &mut Ui) {
@@ -70,14 +78,14 @@ pub fn draw(ui: &mut Ui) {
         }
         return ui.empty(a, g::STASH, tr("Nothing here yet"), tr("What you copy waits here for you"));
     }
-    if grid(st) {
-        ui.out.body = Some((a, st.clips.len().div_ceil(COLS) as f32 * CELL));
-        return;
-    }
     let side = a.cut_right(a.w * 0.42);
     a.cut_right(14.0);
-    let pins = pins(st);
-    ui.out.body = Some((a, st.clips.len() as f32 * ROW + if pins > 0 { HEAD * if pins < st.clips.len() { 2.0 } else { 1.0 } } else { 0.0 }));
+    if grid(st) {
+        ui.out.body = Some((a, st.clips.len().div_ceil(COLS) as f32 * CELL));
+    } else {
+        let pins = pins(st);
+        ui.out.body = Some((a, st.clips.len() as f32 * ROW + if pins > 0 { HEAD * if pins < st.clips.len() { 2.0 } else { 1.0 } } else { 0.0 }));
+    }
     if let Some(i) = st.clips.get(st.selected).and_then(|id| st.stash.get(*id)) {
         closer(ui, i, side);
     }
@@ -254,7 +262,7 @@ pub fn tile(ui: &Ui, i: &StashItem, r: Rect, radius: f32) {
 /// A closer look at what is selected, and all that can be done with it.
 fn closer(ui: &mut Ui, i: &StashItem, a: Rect) {
     let (st, c) = (ui.st, ui.c);
-    ui.card(a);
+    platter(ui, a, R_PLATTER);
     let mut a = a.inset(12.0, 12.0);
     let mut row = a.cut_bottom(36.0);
     let mut more = vec![(g::COPY, tr("Only copy"), Act::StashCopy(i.id))];
@@ -297,11 +305,11 @@ fn closer(ui: &mut Ui, i: &StashItem, a: Rect) {
         if !ocr_excerpt.is_empty() && a.h > 130.0 {
             let bar = a.cut_bottom(30.0);
             a.cut_bottom(8.0);
-            ui.p.fill(bar, 9.0, c.well);
+            recessed_well(ui, bar, 9.0);
             let mut inner = bar.inset(8.0, 0.0);
-            ui.p.icon(g::TEXT, inner.cut_left(16.0), 12.0, c.dim);
+            licon(ui, g::TEXT, inner.cut_left(16.0), 12.0, ink_secondary());
             inner.cut_left(6.0);
-            ui.text(&ocr_excerpt, inner, 11.5, 400, c.dim);
+            ltext(ui, &ocr_excerpt, inner, 11.5, 400, ink_secondary());
             ui.spot(bar, tr("Copy recognized text"), 9.0, Act::OcrStash(i.id)).tip = Some(tr("Copy recognized text").into());
         }
         // The small one stands in until the large one is there.
@@ -387,9 +395,8 @@ pub fn shot(ui: &mut Ui) {
     let foot_box = a.cut_bottom(SHOT_FOOT);
     let mut foot = foot_box.inset(6.0, 0.0);
     a.cut_bottom(8.0);
-    ui.p.fill(a, 18.0, c.well);
-    ui.p.fill(foot_box, 14.0, c.card);
-    ui.p.stroke(foot_box, 14.0, 0.8, c.line);
+    recessed_well(ui, a, 18.0);
+    platter(ui, foot_box, 14.0);
     if let Some((_, b)) = &st.native {
         if let Some((w, h)) = preview::fit_size((b.w, b.h), (a.w, a.h)) {
             ui.p.image(b, a.center(w, h), 6., 1.);

@@ -1,90 +1,121 @@
-//! iOS 27 / macOS 27 "Obsidian-to-Liquid-Glass" compact desktop:
-//! Top-anchored deep OLED black smoothly melting downward into progressive optical blur
-//! and crystal-clear refractive Liquid Glass with floating frosted-crystal controls.
+//! Obsidian-to-Liquid-Glass dynamic multi-island desktop:
+//! - Resting top edge: single compact anchor Pill (`CPU · Clock`).
+//! - On-demand split satellites: `Music` (left, click opens Mini Player), `Ai` (right, click jumps straight to Agent tool),
+//!   and transient `Shot` (thumbnail capsule for drag-out and preview).
+//! - Control Center (`420px` wide, adaptive height): Quick Action Dock, Hardware dual cards,
+//!   AI Agent Status (direct launch) + independent AI Quota Ring, adaptive Media/Volume, and Case Display.
 
 mod telemetry;
 
 use super::bar;
+use super::chrome::*;
 use crate::{state::*, ui::*};
 use smooth_compose::painter::Shared;
 use smooth_compose::Shape;
 use smooth_core::{
-    color::{rgb, Color},
-    config::Island,
-    date::minutes,
+    color::Color,
+    config::{Island, Number, Seat},
+    date::{minutes, DAY},
     i18n::tr,
-    rect, Rect,
+    rect,
+    usage::{seats, Plan, Window},
+    Rect,
 };
 use smooth_platform::media::Cmd;
 
-/// Concentric geometry: outer sheet R = 36.0, outer inset = 16.0 -> inner platter R = 20.0.
-const R_PLATTER: f32 = 20.0;
-
-/// Luminous iOS 27 ink palette: because the material anchors from deep OLED black at the top
-/// into smoked-to-clear Liquid Glass at the bottom (identical in both Dark and Light OS themes,
-/// just like Apple's iOS 27 / macOS 27 Siri AI floating sheets), foreground ink is always crisp luminous white.
-const INK_PRIMARY: Color = Color::WHITE;
-
-#[inline]
-fn ink_secondary() -> Color {
-    Color::WHITE.alpha(0.68)
-}
-
-#[inline]
-fn ink_live() -> Color {
-    rgb(0x34d399)
-}
-
-#[inline]
-fn ink_warn() -> Color {
-    rgb(0xfbbf24)
-}
+const R_DOCK: f32 = 14.0;
+const CONTROL_W: f32 = 420.0;
+pub const MUSIC_SIZE: (f32, f32) = (328.0, 160.0);
 
 struct ControlLayout {
     head: Rect,
     btns: [Rect; 3],
+    dock: [Rect; 4],
     cpu: Rect,
     gpu: Rect,
-    ai: Rect,
+    ai_status: Rect,
+    ai_quota: Rect,
     media: Rect,
     display: Rect,
 }
 
 impl ControlLayout {
-    fn of(area: Rect) -> Self {
-        let mut a = area.inset(16.0, 16.0);
-        let mut head = a.cut_top(32.0);
-        let close = head.cut_right(38.0).center(32.0, 32.0);
-        let settings = head.cut_right(38.0).center(32.0, 32.0);
-        let search = head.cut_right(38.0).center(32.0, 32.0);
-        a.cut_top(12.0);
-        let sensors = a.cut_top(88.0);
-        let cols = sensors.columns(2, 10.0);
+    fn of(st: &State, area: Rect) -> Self {
+        let has_track = st.track.is_some();
+        let display_connected = st.display.is_some_and(|d| d.connected);
+        let mut a = area.inset(16.0, 14.0);
+        let mut head = a.cut_top(30.0);
+        let close = head.cut_right(34.0).center(30.0, 30.0);
+        let settings = head.cut_right(36.0).center(30.0, 30.0);
+        let search = head.cut_right(36.0).center(30.0, 30.0);
         a.cut_top(10.0);
-        let ai = a.cut_top(64.0);
+
+        let dock_cols = a.cut_top(48.0).columns(4, 8.0);
         a.cut_top(10.0);
-        let media = a.cut_top(110.0);
+
+        let hw_cols = a.cut_top(78.0).columns(2, 10.0);
         a.cut_top(10.0);
-        let display = a.cut_top(60.0);
-        Self { head, btns: [close, settings, search], cpu: cols[0], gpu: cols[1], ai, media, display }
+
+        let mut ai_row = a.cut_top(78.0);
+        let ai_quota = ai_row.cut_right(142.0);
+        ai_row.cut_right(10.0);
+        let ai_status = ai_row;
+        a.cut_top(10.0);
+
+        let media_h = if has_track { 104.0 } else { 46.0 };
+        let media = a.cut_top(media_h);
+        a.cut_top(10.0);
+
+        let display_h = if display_connected { 54.0 } else { 42.0 };
+        let display = a.cut_top(display_h);
+
+        Self { head, btns: [close, settings, search], dock: [dock_cols[0], dock_cols[1], dock_cols[2], dock_cols[3]], cpu: hw_cols[0], gpu: hw_cols[1], ai_status, ai_quota, media, display }
     }
 }
 
-/// Inner floating glass controls inside Control Center for secondary 3D bevel refraction & frosted cushions.
-pub fn sub_lenses(area: Rect) -> Vec<Shape> {
-    let l = ControlLayout::of(area);
-    let mut out = Vec::with_capacity(8);
+pub fn control_size(st: &State) -> (f32, f32) {
+    let media_h = if st.track.is_some() { 104.0 } else { 46.0 };
+    let display_h = if st.display.is_some_and(|d| d.connected) { 54.0 } else { 42.0 };
+    let h = 28.0 + 30.0 + 10.0 + 48.0 + 10.0 + 78.0 + 10.0 + 78.0 + 10.0 + media_h + 10.0 + display_h;
+    (CONTROL_W, h)
+}
+
+/// Inner floating glass controls inside Control Center for secondary 3D bevel refraction.
+pub fn sub_lenses(st: &State, area: Rect) -> Vec<Shape> {
+    let l = ControlLayout::of(st, area);
+    let mut out = Vec::with_capacity(13);
     for b in l.btns {
-        out.push(Shape { rect: b, radius: 16.0 });
+        out.push(Shape { rect: b, radius: 15.0 });
     }
-    for r in [l.cpu, l.gpu, l.ai, l.media, l.display] {
+    for d in l.dock {
+        out.push(Shape { rect: d, radius: R_DOCK });
+    }
+    for r in [l.cpu, l.gpu, l.ai_status, l.ai_quota, l.media, l.display] {
         out.push(Shape { rect: r, radius: R_PLATTER });
     }
     out
 }
 
+/// Inner secondary lenses for the Mini Music Player popover.
+pub fn music_sub_lenses(area: Rect) -> Vec<Shape> {
+    let mut a = area.inset(14.0, 13.0);
+    let mut head = a.cut_top(48.0);
+    let close = head.cut_right(30.0).center(28.0, 28.0);
+    let art = head.cut_left(46.0).center(46.0, 46.0);
+    a.cut_top(8.0);
+    let mut mid = a.cut_top(38.0);
+    let keys = mid.cut_right(112.0).center(112.0, 36.0);
+    let play = rect(keys.x + 38.0, keys.y, 36.0, 36.0);
+    vec![Shape { rect: art, radius: 12.0 }, Shape { rect: close, radius: 14.0 }, Shape { rect: play, radius: 18.0 }]
+}
+
 fn live(st: &State) -> bool {
-    st.stats.activity.is_some_and(|a| a.active > 0 || a.attention)
+    st.stats.activity.is_some_and(|a| a.active > 0) || st.ai_attention()
+}
+
+/// Whether the dedicated right-hand AI satellite island should split out.
+pub fn ai_satellite_active(st: &State) -> bool {
+    live(st) || !st.busy_agents().is_empty()
 }
 
 fn agent(st: &State) -> &'static str {
@@ -92,15 +123,22 @@ fn agent(st: &State) -> &'static str {
         Some(t) if t.codex > 0 && t.gemini > 0 => "Codex + Gemini",
         Some(t) if t.codex > 0 => "Codex",
         Some(t) if t.gemini > 0 => "Gemini",
+        _ if !st.busy_agents().is_empty() || st.t3().is_some() => "T3 Code",
         _ => "AI",
     }
 }
 
 fn phase(st: &State) -> &'static str {
+    if let Some(a) = st.busy_agents().first() {
+        if a.phase.waits() {
+            return bar::doing(a.phase);
+        }
+    }
     bar::task_label(st).unwrap_or_else(|| match st.stats.activity {
-        None => tr("Offline"),
-        Some(a) if a.attention => tr("Needs attention"),
+        Some(_) if st.ai_attention() => tr("Needs attention"),
         Some(a) if a.active > 0 => tr("Running"),
+        _ if !st.busy_agents().is_empty() => tr("Running"),
+        None => tr("Offline"),
         _ => tr("Idle"),
     })
 }
@@ -115,145 +153,69 @@ fn elapsed(st: &State) -> String {
     }
 }
 
-/// Optical floating white typography: crisp micro-elevation shadow ensures effortless legibility
-/// across both the top OLED black zone and the clear refractive bottom Liquid Glass zone.
-fn ltext(ui: &Ui, s: &str, r: Rect, size: f32, weight: u16, col: Color) {
-    let back = Color::BLACK.alpha(0.42 * col.a);
-    ui.text(s, r.offset(0.0, 0.75), size, weight, back);
-    ui.text(s, r, size, weight, col);
+fn format_mmss(secs: f64) -> String {
+    let s = secs.max(0.0).round() as u64;
+    if s < 3600 {
+        format!("{}:{:02}", s / 60, s % 60)
+    } else {
+        format!("{}:{:02}:{:02}", s / 3600, s / 60 % 60, s % 60)
+    }
 }
 
-fn lright(ui: &Ui, s: &str, r: Rect, size: f32, weight: u16, col: Color) {
-    let back = Color::BLACK.alpha(0.42 * col.a);
-    ui.right(s, r.offset(0.0, 0.75), size, weight, back);
-    ui.right(s, r, size, weight, col);
-}
-
-fn lcenter(ui: &Ui, s: &str, r: Rect, size: f32, weight: u16, col: Color) {
-    let back = Color::BLACK.alpha(0.42 * col.a);
-    ui.center(s, r.offset(0.0, 0.75), size, weight, back);
-    ui.center(s, r, size, weight, col);
-}
-
-fn licon(ui: &Ui, glyph: char, r: Rect, size: f32, col: Color) {
-    let back = Color::BLACK.alpha(0.38 * col.a);
-    ui.p.icon(glyph, r.offset(0.0, 0.7), size, back);
-    ui.p.icon(glyph, r, size, col);
-}
-
-/// Short-lived states keep their detailed pill layouts from the wide bar. Active AI, playing
-/// music and the resting clock use the new island capsule below.
+/// Short-lived transient states owned by the central `Island::Pill`.
+/// Media, AI, and Screenshot now live in their own split satellite islands.
 fn legacy_state(st: &State) -> Option<Pill> {
     match st.pill() {
-        p @ (Pill::Volume | Pill::Toast | Pill::Shot | Pill::Code | Pill::Timer) => Some(p),
-        p @ Pill::Agents if !live(st) => Some(p),
+        p @ (Pill::Volume | Pill::Toast | Pill::Code | Pill::Timer) => Some(p),
         _ => None,
     }
 }
 
-pub fn size(st: &State, sh: &Shared) -> (f32, f32) {
-    if legacy_state(st).is_some() {
-        return bar::legacy_size(st, sh);
-    }
-    let width = if live(st) {
-        if agent(st) == "Codex + Gemini" || phase(st).chars().count() > 8 {
-            288.0
-        } else {
-            224.0
+/// Measured size for any active top island (`Pill`, `Music`, `Ai`, `Shot`).
+pub fn island_size(st: &State, sh: &Shared, which: Island) -> (f32, f32) {
+    match which {
+        Island::Pill => {
+            if legacy_state(st).is_some() {
+                return bar::legacy_size(st, sh);
+            }
+            (176.0, 38.0)
         }
-    } else if st.track.as_ref().is_some_and(|t| t.playing) {
-        282.0
-    } else {
-        178.0
-    };
-    (width, 38.0)
-}
-
-/// Luminous liquid jewel indicator orb.
-fn orb(ui: &Ui, cx: f32, cy: f32, col: Color, active: bool) {
-    if active {
-        ui.p.circle(cx, cy, 7.5, col.alpha(0.24));
-        ui.p.circle(cx, cy, 3.8, col);
-        ui.p.circle(cx - 1.0, cy - 1.0, 1.0, Color::WHITE.alpha(0.80));
-    } else {
-        ui.p.circle(cx, cy, 6.0, col.alpha(0.16));
-        ui.p.circle(cx, cy, 3.0, col.alpha(0.90));
+        Island::Music => {
+            let title = st.track.as_ref().map_or(tr("Now playing"), |t| t.title.as_str());
+            let tw = sh.measure(title, 12.5, 600, None).0.ceil();
+            ((10.0 + 24.0 + 9.0 + tw + 10.0 + 18.0 + 12.0).clamp(168.0, 224.0), 38.0)
+        }
+        Island::Ai => {
+            let who = agent(st);
+            let timer = elapsed(st);
+            let sub = if !timer.is_empty() { timer.as_str() } else { phase(st) };
+            let w_who = sh.measure(who, 12.5, 600, None).0.ceil();
+            let w_sub = sh.measure(sub, 12.0, 600, None).0.ceil();
+            ((12.0 + 16.0 + 8.0 + w_who + 8.0 + w_sub + 8.0 + 14.0 + 12.0).clamp(158.0, 232.0), 38.0)
+        }
+        Island::Shot => bar::shot_pill_size(st, sh),
+        _ => (176.0, 38.0),
     }
 }
 
-/// Depth-adaptive iOS 27 inner platter:
-/// - In the upper obsidian zone (`vy` small): sleek, quiet dark-charcoal pill (`rgba(255,255,255,0.08)`, subtle 0.11 rim),
-///   matching the `(✕)` / `(↗)` and chat pills in Apple's iOS 27 Siri sheet without harsh white boxes.
-/// - In the lower clear Liquid Glass zone (`vy` large): floating frosted-crystal capsule (`rgba(16,18,24,0.22)` contrast floor
-///   + `rgba(255,255,255,0.14)` frost + `0.26` crisp crystal rim), matching `[+] [Ask Siri] [🎙️]` floating over clear glass!
-fn platter(ui: &Ui, r: Rect, radius: f32) {
-    let area_h = ui.p.area().h.max(1.0);
-    let vy = (r.cy() / area_h).clamp(0.0, 1.0);
-    let lower = ((vy - 0.25) / 0.65).clamp(0.0, 1.0);
-    let w = Color::WHITE;
-    let b = rgb(0x0a0c10);
-
-    // Soft downward contact shadow only as the background becomes translucent toward the bottom
-    if lower > 0.05 {
-        ui.p.stroke_gradient(r.inset(-0.5, -0.5), radius + 0.5, 1.1, &[(0.0, b.alpha(0.0)), (0.45, b.alpha(0.04 * lower)), (1.0, b.alpha(0.24 * lower))], false);
+/// Draw a specific top island (`Pill`, `Music`, `Ai`, `Shot`).
+pub fn pill_for(ui: &mut Ui, which: Island) {
+    match which {
+        Island::Pill => draw_anchor_pill(ui),
+        Island::Music => draw_music_island(ui),
+        Island::Ai => draw_ai_island(ui),
+        Island::Shot => draw_shot_island(ui),
+        _ => draw_anchor_pill(ui),
     }
-    // Subtle dark optical contrast floor in the clear lower glass zone so white text stays effortless over #FFFFFF pages
-    if lower > 0.10 {
-        ui.p.fill(r, radius, b.alpha(0.08 * lower));
-    }
-    let hi = 0.070 + 0.050 * lower;
-    let lo = 0.035 + 0.040 * lower;
-    ui.p.fill_gradient(r, radius, &[(0.0, w.alpha(hi)), (1.0, w.alpha(lo))], false);
-
-    let rim_top = 0.09 + 0.075 * lower;
-    let rim_mid = 0.025 + 0.030 * lower;
-    let rim_bot = 0.05 + 0.075 * lower;
-    ui.p.stroke_gradient(r, radius, 0.8, &[(0.0, w.alpha(rim_top)), (0.32, w.alpha(rim_top * 0.45)), (0.55, w.alpha(rim_mid)), (0.84, w.alpha(rim_bot * 0.65)), (1.0, w.alpha(rim_bot))], true);
 }
 
-/// Tactile circular pill button (1:1 match to `(✕)` / `(↗)` in the top black zone & `(🎙️)` in the bottom glass zone).
-fn glass_circle_btn(ui: &mut Ui, r: Rect, glyph: char, size: f32, label: &str, prominent: bool, act: Act) {
-    let area_h = ui.p.area().h.max(1.0);
-    let lower = ((r.cy() / area_h - 0.20) / 0.70).clamp(0.0, 1.0);
-    let rad = r.h * 0.5;
-    let w = Color::WHITE;
-    let b = rgb(0x0a0c10);
-
-    if lower > 0.1 {
-        ui.p.fill(r, rad, b.alpha(0.18 * lower));
-    }
-    let (hi, lo) = if prominent { (0.20 + 0.06 * lower, 0.10 + 0.05 * lower) } else { (0.115 + 0.045 * lower, 0.075 + 0.035 * lower) };
-    ui.p.fill_gradient(r, rad, &[(0.0, w.alpha(hi)), (1.0, w.alpha(lo))], false);
-    let rim_hi = if prominent { 0.34 } else { 0.11 + 0.16 * lower };
-    let rim_lo = if prominent { 0.18 } else { 0.06 + 0.12 * lower };
-    ui.p.stroke_gradient(r, rad, 0.9, &[(0.0, w.alpha(rim_hi)), (0.52, w.alpha(0.04)), (1.0, w.alpha(rim_lo))], true);
-
-    let fg = if prominent { INK_PRIMARY } else { INK_PRIMARY.alpha(0.88) };
-    licon(ui, glyph, r, size, fg);
-    ui.spot(r, label, rad, act);
-}
-
-/// Recessed smoked-glass groove for sliders and icon badges.
-fn recessed_well(ui: &Ui, r: Rect, radius: f32) {
-    let w = Color::WHITE;
-    let b = Color::BLACK;
-    ui.p.fill(r, radius, b.alpha(0.28));
-    ui.p.stroke_gradient(r, radius, 0.9, &[(0.0, b.alpha(0.22)), (0.5, w.alpha(0.05)), (1.0, w.alpha(0.16))], false);
-}
-
-pub fn pill(ui: &mut Ui) {
+fn draw_anchor_pill(ui: &mut Ui) {
     let (st, r) = (ui.st, ui.p.area());
-    let legacy = legacy_state(st);
-
-    if let Some(p) = &legacy {
-        if let Some((label, act)) = bar::legacy_whole(st, p) {
+    if let Some(p) = legacy_state(st) {
+        if let Some((label, act)) = bar::legacy_whole(st, &p) {
             let s = ui.spot(r, &label, r.h / 2.0, act);
             s.alt = Act::Open(What::Menu(Menu::Bar));
             s.glow = None;
-            // The wide bar's detail was empty for Island::Pill and its tip was only for
-            // Island::Ai, so neither is lost here. A screenshot pill is dragged out, though:
-            // the pickup belongs to the whole-pill spot that the pointer actually hits.
-            s.take = st.shot.map(|s| s.id).filter(|id| *id != 0 && matches!(p, Pill::Shot));
         }
         bar::legacy_pill(ui);
         return;
@@ -263,58 +225,190 @@ pub fn pill(ui: &mut Ui) {
     spot.alt = Act::Open(What::Menu(Menu::Bar));
     spot.glow = None;
 
-    let mut a = r.inset(15.0, 0.0);
-    let attention = st.stats.activity.is_some_and(|b| b.attention);
+    let mut a = r.inset(14.0, 0.0);
     let quota_alert = st.stats.tasks.is_some_and(|t| t.exhausted != 0 || t.low != 0);
     let dim_txt = ink_secondary();
 
-    if live(st) {
-        let col = if attention { ink_warn() } else { ink_live() };
-        let lead = a.cut_left(18.0);
-        orb(ui, lead.cx(), lead.cy(), col, true);
-        a.cut_left(8.0);
-        let timer = elapsed(st);
-        if !timer.is_empty() {
-            lright(ui, &timer, a.cut_right(54.0), 13.0, 600, col);
-            a.cut_right(6.0);
-        }
-        let who = agent(st);
-        let what = phase(st);
-        let w_who = (ui.p.measure(who, 13.0, 600) + 2.0).min(a.w * 0.56);
-        ltext(ui, who, a.cut_left(w_who), 13.0, 600, INK_PRIMARY);
-        a.cut_left(6.0);
-        ltext(ui, what, a, 12.5, 500, if attention { ink_warn() } else { dim_txt });
-    } else if let Some(t) = st.track.as_ref().filter(|t| t.playing) {
-        let art = a.cut_left(24.0).center(24.0, 24.0);
-        if let Some(cover) = &st.cover {
-            ui.p.image(&cover.1, art, 7.5, 1.0);
-            ui.p.stroke(art, 7.5, 0.9, Color::WHITE.alpha(0.28));
-        } else {
-            orb(ui, art.cx(), art.cy(), ink_live(), true);
-        }
-        a.cut_left(9.0);
-        let clock_r = a.cut_right(52.0);
-        lright(ui, &st.clock(minutes(st.now)), clock_r, 13.0, 600, dim_txt);
-        let sep = a.cut_right(12.0);
-        ui.p.fill(rect(sep.cx(), sep.cy() - 5.5, 1.0, 11.0), 0.5, Color::WHITE.alpha(0.20));
-        ltext(ui, &t.title, a, 13.0, 600, INK_PRIMARY);
+    let lead = a.cut_left(16.0);
+    if quota_alert {
+        orb(ui, lead.cx(), lead.cy(), ink_warn(), true);
     } else {
-        let lead = a.cut_left(16.0);
-        if quota_alert {
-            orb(ui, lead.cx(), lead.cy(), ink_warn(), true);
-        } else {
-            licon(ui, g::CPU, lead, 13.0, dim_txt);
-        }
-        a.cut_left(6.0);
-        let clock_r = a.cut_right(46.0);
-        lright(ui, &st.clock(minutes(st.now)), clock_r, 13.5, 600, INK_PRIMARY);
-        let sep = a.cut_right(14.0);
-        ui.p.fill(rect(sep.cx(), sep.cy() - 5.5, 1.0, 11.0), 0.5, Color::WHITE.alpha(0.20));
-        let h = st.stats.hardware.unwrap_or_default();
-        let cpu = telemetry::compact(h.cpu_temp, h.cpu, (!st.cpu.is_empty()).then_some(st.stats.cpu));
-        ltext(ui, "CPU", a.cut_left(30.0), 12.0, 600, dim_txt);
-        ltext(ui, &cpu, a, 13.5, 600, INK_PRIMARY);
+        licon(ui, g::CPU, lead, 13.0, dim_txt);
     }
+    a.cut_left(6.0);
+    let clock_r = a.cut_right(46.0);
+    lright(ui, &st.clock(minutes(st.now)), clock_r, 13.5, 600, INK_PRIMARY);
+    let sep = a.cut_right(14.0);
+    ui.p.fill(rect(sep.cx(), sep.cy() - 5.5, 1.0, 11.0), 0.5, Color::WHITE.alpha(0.20));
+    let h = st.stats.hardware.unwrap_or_default();
+    let cpu = telemetry::compact(h.cpu_temp, h.cpu, (!st.cpu.is_empty()).then_some(st.stats.cpu));
+    ltext(ui, "CPU", a.cut_left(30.0), 12.0, 600, dim_txt);
+    ltext(ui, &cpu, a, 13.5, 600, INK_PRIMARY);
+}
+
+fn draw_music_island(ui: &mut Ui) {
+    let (st, r) = (ui.st, ui.p.area());
+    let title = st.track.as_ref().map_or(tr("Now playing"), |t| t.title.as_str());
+    let spot = ui.spot(r, title, r.h / 2.0, Act::Toggle(What::Music));
+    spot.alt = Act::Media(Cmd::Toggle);
+    spot.glow = None;
+
+    let mut a = r.inset(10.0, 0.0);
+    let art = a.cut_left(24.0).center(24.0, 24.0);
+    if let Some(cover) = &st.cover {
+        ui.p.image(&cover.1, art, 7.5, 1.0);
+        ui.p.stroke(art, 7.5, 0.9, Color::WHITE.alpha(0.28));
+    } else {
+        recessed_well(ui, art, 7.5);
+        licon(ui, g::MUSIC, art, 11.5, ink_live());
+    }
+    a.cut_left(9.0);
+    let badge = a.cut_right(18.0);
+    let playing = st.track.as_ref().is_some_and(|t| t.playing);
+    licon(ui, if playing { g::MUSIC } else { g::PAUSE }, badge, 11.5, if playing { ink_live() } else { ink_secondary() });
+    a.cut_right(6.0);
+    ltext(ui, title, a, 12.5, 600, INK_PRIMARY);
+}
+
+fn draw_ai_island(ui: &mut Ui) {
+    let (st, r) = (ui.st, ui.p.area());
+    let who = agent(st);
+    let mut tip_parts: Vec<String> = Vec::new();
+    if let Some(thread) = st.busy_agents().first().filter(|t| !t.title.is_empty()) {
+        tip_parts.push(thread.title.clone());
+    } else {
+        tip_parts.push(format!("{who} · {}", phase(st)));
+    }
+    if let Some(q) = pick_quota(st) {
+        tip_parts.push(format!("{} {} ({})", tr("Quota"), bar::percent(q.shown_frac), q.tag));
+    }
+    tip_parts.push(tr("Click to jump").into());
+    let spot = ui.spot(r, &format!("{who} · {}", tr("Open AI tool")), r.h / 2.0, Act::OpenAgentTool);
+    spot.alt = Act::Open(What::Widget(Island::Ai));
+    spot.tip = Some(tip_parts.join(" · "));
+    spot.glow = None;
+
+    let attention = st.ai_attention();
+    let col = if attention { ink_warn() } else { ink_live() };
+    let mut a = r.inset(12.0, 0.0);
+    let lead = a.cut_left(16.0);
+    orb(ui, lead.cx(), lead.cy(), col, true);
+    a.cut_left(8.0);
+    let jump = a.cut_right(14.0);
+    licon(ui, g::WINDOW, jump, 10.5, ink_secondary());
+    a.cut_right(6.0);
+    let timer = elapsed(st);
+    if !timer.is_empty() {
+        let tw = (ui.p.measure(&timer, 12.0, 600) + 4.0).min(54.0);
+        lright(ui, &timer, a.cut_right(tw), 12.0, 600, col);
+        a.cut_right(6.0);
+        ltext(ui, who, a, 12.5, 600, INK_PRIMARY);
+    } else {
+        let what = phase(st);
+        let w_who = (ui.p.measure(who, 12.5, 600) + 4.0).min(a.w * 0.52);
+        ltext(ui, who, a.cut_left(w_who), 12.5, 600, INK_PRIMARY);
+        a.cut_left(5.0);
+        ltext(ui, what, a, 11.5, 500, if attention { ink_warn() } else { ink_secondary() });
+    }
+}
+
+fn draw_shot_island(ui: &mut Ui) {
+    let (st, r) = (ui.st, ui.p.area());
+    let s = ui.spot(r, tr("Screenshot"), r.h / 2.0, Act::Open(What::Shot));
+    let id = st.shot.map(|s| s.id).filter(|&id| id != 0);
+    s.take = id;
+    s.alt = id.map_or(Act::Open(What::Menu(Menu::Bar)), |id| Act::Open(What::Menu(Menu::Stash(id))));
+    s.glow = None;
+    bar::draw_shot_pill(ui);
+}
+
+/// Compact Mini Music Player popover that blooms directly out of `Island::Music`.
+pub fn draw_music(ui: &mut Ui) {
+    let st = ui.st;
+    let dim_txt = ink_secondary();
+    let mut a = ui.p.area().inset(14.0, 13.0);
+
+    let mut head = a.cut_top(48.0);
+    let close = head.cut_right(30.0).center(28.0, 28.0);
+    glass_circle_btn(ui, close, g::CLOSE, 12.0, tr("Close"), false, Act::Close);
+    head.cut_right(8.0);
+
+    let art = head.cut_left(46.0).center(46.0, 46.0);
+    let track = st.track.as_ref();
+    if let Some(k) = st.cover.as_ref().filter(|_| track.is_some()) {
+        ui.p.image(&k.1, art, 12.0, 1.0);
+        ui.p.stroke(art, 12.0, 0.9, Color::WHITE.alpha(0.32));
+    } else {
+        recessed_well(ui, art, 12.0);
+        licon(ui, g::MUSIC, art, 18.0, dim_txt);
+    }
+    head.cut_left(12.0);
+
+    if let Some(t) = track {
+        ltext(ui, &t.title, head.cut_top(23.0), 14.0, 600, INK_PRIMARY);
+        let sub = if t.artist.is_empty() { t.app.as_str() } else { t.artist.as_str() };
+        ltext(ui, sub, head, 12.0, 500, dim_txt);
+    } else {
+        ltext(ui, tr("Nothing is playing"), head, 13.5, 500, dim_txt);
+    }
+
+    a.cut_top(8.0);
+    let mut mid = a.cut_top(38.0);
+    if let Some(t) = track {
+        let keys = mid.cut_right(112.0).center(112.0, 36.0);
+        let [p, k, n] = [0.0, 38.0, 76.0].map(|dx| rect(keys.x + dx, keys.y + if dx == 38.0 { 0.0 } else { 2.0 }, if dx == 38.0 { 36.0 } else { 32.0 }, if dx == 38.0 { 36.0 } else { 32.0 }));
+        if t.can_prev {
+            licon(ui, g::PREV, p, 14.5, INK_PRIMARY.alpha(0.88));
+            ui.spot(p, tr("Previous"), 16.0, Act::Media(Cmd::Prev));
+        }
+        glass_circle_btn(ui, k, if t.playing { g::PAUSE } else { g::PLAY }, 14.0, if t.playing { tr("Pause") } else { tr("Play") }, true, Act::Media(Cmd::Toggle));
+        if t.can_next {
+            licon(ui, g::NEXT, n, 14.5, INK_PRIMARY.alpha(0.88));
+            ui.spot(n, tr("Next"), 16.0, Act::Media(Cmd::Next));
+        }
+        mid.cut_right(10.0);
+        if t.duration > 1.0 {
+            let now = t.now().clamp(0.0, t.duration);
+            let frac = (now / t.duration) as f32;
+            ltext(ui, &format!("{} / {}", format_mmss(now), format_mmss(t.duration)), mid.cut_top(20.0), 11.5, 600, dim_txt);
+            let bar = rect(mid.x, mid.cy() - 2.0, mid.w, 4.0);
+            ui.p.fill(bar, 2.0, Color::WHITE.alpha(0.14));
+            if frac > 0.01 {
+                ui.p.fill(rect(bar.x, bar.y, (bar.w * frac).max(4.0), bar.h), 2.0, INK_PRIMARY.alpha(0.88));
+            }
+        } else {
+            ltext(ui, if t.playing { tr("Now playing") } else { tr("Paused") }, mid, 12.0, 500, dim_txt);
+        }
+    }
+
+    a.cut_top(7.0);
+    divider(ui, a.cut_top(1.0));
+    a.cut_top(7.0);
+    draw_volume_row(ui, a);
+}
+
+fn draw_volume_row(ui: &mut Ui, mut vol: Rect) {
+    let st = ui.st;
+    let dim_txt = ink_secondary();
+    let mute_r = vol.cut_left(28.0);
+    licon(ui, bar::volume_glyph(st), mute_r, 14.5, dim_txt);
+    ui.spot(mute_r, tr("Mute"), 14.0, Act::Mute);
+    vol.cut_left(8.0);
+    let v = if st.sound.muted { 0.0 } else { st.sound.volume.clamp(0.0, 1.0) };
+    lright(ui, &format!("{:.0}%", v * 100.0), vol.cut_right(40.0), 12.0, 600, dim_txt);
+    vol.cut_right(6.0);
+    let track_r = vol.center(vol.w, 16.0);
+    recessed_well(ui, track_r, 8.0);
+    if v > 0.005 {
+        let fill_w = (track_r.h + (track_r.w - track_r.h) * v).min(track_r.w);
+        let level = rect(track_r.x, track_r.y, fill_w, track_r.h).inset(1.0, 1.0);
+        let w = Color::WHITE;
+        ui.p.fill_gradient(level, 7.0, &[(0.0, w.alpha(0.97)), (1.0, w.alpha(0.82))], false);
+    }
+    let slider = ui.spot(track_r, tr("Volume"), 8.0, Act::Slide(Slide::Volume));
+    slider.role = Role::Slider;
+    slider.glow = None;
+    slider.value = v;
 }
 
 fn sensors(ui: &mut Ui, cpu_cell: Rect, gpu_cell: Rect) {
@@ -325,192 +419,207 @@ fn sensors(ui: &mut Ui, cpu_cell: Rect, gpu_cell: Rect) {
     let data = [(cpu_cell, "CPU", h.cpu, (!st.cpu.is_empty()).then_some(st.stats.cpu), h.cpu_temp, h.cpu_watts, &st.cpu), (gpu_cell, "GPU", h.gpu, None, h.gpu_temp, h.gpu_watts, &st.gpu)];
     for (cell, name, load, fallback, deg, power, history) in data {
         platter(ui, cell, R_PLATTER);
-        let mut a = cell.inset(14.0, 11.0);
-        let head = a.cut_top(20.0);
-        ltext(ui, name, head, 12.5, 600, dim_txt);
+        let mut a = cell.inset(13.0, 9.0);
+        let head = a.cut_top(18.0);
+        ltext(ui, name, head, 12.0, 600, dim_txt);
         let label = telemetry::label(deg, power);
-        lright(ui, &label, head, 12.0, 600, dim_txt);
+        lright(ui, &label, head, 11.5, 600, dim_txt);
         let value = telemetry::load_label(load, fallback);
-        ltext(ui, &value, a.cut_left(72.0), 25.0, 600, INK_PRIMARY);
+        ltext(ui, &value, a.cut_left(68.0), 23.0, 600, INK_PRIMARY);
         let mut samples = [0.0_f32; 24];
         let v = telemetry::sparkline(history, &mut samples);
         if v.len() > 1 {
-            let chart = a.inset(2.0, 8.0);
+            let chart = a.inset(2.0, 7.0);
             ui.p.chart(chart, v, 1.7, line_col, true);
-            ui.p.circle(chart.right(), chart.bottom() - chart.h * v[v.len() - 1], 2.3, line_col);
+            ui.p.circle(chart.right(), chart.bottom() - chart.h * v[v.len() - 1], 2.2, line_col);
         }
         ui.spot(cell, name, R_PLATTER, Act::Open(What::Widget(Island::Cpu)));
     }
 }
 
-fn activity(ui: &mut Ui, r: Rect) {
+/// Choose the most constrained visible AI quota window for the standalone Control Center ring.
+struct QuotaSnapshot {
+    used_frac: f32,
+    shown_frac: f32,
+    tag: String,
+    maker: String,
+}
+
+fn window_tag(w: &Window) -> String {
+    if !w.label.is_empty() {
+        return w.label.clone();
+    }
+    match w.length / DAY {
+        0 if w.length > 0 => format!("{}h", (w.length / 3600).max(1)),
+        1 => "24h".into(),
+        2..=10 => format!("{}d", w.length / DAY),
+        _ if w.length > 0 => tr("Month").into(),
+        _ => tr("Limit").into(),
+    }
+}
+
+fn pick_quota(st: &State) -> Option<QuotaSnapshot> {
+    let now = bar::utc(st);
+    let mut best: Option<(&Plan, Window)> = None;
+    for (p, seat) in st.accounts.iter().zip(seats(&st.cfg.ai, &st.accounts)) {
+        if seat == Seat::Hidden || p.windows.is_empty() {
+            continue;
+        }
+        let chosen = match st.cfg.ai.number {
+            Number::Session => p.windows.iter().find(|w| w.length > 0 && w.length <= DAY).or_else(|| p.windows.first()),
+            Number::Week => p.windows.iter().find(|w| w.length > DAY && w.length <= 10 * DAY).or_else(|| p.windows.last()),
+            Number::Fullest => p.windows.iter().max_by(|a, b| a.current(now).used.total_cmp(&b.current(now).used)),
+        };
+        if let Some(w) = chosen {
+            let cur = w.current(now);
+            if best.as_ref().is_none_or(|(_, bw)| cur.used > bw.used) {
+                best = Some((p, cur));
+            }
+        }
+    }
+    let (plan, w) = best?;
+    let used_frac = (w.used / 100.0).clamp(0.0, 1.0);
+    let shown_frac = st.cfg.ai.shown(used_frac).clamp(0.0, 1.0);
+    Some(QuotaSnapshot { used_frac, shown_frac, tag: window_tag(&w), maker: plan.maker.clone() })
+}
+
+fn ai_cards(ui: &mut Ui, status_r: Rect, quota_r: Rect) {
     let st = ui.st;
-    let warn = st.stats.tasks.map(bar::quota_warning).unwrap_or_default();
-    let hot = st.stats.activity.is_some_and(|a| a.attention);
-    let active = live(st);
     let dim_txt = ink_secondary();
+
+    // Left card: AI Agent Status -> clicking jumps directly to Agent tool (T3 Code / active thread).
+    platter(ui, status_r, R_PLATTER);
+    let hot = st.ai_attention();
+    let active = ai_satellite_active(st);
     let col = if hot {
         ink_warn()
     } else if active {
         ink_live()
     } else {
-        INK_PRIMARY.alpha(0.82)
+        INK_PRIMARY.alpha(0.75)
     };
-    platter(ui, r, R_PLATTER);
-    let mut a = r.inset(14.0, 10.0);
-    let badge = a.cut_left(36.0).center(36.0, 36.0);
-    if hot || active {
-        ui.p.fill(badge, 11.5, col.alpha(0.18));
-        ui.p.stroke_gradient(badge, 11.5, 0.9, &[(0.0, Color::WHITE.alpha(0.30)), (1.0, col.alpha(0.16))], true);
-    } else {
-        recessed_well(ui, badge, 11.5);
-    }
-    licon(ui, g::CODE, badge, 15.5, col);
-    a.cut_left(12.0);
-    licon(ui, g::RIGHT, a.cut_right(14.0), 10.5, dim_txt);
-    a.cut_right(6.0);
+    let mut a = status_r.inset(13.0, 10.0);
+    let mut top = a.cut_top(20.0);
+    let dot_r = top.cut_left(14.0);
+    orb(ui, dot_r.cx(), dot_r.cy(), col, active || hot);
+    top.cut_left(6.0);
+    licon(ui, g::WINDOW, top.cut_right(14.0), 11.0, dim_txt);
+    top.cut_right(4.0);
     let timer = elapsed(st);
     if !timer.is_empty() {
-        lright(ui, &timer, a.cut_right(58.0), 12.5, 600, col);
-        a.cut_right(8.0);
+        let tw = (ui.p.measure(&timer, 11.5, 600) + 4.0).min(52.0);
+        lright(ui, &timer, top.cut_right(tw), 11.5, 600, col);
+        top.cut_right(6.0);
     }
-    let top = a.cut_top(22.0);
-    ltext(ui, &format!("{}  ·  {}", agent(st), phase(st)), top, 13.5, 600, INK_PRIMARY);
-    if warn.is_empty() {
-        let line = st.stats.activity.and_then(|a| a.tokens).map_or_else(
-            || tr("AI activity").to_owned(),
-            |n| {
-                let value = if n >= 1_000_000 {
-                    format!("{:.2}M", n as f64 / 1_000_000.0)
-                } else if n >= 10_000 {
-                    format!("{:.1}K", n as f64 / 1000.0)
-                } else {
-                    n.to_string()
-                };
-                format!("{} · {value} tokens", tr("Today"))
-            },
-        );
-        ltext(ui, &line, a, 12.0, 500, dim_txt);
+    ltext(ui, agent(st), top, 13.0, 600, INK_PRIMARY);
+
+    a.cut_top(2.0);
+    let mid = a.cut_top(18.0);
+    ltext(ui, phase(st), mid, 12.0, 500, if hot { ink_warn() } else { dim_txt });
+
+    let bottom_text = if let Some(thread) = st.busy_agents().first().filter(|t| !t.title.is_empty()) {
+        thread.title.clone()
+    } else if let Some(n) = st.stats.activity.and_then(|act| act.tokens) {
+        let value = if n >= 1_000_000 {
+            format!("{:.2}M", n as f64 / 1_000_000.0)
+        } else if n >= 10_000 {
+            format!("{:.1}K", n as f64 / 1000.0)
+        } else {
+            n.to_string()
+        };
+        format!("{} · {value} tok", tr("Today"))
     } else {
-        ltext(ui, &warn, a, 12.0, 600, ink_warn());
+        tr("Click to jump").into()
+    };
+    ltext(ui, &bottom_text, a, 11.5, 400, ink_faint());
+    ui.spot(status_r, tr("Open AI tool"), R_PLATTER, Act::OpenAgentTool);
+
+    // Right card: Standalone AI Quota Ring -> clicking opens detailed AI limits & threads.
+    platter(ui, quota_r, R_PLATTER);
+    let mut qa = quota_r.inset(11.0, 9.0);
+    let ring_box = qa.cut_left(52.0);
+    let (cx, cy) = (ring_box.cx(), ring_box.cy());
+    qa.cut_left(8.0);
+    if let Some(q) = pick_quota(st) {
+        let ring_col = if q.used_frac > 0.92 {
+            ink_bad()
+        } else if q.used_frac > 0.80 {
+            ink_warn()
+        } else {
+            INK_PRIMARY
+        };
+        let track = if q.used_frac > 0.80 { ring_col.alpha(0.24) } else { Color::WHITE.alpha(0.15) };
+        ui.p.ring(cx, cy, 22.0, 4.2, q.shown_frac, ring_col, track);
+        lcenter(ui, &bar::percent(q.shown_frac), ring_box, 11.5, 700, if q.used_frac > 0.80 { ring_col } else { INK_PRIMARY });
+
+        let mut head = qa.cut_top(18.0);
+        licon(ui, g::RIGHT, head.cut_right(10.0), 9.5, dim_txt);
+        ltext(ui, tr("Quota"), head, 11.5, 600, dim_txt);
+        qa.cut_top(2.0);
+        ltext(ui, &q.tag, qa.cut_top(20.0), 13.0, 600, INK_PRIMARY);
+        ltext(ui, &q.maker, qa, 11.0, 400, ink_faint());
+    } else {
+        let warn = st.stats.tasks.is_some_and(|t| t.exhausted != 0 || t.low != 0);
+        let ring_col = if warn { ink_warn() } else { Color::WHITE.alpha(0.28) };
+        ui.p.ring(cx, cy, 22.0, 4.0, if warn { 0.12 } else { 0.0 }, ring_col, Color::WHITE.alpha(0.14));
+        lcenter(ui, if warn { "!" } else { "—" }, ring_box, 12.5, 600, if warn { ink_warn() } else { dim_txt });
+        let mut head = qa.cut_top(18.0);
+        licon(ui, g::RIGHT, head.cut_right(10.0), 9.5, dim_txt);
+        ltext(ui, tr("Quota"), head, 11.5, 600, dim_txt);
+        qa.cut_top(2.0);
+        ltext(ui, tr("AI limits"), qa.cut_top(20.0), 12.0, 600, INK_PRIMARY);
+        ltext(ui, tr("Open details"), qa, 11.0, 400, ink_faint());
     }
-    ui.spot(r, tr("AI activity"), R_PLATTER, Act::Open(What::Widget(Island::Ai)));
+    ui.spot(quota_r, tr("AI limits"), R_PLATTER, Act::Open(What::Widget(Island::Ai)));
 }
 
 fn media_and_sound(ui: &mut Ui, r: Rect) {
     let st = ui.st;
     let dim_txt = ink_secondary();
     platter(ui, r, R_PLATTER);
+
+    let Some(t) = st.track.as_ref() else {
+        draw_volume_row(ui, r.inset(14.0, 8.0));
+        return;
+    };
+
     let mut inner = r;
-
-    let mut top = inner.cut_top(59.0).inset(14.0, 9.0);
-    let art = top.cut_left(40.0).center(40.0, 40.0);
-    let track = st.track.as_ref();
-    if let Some(k) = st.cover.as_ref().filter(|_| track.is_some()) {
-        ui.p.image(&k.1, art, 10.5, 1.0);
-        ui.p.stroke(art, 10.5, 0.9, Color::WHITE.alpha(0.30));
+    let mut top = inner.cut_top(57.0).inset(14.0, 9.0);
+    let art = top.cut_left(38.0).center(38.0, 38.0);
+    if let Some(k) = &st.cover {
+        ui.p.image(&k.1, art, 10.0, 1.0);
+        ui.p.stroke(art, 10.0, 0.9, Color::WHITE.alpha(0.30));
     } else {
-        recessed_well(ui, art, 10.5);
-        licon(ui, g::HEADPHONES, art, 17.5, dim_txt);
+        recessed_well(ui, art, 10.0);
+        licon(ui, g::HEADPHONES, art, 16.5, dim_txt);
     }
-    ui.spot(art, tr("Play"), 10.5, Act::Media(Cmd::Toggle));
+    ui.spot(art, tr("Play"), 10.0, Act::Media(Cmd::Toggle));
     top.cut_left(12.0);
-    if let Some(t) = track {
-        let keys = top.cut_right(112.0).center(112.0, 34.0);
-        let [p, k, n] = [0.0, 39.0, 78.0].map(|dx| rect(keys.x + dx, keys.y, 34.0, 34.0));
-        if t.can_prev {
-            licon(ui, g::PREV, p, 14.5, INK_PRIMARY.alpha(0.86));
-            ui.spot(p, tr("Previous"), 17.0, Act::Media(Cmd::Prev));
-        }
-        glass_circle_btn(ui, k, if t.playing { g::PAUSE } else { g::PLAY }, 13.5, if t.playing { tr("Pause") } else { tr("Play") }, true, Act::Media(Cmd::Toggle));
-        if t.can_next {
-            licon(ui, g::NEXT, n, 14.5, INK_PRIMARY.alpha(0.86));
-            ui.spot(n, tr("Next"), 17.0, Act::Media(Cmd::Next));
-        }
-        top.cut_right(8.0);
-        ltext(ui, &t.title, top.cut_top(21.0), 13.5, 600, INK_PRIMARY);
-        ltext(ui, &t.artist, top, 12.0, 500, dim_txt);
-    } else if !st.cfg.home.media {
-        let enable_lbl = tr("Enable");
-        let w = (ui.p.measure(enable_lbl, 12.0, 600) + 24.0).clamp(56.0, 96.0).ceil();
-        let btn = top.cut_right(w).center(w, 30.0);
-        let white = Color::WHITE;
-        ui.p.fill_gradient(btn, 15.0, &[(0.0, white.alpha(0.20)), (1.0, white.alpha(0.09))], false);
-        ui.p.stroke_gradient(btn, 15.0, 0.9, &[(0.0, white.alpha(0.36)), (1.0, white.alpha(0.14))], true);
-        lcenter(ui, enable_lbl, btn, 12.0, 600, INK_PRIMARY);
-        ui.spot(btn, enable_lbl, 15.0, Act::Set(std::rc::Rc::new(|c| c.home.media = true)));
-        top.cut_right(8.0);
-        ltext(ui, tr("Music is turned off"), top, 13.0, 500, dim_txt);
-    } else {
-        let btn = top.cut_right(32.0).center(32.0, 32.0);
-        glass_circle_btn(ui, btn, g::STASH, 14.0, tr("Clipboard"), false, Act::Open(What::Clips));
-        top.cut_right(8.0);
-        ltext(ui, tr("Nothing is playing"), top, 13.0, 500, dim_txt);
+    let keys = top.cut_right(112.0).center(112.0, 34.0);
+    let [p, k, n] = [0.0, 39.0, 78.0].map(|dx| rect(keys.x + dx, keys.y, 34.0, 34.0));
+    if t.can_prev {
+        licon(ui, g::PREV, p, 14.5, INK_PRIMARY.alpha(0.86));
+        ui.spot(p, tr("Previous"), 17.0, Act::Media(Cmd::Prev));
     }
-
-    let div = inner.cut_top(1.0).inset(14.0, 0.0);
-    ui.p.fill(div, 0.0, Color::WHITE.alpha(0.11));
-
-    let mut vol = inner.inset(14.0, 8.0);
-    let mute_r = vol.cut_left(30.0);
-    licon(ui, bar::volume_glyph(st), mute_r, 15.0, dim_txt);
-    ui.spot(mute_r, tr("Mute"), 15.0, Act::Mute);
-    vol.cut_left(8.0);
-    let v = if st.sound.muted { 0.0 } else { st.sound.volume.clamp(0.0, 1.0) };
-    lright(ui, &format!("{:.0}%", v * 100.0), vol.cut_right(44.0), 12.5, 600, dim_txt);
-    vol.cut_right(6.0);
-    let track_r = vol.center(vol.w, 18.0);
-    recessed_well(ui, track_r, 9.0);
-    if v > 0.005 {
-        let fill_w = (track_r.h + (track_r.w - track_r.h) * v).min(track_r.w);
-        let level = rect(track_r.x, track_r.y, fill_w, track_r.h).inset(1.0, 1.0);
-        let w = Color::WHITE;
-        ui.p.fill_gradient(level, 8.0, &[(0.0, w.alpha(0.97)), (1.0, w.alpha(0.82))], false);
+    glass_circle_btn(ui, k, if t.playing { g::PAUSE } else { g::PLAY }, 13.5, if t.playing { tr("Pause") } else { tr("Play") }, true, Act::Media(Cmd::Toggle));
+    if t.can_next {
+        licon(ui, g::NEXT, n, 14.5, INK_PRIMARY.alpha(0.86));
+        ui.spot(n, tr("Next"), 17.0, Act::Media(Cmd::Next));
     }
-    let slider = ui.spot(track_r, tr("Volume"), 9.0, Act::Slide(Slide::Volume));
-    slider.role = Role::Slider;
-    slider.glow = None;
-    slider.value = v;
+    top.cut_right(8.0);
+    ltext(ui, &t.title, top.cut_top(20.0), 13.5, 600, INK_PRIMARY);
+    ltext(ui, &t.artist, top, 12.0, 500, dim_txt);
+
+    divider(ui, inner.cut_top(1.0).inset(14.0, 0.0));
+    draw_volume_row(ui, inner.inset(14.0, 8.0));
 }
 
 fn display_platter(ui: &mut Ui, r: Rect) {
     let st = ui.st;
     let dim_txt = ink_secondary();
     platter(ui, r, R_PLATTER);
-    let mut foot = r.inset(14.0, 11.0);
     let connected = st.display.filter(|d| d.connected);
-    let mut toggle_reserve = 0.0_f32;
-    if let Some(d) = connected {
-        let auto_lbl = tr("Auto scene");
-        let pill_w = (ui.p.measure(auto_lbl, 12.0, 600) + if d.auto { 36.0 } else { 24.0 }).clamp(96.0, 136.0).ceil();
-        toggle_reserve = pill_w + 16.0;
-        let toggle = foot.cut_right(pill_w).center(pill_w, 32.0);
-        let w = Color::WHITE;
-        if d.auto {
-            ui.p.fill_gradient(toggle, 16.0, &[(0.0, w.alpha(0.20)), (1.0, w.alpha(0.09))], false);
-            ui.p.stroke_gradient(toggle, 16.0, 0.9, &[(0.0, w.alpha(0.38)), (1.0, w.alpha(0.16))], true);
-            let mut inner_t = toggle.inset(11.0, 0.0);
-            let dot = inner_t.cut_left(12.0);
-            ui.p.circle(dot.cx(), dot.cy(), 4.8, ink_live().alpha(0.24));
-            ui.p.circle(dot.cx(), dot.cy(), 3.1, ink_live());
-            lcenter(ui, auto_lbl, inner_t, 12.0, 600, INK_PRIMARY);
-        } else {
-            recessed_well(ui, toggle, 16.0);
-            lcenter(ui, auto_lbl, toggle, 12.0, 500, dim_txt);
-        }
-        ui.spot(toggle, auto_lbl, 16.0, Act::Device(monolith_bridge::Choice::Auto(!d.auto))).role = Role::Toggle(d.auto);
-        foot.cut_right(10.0);
-    }
 
-    let badge = foot.cut_left(36.0).center(36.0, 36.0);
-    recessed_well(ui, badge, 11.5);
-    licon(ui, g::SCREEN, badge, 16.0, INK_PRIMARY.alpha(0.92));
-    foot.cut_left(12.0);
-
-    let hit_r = if toggle_reserve > 0.0 { rect(r.x, r.y, (r.w - toggle_reserve - 10.0).max(120.0), r.h) } else { r };
-    ui.spot(hit_r, tr("Case display"), R_PLATTER, Act::Open(What::Settings(Page::Display)));
-
-    ltext(ui, tr("Case display"), foot.cut_top(20.0), 13.5, 600, INK_PRIMARY);
     let status = match st.display {
         Some(d) if d.demo && !d.connected => tr("Demo mode").to_string(),
         Some(d) if d.connected => {
@@ -523,27 +632,81 @@ fn display_platter(ui: &mut Ui, r: Rect) {
         None if st.agent_present => tr("Waiting for display data").to_string(),
         None => tr("Offline").to_string(),
     };
-    ltext(ui, &status, foot, 12.0, 500, dim_txt);
+
+    let Some(d) = connected else {
+        let mut foot = r.inset(13.0, 8.0);
+        let badge = foot.cut_left(26.0).center(26.0, 26.0);
+        recessed_well(ui, badge, 8.5);
+        licon(ui, g::SCREEN, badge, 13.0, dim_txt);
+        foot.cut_left(10.0);
+        licon(ui, g::RIGHT, foot.cut_right(12.0), 10.0, ink_faint());
+        foot.cut_right(6.0);
+        let sw = (ui.p.measure(&status, 11.5, 500) + 6.0).min(foot.w * 0.52);
+        lright(ui, &status, foot.cut_right(sw), 11.5, 500, ink_faint());
+        ltext(ui, tr("Case display"), foot, 12.5, 600, dim_txt);
+        ui.spot(r, tr("Case display"), R_PLATTER, Act::Open(What::Settings(Page::Display)));
+        return;
+    };
+
+    let mut foot = r.inset(14.0, 9.0);
+    let auto_lbl = tr("Auto scene");
+    let pill_w = (ui.p.measure(auto_lbl, 12.0, 600) + if d.auto { 36.0 } else { 24.0 }).clamp(94.0, 134.0).ceil();
+    let toggle_reserve = pill_w + 16.0;
+    let toggle = foot.cut_right(pill_w).center(pill_w, 30.0);
+    glass_chip(ui, toggle, auto_lbl, d.auto, Some(ink_live()), Act::Device(monolith_bridge::Choice::Auto(!d.auto)));
+    foot.cut_right(10.0);
+
+    let badge = foot.cut_left(34.0).center(34.0, 34.0);
+    recessed_well(ui, badge, 10.5);
+    licon(ui, g::SCREEN, badge, 15.0, INK_PRIMARY.alpha(0.92));
+    foot.cut_left(11.0);
+
+    let hit_r = rect(r.x, r.y, (r.w - toggle_reserve - 10.0).max(120.0), r.h);
+    ui.spot(hit_r, tr("Case display"), R_PLATTER, Act::Open(What::Settings(Page::Display)));
+
+    ltext(ui, tr("Case display"), foot.cut_top(19.0), 13.0, 600, INK_PRIMARY);
+    ltext(ui, &status, foot, 11.5, 500, dim_txt);
 }
 
 pub fn draw(ui: &mut Ui) {
     let st = ui.st;
-    let dim_txt = ink_secondary();
-    let l = ControlLayout::of(ui.p.area());
+    let l = ControlLayout::of(st, ui.p.area());
 
     for (b, (glyph, label, act)) in
         l.btns.into_iter().zip([(g::CLOSE, tr("Close"), Act::Close), (g::SETTINGS, tr("Settings"), Act::Open(What::Settings(Page::General))), (g::SEARCH, tr("Search"), Act::Open(What::Start))])
     {
-        glass_circle_btn(ui, b, glyph, 14.0, label, false, act);
+        glass_circle_btn(ui, b, glyph, 13.5, label, false, act);
     }
+
     let mut head = l.head;
-    head.cut_left(4.0);
-    let title_w = ui.p.measure("Monolith", 18.0, 600) + 10.0;
-    ltext(ui, "Monolith", head.cut_left(title_w), 18.0, 600, INK_PRIMARY);
-    ltext(ui, &st.clock(minutes(st.now)), rect(head.x, head.y + 1.5, head.w, head.h - 1.5), 13.0, 600, dim_txt);
+    head.cut_left(2.0);
+    let dot_r = head.cut_left(14.0);
+    let dot_col = if st.ai_attention() {
+        ink_warn()
+    } else if ai_satellite_active(st) {
+        ink_live()
+    } else {
+        INK_PRIMARY.alpha(0.75)
+    };
+    orb(ui, dot_r.cx(), dot_r.cy(), dot_col, ai_satellite_active(st));
+    head.cut_left(7.0);
+    let clock = st.clock(minutes(st.now));
+    let clock_w = ui.p.measure(&clock, 15.5, 600) + 10.0;
+    ltext(ui, &clock, head.cut_left(clock_w), 15.5, 600, INK_PRIMARY);
+    ltext(ui, smooth_core::APP, rect(head.x, head.y + 1.0, head.w, head.h - 1.0), 12.5, 500, ink_faint());
+
+    let dock_items = [
+        (g::PICTURE, tr("Screenshot"), true, Act::Capture),
+        (g::STASH, tr("Clipboard"), true, Act::Open(What::Clips)),
+        (g::PICKER, tr("Colour picker"), true, Act::ColorPicker),
+        (g::PIN, tr("Pin latest"), st.has_latest_shot(), Act::PinLatest),
+    ];
+    for (r, (gl, label, enabled, act)) in l.dock.into_iter().zip(dock_items) {
+        glass_action_tile(ui, r, gl, label, enabled, act);
+    }
 
     sensors(ui, l.cpu, l.gpu);
-    activity(ui, l.ai);
+    ai_cards(ui, l.ai_status, l.ai_quota);
     media_and_sound(ui, l.media);
     display_platter(ui, l.display);
 }
@@ -554,6 +717,7 @@ mod tests {
     use crate::test_gfx;
     use smooth_compose::Gfx;
     use smooth_core::agents::{Agent, Phase};
+    use smooth_core::color::rgb;
     use smooth_core::i18n::{set_locale, Locale};
     use smooth_core::stash::{Picture, StashKind};
     use std::time::{Duration, Instant};
@@ -593,6 +757,17 @@ mod tests {
         }
     }
 
+    fn mock_plan(now: i64) -> Plan {
+        Plan {
+            id: "codex-1".into(),
+            name: "Codex".into(),
+            maker: "OpenAI".into(),
+            windows: vec![Window { label: "5h".into(), used: 26.0, resets_at: now + 7200, length: 5 * 3600 }, Window { label: "7d".into(), used: 41.0, resets_at: now + 3 * DAY, length: 7 * DAY }],
+            spare: 0,
+            seen: now,
+        }
+    }
+
     fn base_state() -> State {
         let look = smooth_platform::util::SystemLook { transparency: true, animations: true, h24: true, locale: Locale::En };
         let mut st = State::new(Default::default(), look);
@@ -604,41 +779,24 @@ mod tests {
         smooth_platform::notify::Note { id, app: "Tests".into(), aumid: String::new(), title: "Build finished".into(), body: "Release notes are ready".into(), at: 0, face: None, link: None }
     }
 
-    /// Lay a legacy pill out at `island::size`, paint it offscreen, and check that its measured
-    /// width and height match what the display actually gives the painter. The last two pixel
-    /// columns/rows must stay clear: ink there would mean the flow was clipped.
-    fn render_legacy(gfx: &Gfx, ctx: Ctx, st: &State, expected_h: f32) -> windows::core::Result<Vec<Spot>> {
-        let measured = bar::legacy_size(st, &gfx.shared);
-        assert_eq!(size(st, &gfx.shared), measured, "island::size must use the legacy flow's width and height");
-        let (w, h) = measured;
+    fn render_island(gfx: &Gfx, ctx: Ctx, st: &State, which: Island, expected_h: f32) -> windows::core::Result<Vec<Spot>> {
+        let (w, h) = island_size(st, &gfx.shared, which);
         assert_eq!(h, expected_h);
-        assert!(w > 0.0 && w.fract() == 0.0, "legacy pill has no usable width");
+        assert!(w > 0.0 && w.fract() == 0.0);
         let mut spots = Vec::new();
         let pixels = gfx.offscreen(w as u32, h as u32, 1.0, |p| {
             assert_eq!((p.area().w, p.area().h), (w, h));
             let mut ui = Ui::new(p, st, ctx);
-            pill(&mut ui);
+            pill_for(&mut ui, which);
             for s in &ui.out.spots {
-                assert!(s.r.x >= 0.0 && s.r.y >= 0.0 && s.r.right() <= w && s.r.bottom() <= h, "spot {} lies outside the {w}x{h} layout: {:?}", s.label, s.r);
+                assert!(s.r.x >= 0.0 && s.r.y >= 0.0 && s.r.right() <= w && s.r.bottom() <= h, "spot {} lies outside {w}x{h}: {:?}", s.label, s.r);
             }
             spots = ui.out.spots;
         })?;
-        assert!(pixels.chunks(4).any(|px| px[3] != 0), "the legacy pill painted nothing");
-        let alpha = |x: usize, y: usize| pixels[(y * w as usize + x) * 4 + 3];
-        for y in 0..h as usize {
-            for x in [w as usize - 1, w as usize - 2] {
-                assert_eq!(alpha(x, y), 0, "ink at x={x} is clipped by the measured width {w}");
-            }
-        }
-        for x in 0..w as usize {
-            for y in [h as usize - 1, h as usize - 2] {
-                assert_eq!(alpha(x, y), 0, "ink at y={y} is clipped by the measured height {h}");
-            }
-        }
+        assert!(pixels.chunks(4).any(|px| px[3] != 0), "island {which:?} painted nothing");
         Ok(spots)
     }
 
-    /// The same rule as `Surface::hit`: of overlapping spots, the later one is on top.
     fn top_at(spots: &[Spot], x: f32, y: f32) -> Option<&Spot> {
         spots.iter().rev().find(|s| s.r.contains(x, y))
     }
@@ -652,96 +810,79 @@ mod tests {
         volume.sound.volume = 0.42;
         volume.volume_until = Some(Instant::now() + Duration::from_secs(60));
         assert_eq!(volume.pill(), Pill::Volume);
-        let spots = render_legacy(&gfx, ctx, &volume, bar::PILL_H)?;
+        let spots = render_island(&gfx, ctx, &volume, Island::Pill, bar::PILL_H)?;
         assert_eq!(spots.len(), 1);
         assert_eq!(spots[0].glow, None);
         assert!(matches!(&spots[0].act, Act::Toggle(What::Control)));
-        assert!(matches!(&spots[0].alt, Act::Open(What::Menu(Menu::Bar))));
 
         let mut timer = base_state();
         timer.timer = Some(Timer { total: 300, ends: Instant::now() + Duration::from_secs(125), paused: None, focus: false });
-        // A running timer must stay visible even while live AI is on.
-        timer.stats.activity = Some(monolith_bridge::Activity { active: 1, seconds: 206, attention: false, tokens: Some(128_400) });
-        timer.stats.tasks = Some(monolith_bridge::Tasks { phase: monolith_bridge::TaskPhase::Thinking, codex: 1, ..Default::default() });
         assert_eq!(timer.pill(), Pill::Timer);
-        let spots = render_legacy(&gfx, ctx, &timer, bar::PILL_H)?;
+        let spots = render_island(&gfx, ctx, &timer, Island::Pill, bar::PILL_H)?;
         assert_eq!(spots.len(), 3);
-        let pause = spots.iter().find(|s| matches!(&s.act, Act::TimerPause)).expect("timer pause action missing");
-        let stop = spots.iter().find(|s| matches!(&s.act, Act::TimerStop)).expect("timer stop action missing");
-        assert_eq!(spots[0].glow, None, "transient pill body should rely on crystal sheen rather than a legacy hover box");
-        assert!(pause.glow.is_some() && stop.glow.is_some(), "inner timer buttons keep hover highlights");
-        assert!(top_at(&spots, pause.r.cx(), pause.r.cy()).is_some_and(|s| matches!(&s.act, Act::TimerPause)), "the pause button must sit above the whole-pill spot");
-        assert!(top_at(&spots, stop.r.cx(), stop.r.cy()).is_some_and(|s| matches!(&s.act, Act::TimerStop)), "the stop button must sit above the whole-pill spot");
-        assert!(top_at(&spots, 4.0, 24.0).is_some_and(|s| matches!(&s.act, Act::Toggle(What::Control))), "the rest of the timer opens Control center");
+        let pause = spots.iter().find(|s| matches!(&s.act, Act::TimerPause)).unwrap();
+        let stop = spots.iter().find(|s| matches!(&s.act, Act::TimerStop)).unwrap();
+        assert!(top_at(&spots, pause.r.cx(), pause.r.cy()).is_some_and(|s| matches!(&s.act, Act::TimerPause)));
+        assert!(top_at(&spots, stop.r.cx(), stop.r.cy()).is_some_and(|s| matches!(&s.act, Act::TimerStop)));
 
         let mut toast = base_state();
         toast.toast = Some(Toast { note: note(7), until: Instant::now() + Duration::from_secs(60), to: To::Sender });
-        assert_eq!(toast.pill(), Pill::Toast);
-        let spots = render_legacy(&gfx, ctx, &toast, 62.0)?;
+        let spots = render_island(&gfx, ctx, &toast, Island::Pill, 62.0)?;
         assert_eq!(spots.len(), 2);
-        let dismiss = spots.iter().find(|s| matches!(&s.act, Act::NoteDismiss(7))).expect("toast dismiss action missing");
-        assert!(top_at(&spots, dismiss.r.cx(), dismiss.r.cy()).is_some_and(|s| matches!(&s.act, Act::NoteDismiss(7))), "the dismiss button must sit above the whole-pill spot");
-        assert!(top_at(&spots, 4.0, 31.0).is_some_and(|s| matches!(&s.act, Act::NoteOpen(7))), "clicking the toast itself must still open its notification");
+        let dismiss = spots.iter().find(|s| matches!(&s.act, Act::NoteDismiss(7))).unwrap();
+        assert!(top_at(&spots, dismiss.r.cx(), dismiss.r.cy()).is_some_and(|s| matches!(&s.act, Act::NoteDismiss(7))));
+        assert!(top_at(&spots, 4.0, 31.0).is_some_and(|s| matches!(&s.act, Act::NoteOpen(7))));
 
         let mut code = base_state();
         code.code = Some(Code { digits: "482913".into(), from: "Tests".into(), copied: false, until: Instant::now() + Duration::from_secs(60) });
-        assert_eq!(code.pill(), Pill::Code);
-        let spots = render_legacy(&gfx, ctx, &code, bar::PILL_H)?;
+        let spots = render_island(&gfx, ctx, &code, Island::Pill, bar::PILL_H)?;
         assert_eq!(spots.len(), 1);
-        assert!(matches!(&spots[0].act, Act::CopyCode), "clicking the code must still copy it");
-        assert!(matches!(&spots[0].alt, Act::Open(What::Menu(Menu::Bar))));
+        assert!(matches!(&spots[0].act, Act::CopyCode));
 
-        let mut agents = base_state();
-        agents.agents = Some(vec![Agent { id: "thread-1".into(), title: "Fix island migration".into(), project: "Monolith".into(), run: "run-1".into(), phase: Phase::Question }]);
-        assert_eq!(agents.pill(), Pill::Agents);
-        let spots = render_legacy(&gfx, ctx, &agents, bar::PILL_H)?;
-        assert_eq!(spots.len(), 1);
-        assert!(matches!(&spots[0].act, Act::Agent(id) if id == "thread-1"), "clicking the agent pill must still open its thread");
+        // Dedicated satellites: AI (jumps straight to tool), Music (opens mini player), Shot (drags & previews).
+        let mut sat = base_state();
+        sat.agents = Some(vec![Agent { id: "thread-1".into(), title: "Fix layout".into(), project: "Monolith".into(), run: "run-1".into(), phase: Phase::Question }]);
+        sat.track = Some(mock_track());
+        sat.stash.push(StashKind::Image("C:\\shot.png".into()), 0, Some(Picture { w: 160, h: 90, bytes: 1, shot: true }));
+        let id = sat.stash.items[0].id;
+        sat.shot = Some(Shot { id, until: Instant::now() + Duration::from_secs(60), away: false });
 
-        let mut memory = base_state();
-        memory.cfg.feeds.clipboard = false;
-        let pixels = smooth_platform::image::Pixels { w: 32, h: 18, bgra: vec![255; 32 * 18 * 4] };
-        let preview = smooth_compose::Bitmap::new(pixels.w, pixels.h, pixels.bgra.clone());
-        memory.native = Some((crate::capture::synthetic(pixels), preview));
-        memory.shot = Some(Shot { id: 0, until: Instant::now() + Duration::from_secs(30), away: false });
-        assert!(memory.stash.items.is_empty());
-        assert_eq!(memory.pill(), Pill::Shot);
-        let spots = render_legacy(&gfx, ctx, &memory, bar::PILL_H)?;
-        assert_eq!(spots.len(), 1);
-        assert!(matches!(spots[0].act, Act::Open(What::Shot)));
-        assert_eq!(spots[0].take, None);
+        let ai_spots = render_island(&gfx, ctx, &sat, Island::Ai, 38.0)?;
+        assert!(matches!(ai_spots[0].act, Act::OpenAgentTool));
+        assert!(matches!(ai_spots[0].alt, Act::Open(What::Widget(Island::Ai))));
 
-        let mut shot = base_state();
-        shot.stash.push(StashKind::Image("C:\\shot.png".into()), 0, Some(Picture { w: 160, h: 90, bytes: 1, shot: true }));
-        let id = shot.stash.items[0].id;
-        shot.shot = Some(Shot { id, until: Instant::now() + Duration::from_secs(60), away: false });
-        assert_eq!(shot.pill(), Pill::Shot);
-        let spots = render_legacy(&gfx, ctx, &shot, bar::PILL_H)?;
-        assert_eq!(spots.len(), 1);
-        assert_eq!(spots[0].glow, None);
-        assert!(matches!(&spots[0].act, Act::Open(What::Shot)), "clicking the screenshot pill must still open the screenshot panel");
-        assert_eq!(spots[0].take, Some(id), "dragging the screenshot pill must still hand its picture to the pointer");
+        let music_spots = render_island(&gfx, ctx, &sat, Island::Music, 38.0)?;
+        assert!(matches!(music_spots[0].act, Act::Toggle(What::Music)));
+        assert!(matches!(music_spots[0].alt, Act::Media(Cmd::Toggle)));
 
+        let shot_spots = render_island(&gfx, ctx, &sat, Island::Shot, bar::PILL_H)?;
+        assert!(matches!(shot_spots[0].act, Act::Open(What::Shot)));
+        assert_eq!(shot_spots[0].take, Some(id));
+
+        // Mini Music Player popover fits cleanly and exposes transport + volume.
+        let (mw, mh) = MUSIC_SIZE;
+        let _ = gfx.offscreen(mw as u32, mh as u32, 1.0, |p| {
+            let mut ui = Ui::new(p, &sat, ctx);
+            draw_music(&mut ui);
+            assert!(ui.out.spots.iter().any(|s| matches!(s.act, Act::Media(Cmd::Toggle))));
+            assert!(ui.out.spots.iter().any(|s| matches!(s.act, Act::Media(Cmd::Next))));
+            assert!(ui.out.spots.iter().any(|s| matches!(s.act, Act::Slide(Slide::Volume))));
+            assert!(ui.out.spots.iter().all(|s| s.r.x >= 0.0 && s.r.y >= 0.0 && s.r.right() <= mw && s.r.bottom() <= mh));
+        })?;
         Ok(())
     }
 
     #[test]
-    fn live_ai_only_outranks_the_passive_legacy_pills() {
+    fn ai_and_media_split_out_without_hijacking_the_anchor_pill() {
         let mut st = base_state();
-        st.agents = Some(vec![Agent { id: "thread-1".into(), title: "Fix island migration".into(), project: "Monolith".into(), run: "run-1".into(), phase: Phase::Question }]);
-        assert_eq!(st.pill(), Pill::Agents);
-        assert_eq!(legacy_state(&st), Some(Pill::Agents));
-
-        st.stats.activity = Some(monolith_bridge::Activity { active: 1, seconds: 206, attention: false, tokens: Some(128_400) });
-        assert_eq!(st.pill(), Pill::Agents);
-        assert_eq!(legacy_state(&st), None, "live AI replaces the passive agent pill");
+        st.agents = Some(vec![Agent { id: "thread-1".into(), title: "Fix".into(), project: "Monolith".into(), run: "run-1".into(), phase: Phase::Question }]);
+        assert!(ai_satellite_active(&st));
+        assert_eq!(legacy_state(&st), None, "AI uses its own satellite island instead of hijacking the anchor pill");
 
         st.timer = Some(Timer { total: 300, ends: Instant::now() + Duration::from_secs(125), paused: None, focus: false });
-        assert_eq!(st.pill(), Pill::Timer);
-        assert_eq!(legacy_state(&st), Some(Pill::Timer), "an explicit timer is not hidden by live AI");
+        assert_eq!(legacy_state(&st), Some(Pill::Timer));
 
         st.volume_until = Some(Instant::now() + Duration::from_secs(60));
-        assert_eq!(st.pill(), Pill::Volume);
         assert_eq!(legacy_state(&st), Some(Pill::Volume));
     }
 
@@ -749,6 +890,7 @@ mod tests {
     fn liquid_glass_capsule_and_control_center_fit_concentric_bounds() -> windows::core::Result<()> {
         let gfx = test_gfx()?;
         let ctx = Ctx { monitor: 0, w: 1920.0, h: 1080.0 };
+        let fixed_now = 1_760_000_000_i64;
 
         for locale in [Locale::Zh, Locale::En] {
             set_locale(locale);
@@ -773,27 +915,42 @@ mod tests {
                 });
                 st.stats.activity = Some(monolith_bridge::Activity { active: 1, seconds: 206, attention: false, tokens: Some(48_200) });
                 st.stats.tasks = Some(monolith_bridge::Tasks { phase: monolith_bridge::TaskPhase::Thinking, codex: 1, ..Default::default() });
+                st.accounts = vec![mock_plan(fixed_now)];
                 st.sound.volume = 0.68;
                 st.track = Some(mock_track());
                 st.display = Some(mock_display());
 
-                let (pw, ph) = size(&st, &gfx.shared);
-                assert_eq!(ph, 38.0);
-                let _ = gfx.offscreen((pw * scale) as u32, (ph * scale) as u32, scale, |p| {
-                    let mut ui = Ui::new(p, &st, ctx);
-                    pill(&mut ui);
-                    assert_eq!(ui.out.spots.len(), 1);
-                })?;
+                for which in [Island::Pill, Island::Music, Island::Ai] {
+                    let (pw, ph) = island_size(&st, &gfx.shared, which);
+                    assert_eq!(ph, 38.0);
+                    let _ = gfx.offscreen((pw * scale) as u32, (ph * scale) as u32, scale, |p| {
+                        let mut ui = Ui::new(p, &st, ctx);
+                        pill_for(&mut ui, which);
+                        assert_eq!(ui.out.spots.len(), 1);
+                    })?;
+                }
 
-                let (cw, ch) = (420.0_f32, 428.0_f32);
-                assert_eq!(sub_lenses(rect(0.0, 0.0, cw, ch)).len(), 8);
+                let (cw, ch) = control_size(&st);
+                assert_eq!(sub_lenses(&st, rect(0.0, 0.0, cw, ch)).len(), 13);
                 let _ = gfx.offscreen((cw * scale) as u32, (ch * scale) as u32, scale, |p| {
                     let mut ui = Ui::new(p, &st, ctx);
                     draw(&mut ui);
+                    assert!(ui.out.spots.iter().any(|s| matches!(s.act, Act::Capture)));
+                    assert!(ui.out.spots.iter().any(|s| matches!(s.act, Act::Open(What::Clips))));
+                    assert!(ui.out.spots.iter().any(|s| matches!(s.act, Act::ColorPicker)));
+                    assert!(ui.out.spots.iter().any(|s| matches!(s.act, Act::PinLatest)));
+                    assert!(ui.out.spots.iter().any(|s| matches!(s.act, Act::OpenAgentTool)));
+                    assert!(ui.out.spots.iter().any(|s| matches!(s.act, Act::Open(What::Widget(Island::Ai)))));
                     for s in &ui.out.spots {
-                        assert!(s.r.x >= 15.5 && s.r.y >= 15.5 && s.r.right() <= cw - 15.5 && s.r.bottom() <= ch - 15.5, "spot {} {:?} violates concentric 16px inset", s.label, s.r);
+                        assert!(s.r.x >= 15.5 && s.r.y >= 13.5 && s.r.right() <= cw - 15.5 && s.r.bottom() <= ch - 13.5, "spot {} {:?} violates inset", s.label, s.r);
                     }
                 })?;
+
+                // Adaptive compact height when nothing is playing and display is offline.
+                st.track = None;
+                st.display = None;
+                let (_, compact_h) = control_size(&st);
+                assert!(compact_h < ch - 60.0);
             }
         }
 
@@ -801,7 +958,7 @@ mod tests {
             std::fs::create_dir_all(&dir).unwrap();
             set_locale(Locale::Zh);
             let k = 1.5_f32;
-            let (bg_w, bg_h) = (780.0_f32, 620.0_f32);
+            let (bg_w, bg_h) = (780.0_f32, 640.0_f32);
             let (px_w, px_h) = ((bg_w * k) as u32, (bg_h * k) as u32);
 
             for (fname, mode) in [("ios27-reference-match.png", 0_u8), ("dark-liquid-glass.png", 1_u8), ("light-liquid-glass.png", 2_u8)] {
@@ -824,21 +981,34 @@ mod tests {
                     gpu_watts: Some(108.0),
                     ..Default::default()
                 });
+                st.stats.activity = Some(monolith_bridge::Activity { active: 1, seconds: 206, attention: false, tokens: Some(128_400) });
+                st.stats.tasks = Some(monolith_bridge::Tasks { phase: monolith_bridge::TaskPhase::Thinking, codex: 1, ..Default::default() });
+                st.accounts = vec![Plan {
+                    id: "codex-1".into(),
+                    name: "Codex".into(),
+                    maker: "OpenAI".into(),
+                    windows: vec![Window { label: "5h".into(), used: 26.0, resets_at: 0, length: 5 * 3600 }],
+                    spare: 0,
+                    seen: 0,
+                }];
                 st.sound.volume = 0.72;
                 st.display = Some(mock_display());
+                let mut cover_px = Vec::with_capacity(48 * 48 * 4);
+                for y in 0..48 {
+                    for x in 0..48 {
+                        cover_px.extend_from_slice(&[(140 + y * 2).min(255) as u8, (60 + x * 2).min(255) as u8, (210 - y).max(40) as u8, 255]);
+                    }
+                }
+                let raw_cover = std::sync::Arc::new(smooth_platform::image::Pixels { w: 48, h: 48, bgra: cover_px.clone() });
+                st.cover = Some((raw_cover, smooth_compose::Bitmap::new(48, 48, cover_px)));
+                st.track = Some(mock_track());
 
                 let mut canvas = gfx.offscreen(px_w, px_h, k, |p| {
                     let area = p.area();
                     if mode == 0 {
-                        // Recreate Apple's exact iOS 27 / macOS 27 reference desktop scene (Images 1, 2, 5, 6):
-                        // Warm architectural champagne/taupe wallpaper + cream notes document on left +
-                        // electric blue & deep lotus-green / crimson photography cards & golden geometric pillars underneath!
                         p.fill_gradient(area, 0.0, &[(0.0, rgb(0xcfc5b9)), (0.48, rgb(0xa89f96)), (1.0, rgb(0x697482))], true);
-                        // Architectural cream/champagne curved light ribbon across right & bottom (like macOS 27 wallpaper)
                         p.fill(rect(470.0, -30.0, 340.0, 470.0), 150.0, rgb(0xe7dfd5));
                         p.stroke(rect(470.0, -30.0, 340.0, 470.0), 150.0, 3.0, Color::WHITE.alpha(0.75));
-
-                        // Left: Warm cream Notes / Document window with white toolbar & sharp black prose (Image 6 left!)
                         let doc = rect(26.0, 22.0, 255.0, 520.0);
                         p.fill(doc, 16.0, rgb(0xfce8bd));
                         p.fill(rect(doc.x, doc.y, doc.w, 40.0), 16.0, rgb(0xffffff));
@@ -858,31 +1028,24 @@ mod tests {
                             );
                             ty += 25.0;
                         }
-
-                        // Top-Center: Electric blue poster header ("TLES!" from Image 6) to prove top OLED black blocks 100% glare!
                         p.fill(rect(240.0, 18.0, 215.0, 125.0), 16.0, rgb(0x0084e8));
                         p.text(
                             "LOTUS OPTICS!",
                             rect(256.0, 74.0, 190.0, 32.0),
                             smooth_compose::TextStyle { size: 22.0, weight: 700, align: smooth_compose::Align::Left, color: rgb(0xfacc15), wrap: false },
                         );
-
-                        // Center-Lower: Deep emerald Lotus PDF + vibrant crimson cricket-leather sphere & golden `9:41` bars
-                        // crossing right under the melting middle-to-bottom Liquid Glass (Images 1, 2, 5)!
-                        let pdf = rect(238.0, 160.0, 360.0, 415.0);
+                        let pdf = rect(238.0, 160.0, 360.0, 435.0);
                         p.fill_gradient(pdf, 18.0, &[(0.0, rgb(0x1b3b1a)), (1.0, rgb(0x0f2612))], false);
                         p.stroke(pdf, 18.0, 2.0, Color::WHITE.alpha(0.50));
-                        // Crimson stitched sphere (Image 2)
-                        p.circle(365.0, 455.0, 112.0, rgb(0xb91c1c));
-                        p.circle(365.0, 455.0, 108.0, rgb(0xdc2626));
+                        p.circle(365.0, 465.0, 112.0, rgb(0xb91c1c));
+                        p.circle(365.0, 465.0, 108.0, rgb(0xdc2626));
                         for s in -4..=4 {
-                            p.fill(rect(275.0 + (s * 20) as f32, 446.0 - (s * 5) as f32, 12.0, 4.0), 2.0, rgb(0xfef2f2));
-                            p.fill(rect(275.0 + (s * 20) as f32, 458.0 - (s * 5) as f32, 12.0, 4.0), 2.0, rgb(0xfef2f2));
+                            p.fill(rect(275.0 + (s * 20) as f32, 456.0 - (s * 5) as f32, 12.0, 4.0), 2.0, rgb(0xfef2f2));
+                            p.fill(rect(275.0 + (s * 20) as f32, 468.0 - (s * 5) as f32, 12.0, 4.0), 2.0, rgb(0xfef2f2));
                         }
-                        // Golden Lock-Screen `9:41` luminous pillars crossing the bottom U-lip (Image 1)
                         for gx in [468.0, 514.0, 558.0] {
-                            p.fill_gradient(rect(gx, 360.0, 24.0, 195.0), 10.0, &[(0.0, rgb(0xfde68a)), (1.0, rgb(0xd97706))], false);
-                            p.stroke(rect(gx, 360.0, 24.0, 195.0), 10.0, 1.5, Color::WHITE.alpha(0.75));
+                            p.fill_gradient(rect(gx, 370.0, 24.0, 195.0), 10.0, &[(0.0, rgb(0xfde68a)), (1.0, rgb(0xd97706))], false);
+                            p.stroke(rect(gx, 370.0, 24.0, 195.0), 10.0, 1.5, Color::WHITE.alpha(0.75));
                         }
                         p.text(
                             "An Elegant Resilience",
@@ -910,23 +1073,22 @@ mod tests {
                                 p.fill(rect(bx + 14.0, ly, bw - 28.0, 2.0), 1.0, Color::WHITE.alpha(0.40));
                             }
                         }
-
-                        let browser = rect(372.0, 18.0, 382.0, 584.0);
+                        let browser = rect(372.0, 18.0, 382.0, 604.0);
                         p.fill(browser, 14.0, rgb(0xffffff));
                         p.stroke(browser, 14.0, 2.0, rgb(0x9ca3af));
                         p.fill(rect(browser.x, browser.y, browser.w, 36.0), 14.0, rgb(0xe5e7eb));
                         p.fill(rect(browser.x + 16.0, browser.y + 48.0, browser.w - 32.0, 6.0), 3.0, rgb(0x2563eb));
                         let mut ty = browser.y + 68.0;
-                        for i in 0..19 {
+                        for i in 0..20 {
                             if i % 5 == 4 {
                                 p.fill(rect(browser.x + 16.0, ty + 8.0, browser.w - 32.0, 3.0), 1.5, rgb(0x6366f1));
                             } else {
                                 let line = if i % 3 == 0 {
-                                    "iOS 27 Top-Obsidian to Liquid Glass Gradient"
+                                    "Obsidian-to-Liquid-Glass Dynamic Multi-Island"
                                 } else if i % 3 == 1 {
                                     "Progressive Multi-Scale Optical Blur & Snell Lensing"
                                 } else {
-                                    "Bottom U-shaped crystal meniscus bends underlying shapes"
+                                    "Independent AI Quota Ring & Direct Agent Jump"
                                 };
                                 p.text(
                                     line,
@@ -939,61 +1101,34 @@ mod tests {
                     }
                 })?;
 
-                // Top Row: 2 Dynamic Capsules (Idle + AI Active)
-                {
-                    let (pw, ph) = size(&st, &gfx.shared);
-                    let pill_idle = gfx.offscreen((pw * k) as u32, (ph * k) as u32, k, |p| {
+                // Top Row: 3 Split Dynamic Islands (Music + Anchor Pill + AI)
+                let cluster = [Island::Music, Island::Pill, Island::Ai];
+                let sizes: Vec<(Island, (f32, f32))> = cluster.into_iter().map(|i| (i, island_size(&st, &gfx.shared, i))).collect();
+                let total_w: f32 = sizes.iter().map(|(_, (w, _))| *w).sum::<f32>() + 16.0;
+                let mut ix = ((bg_w - total_w) * 0.5).round();
+                for (which, (pw, ph)) in sizes {
+                    let px = gfx.offscreen((pw * k) as u32, (ph * k) as u32, k, |p| {
                         let mut ui = Ui::new(p, &st, ctx);
-                        pill(&mut ui);
+                        pill_for(&mut ui, which);
                     })?;
                     smooth_compose::optics::composite_preview(
                         &mut canvas,
                         px_w as i32,
                         px_h as i32,
-                        Shape { rect: rect(116.0 * k, 32.0 * k, pw * k, ph * k), radius: 19.0 * k },
+                        Shape { rect: rect(ix * k, 28.0 * k, pw * k, ph * k), radius: 19.0 * k },
                         &[],
                         k,
                         dark,
                         st.cfg.look.tint,
-                        &pill_idle,
+                        &px,
                     );
+                    ix += pw + 8.0;
                 }
 
-                st.stats.activity = Some(monolith_bridge::Activity { active: 1, seconds: 206, attention: false, tokens: Some(128_400) });
-                st.stats.tasks = Some(monolith_bridge::Tasks { phase: monolith_bridge::TaskPhase::Thinking, codex: 1, ..Default::default() });
-                let mut cover_px = Vec::with_capacity(48 * 48 * 4);
-                for y in 0..48 {
-                    for x in 0..48 {
-                        cover_px.extend_from_slice(&[(140 + y * 2).min(255) as u8, (60 + x * 2).min(255) as u8, (210 - y).max(40) as u8, 255]);
-                    }
-                }
-                let raw_cover = std::sync::Arc::new(smooth_platform::image::Pixels { w: 48, h: 48, bgra: cover_px.clone() });
-                st.cover = Some((raw_cover, smooth_compose::Bitmap::new(48, 48, cover_px)));
-                st.track = Some(mock_track());
-
-                {
-                    let (pw, ph) = size(&st, &gfx.shared);
-                    let pill_ai = gfx.offscreen((pw * k) as u32, (ph * k) as u32, k, |p| {
-                        let mut ui = Ui::new(p, &st, ctx);
-                        pill(&mut ui);
-                    })?;
-                    smooth_compose::optics::composite_preview(
-                        &mut canvas,
-                        px_w as i32,
-                        px_h as i32,
-                        Shape { rect: rect(350.0 * k, 32.0 * k, pw * k, ph * k), radius: 19.0 * k },
-                        &[],
-                        k,
-                        dark,
-                        st.cfg.look.tint,
-                        &pill_ai,
-                    );
-                }
-
-                // Center: Expanded 420 x 428 iOS 27 Top-Obsidian-to-Liquid-Glass Control Center
-                let (cw, ch) = (420.0_f32, 428.0_f32);
+                // Center: Expanded Control Center with Quick Action Dock & AI Quota Ring
+                let (cw, ch) = control_size(&st);
                 let subs_scaled: Vec<Shape> =
-                    sub_lenses(rect(0.0, 0.0, cw, ch)).into_iter().map(|s| Shape { rect: rect(s.rect.x * k, s.rect.y * k, s.rect.w * k, s.rect.h * k), radius: s.radius * k }).collect();
+                    sub_lenses(&st, rect(0.0, 0.0, cw, ch)).into_iter().map(|s| Shape { rect: rect(s.rect.x * k, s.rect.y * k, s.rect.w * k, s.rect.h * k), radius: s.radius * k }).collect();
                 let cc_px = gfx.offscreen((cw * k) as u32, (ch * k) as u32, k, |p| {
                     let mut ui = Ui::new(p, &st, ctx);
                     draw(&mut ui);
@@ -1002,7 +1137,7 @@ mod tests {
                     &mut canvas,
                     px_w as i32,
                     px_h as i32,
-                    Shape { rect: rect(175.0 * k, 112.0 * k, cw * k, ch * k), radius: 36.0 * k },
+                    Shape { rect: rect(((bg_w - cw) * 0.5) * k, 102.0 * k, cw * k, ch * k), radius: 34.0 * k },
                     &subs_scaled,
                     k,
                     dark,

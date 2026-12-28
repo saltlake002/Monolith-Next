@@ -7,11 +7,15 @@ fn desktop_turns_are_independent_of_gemini_and_writer_locks() {
     turns.observe(50000, "interrupted", 49900, Some(49990), None);
     assert_eq!(turns.running, 0);
     assert_eq!(turns.last_result, Some(49990));
-    assert!(turns.failed);
+    assert_eq!(turns.outcome, TurnOutcome::Interrupted);
+    assert_eq!(
+        lane_state(false, turns.outcome, turns.last_result, 50000),
+        (AI_STATE_STANDBY, 10)
+    );
     let mut turns = CodexTurns::default();
     turns.observe(50000, "completed", 49800, Some(49980), None);
     assert_eq!(
-        lane_state(false, turns.failed, turns.last_result, 50000),
+        lane_state(false, turns.outcome, turns.last_result, 50000),
         (AI_STATE_READY, 20)
     );
     turns.observe(
@@ -23,10 +27,16 @@ fn desktop_turns_are_independent_of_gemini_and_writer_locks() {
     );
     turns.observe(50000, "inProgress", 49981, None, None);
     assert_eq!((turns.running, turns.started), (2, Some(49981)));
-    assert_eq!(lane_state(true, false, None, 50000).0, AI_STATE_WORKING);
-    assert_eq!(lane_state(false, true, Some(49999), 50000).0, AI_STATE_ATTN);
     assert_eq!(
-        lane_state(false, false, Some(49999), 50180).0,
+        lane_state(true, TurnOutcome::None, None, 50000).0,
+        AI_STATE_WORKING
+    );
+    assert_eq!(
+        lane_state(false, TurnOutcome::Failed, Some(49999), 50000).0,
+        AI_STATE_ATTN
+    );
+    assert_eq!(
+        lane_state(false, TurnOutcome::Completed, Some(49999), 50180).0,
         AI_STATE_STANDBY
     );
     let mut cached = Source::default();
@@ -240,7 +250,6 @@ fn gemini_running_is_not_hidden_by_stale_zombies_or_queued_followups() {
         &snap,
         &CodexTurns::default(),
         (AI_STATE_WORKING, AI_STATE_STANDBY),
-        false,
         false,
         &WebhookOverride::default(),
         true,
@@ -663,7 +672,7 @@ fn latest_results_survive_bad_dates_offsets_and_large_history() {
     let started = Instant::now();
     let snap = read_t3_db_snapshot(&tmp.0, now);
     eprintln!("10k synthetic T3 history snapshot: {:?}", started.elapsed());
-    assert!(snap.valid && snap.agy_last_failed);
+    assert!(snap.valid && snap.agy_last_outcome == TurnOutcome::Failed);
     assert_eq!(snap.agy_last_done_epoch, Some(now - 30));
     assert_eq!(snap.agy_live_model.as_deref(), Some("NEW-MODEL"));
     assert_eq!(snap.pending_req_epoch, Some(now - 40));
@@ -842,6 +851,72 @@ fn notices_expire_without_retriggering_and_ack_silences_them() {
         Some(Failed)
     );
     assert_eq!(n.update(t(36), 12, None, &hook, false), None);
+    assert_eq!(
+        n.update(t(37), 12, Some(Failed), &hook, false),
+        Some(Failed)
+    );
+    n.on_work_started();
+    assert_eq!(n.update(t(38), 12, None, &hook, false), None);
+}
+
+#[test]
+fn low_quota_and_interrupted_runs_stay_standby_without_false_attention() {
+    let home = TempHome::new("low_quota_standby");
+    // Use current timestamp for checkedAt so scan_quotas accepts it.
+    let now = today_epoch();
+    let (y, m, d) = civil_from_days(now / 86_400);
+    let checked = format!(
+        "{y:04}-{m:02}-{d:02}T{:02}:{:02}:{:02}Z",
+        (now % 86_400) / 3600,
+        (now % 3600) / 60,
+        now % 60
+    );
+    let reset_ep = now + 3600;
+    let (ry, rm, rd) = civil_from_days(reset_ep / 86_400);
+    let reset = format!(
+        "{ry:04}-{rm:02}-{rd:02}T{:02}:{:02}:{:02}Z",
+        (reset_ep % 86_400) / 3600,
+        (reset_ep % 3600) / 60,
+        reset_ep % 60
+    );
+    std::fs::write(
+        home.0.join(".t3/caches/codex.json"),
+        format!(
+            r#"{{"enabled":true,"driver":"codex","usageLimits":{{"checkedAt":"{checked}","windows":[{{"id":"primary","usedPercent":99,"windowDurationMins":300,"resetsAt":"{reset}"}}]}}}}"#
+        ),
+    )
+    .unwrap();
+    create_mock_t3_db(
+        &home.0,
+        "INSERT INTO orchestration_v2_projection_threads VALUES ('t1', NULL, NULL);
+         INSERT INTO orchestration_v2_projection_runs VALUES ('t1', 1, 'antigravity_lys', 'interrupted', datetime('now','-20 seconds'), datetime('now','-2 seconds'), '{}');",
+    );
+    let view = Mutex::new(crate::application::SharedState::default());
+    let ctrl = Mutex::new(SharedAiControl::default());
+    let stop = AtomicBool::new(false);
+    run_monitor(&home.0, &stop, &ctrl, &view, |batch| {
+        let (
+            0,
+            wire::Command::AiBeacon {
+                state,
+                active,
+                agy_state,
+                cdx_state,
+                headline,
+                ..
+            },
+        ) = &batch[0]
+        else {
+            panic!("missing beacon");
+        };
+        assert_eq!(
+            (*state, *active, *agy_state, *cdx_state),
+            (AI_STATE_STANDBY, 0, AI_STATE_STANDBY, AI_STATE_STANDBY)
+        );
+        assert_eq!(headline, "AI STANDBY");
+        assert_eq!(view.lock().unwrap().ai_phase, TaskPhase::Idle);
+        stop.store(true, Ordering::Release);
+    });
 }
 
 #[test]
