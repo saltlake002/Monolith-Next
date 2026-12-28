@@ -135,7 +135,7 @@ mod tests {
     #[test]
     fn spotlight_idle_exposes_search_field_and_monolith_quick_actions() -> windows::core::Result<()> {
         let gfx = crate::test_gfx()?;
-        let ctx = Ctx { apps: 0, monitor: 1, w: 1920., h: 1080. };
+        let ctx = Ctx { monitor: 1, w: 1920., h: 1080. };
         let look = smooth_platform::util::SystemLook { dark: true, transparency: true, animations: true, h24: true, locale: smooth_core::i18n::Locale::En, accent: None };
         let st = State::new(Default::default(), look);
         let (w, h) = size(&st, ctx);

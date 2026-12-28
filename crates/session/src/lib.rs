@@ -61,6 +61,10 @@ impl Side {
         }
     }
 
+    pub fn shows_pill(self) -> bool {
+        matches!(self, Self::Here | Self::Pill)
+    }
+
     pub fn waits_for_retreat(self, full: bool, game: bool, at_rest: bool) -> bool {
         self == Self::Gone && !full && !game && !at_rest
     }
@@ -93,11 +97,19 @@ pub struct Edge {
 pub struct Intent {
     pub reveal: bool,
     pub preview: bool,
+    /// Pointer is actively dwelling in the top-center preview zone before `preview` triggers.
+    pub dwelling: bool,
 }
 
 impl Edge {
+    pub const DWELL: Duration = Duration::from_millis(190);
+
     pub fn reset(&mut self) {
         self.entered = None;
+    }
+
+    pub fn is_dwelling(&self) -> bool {
+        self.entered.is_some()
     }
 
     /// Distances in logical pixels. A negative overhang means the pointer is inside the pill width.
@@ -105,10 +117,10 @@ impl Edge {
         let reveal = (0.0..=6.0).contains(&depth);
         if !reveal || depth > 5.0 || overhang > 12.0 {
             self.reset();
-            return Intent { reveal, preview: false };
+            return Intent { reveal, preview: false, dwelling: false };
         }
         let preview = match self.entered {
-            Some((id, start)) if id == monitor => now.duration_since(start) >= Duration::from_millis(190),
+            Some((id, start)) if id == monitor => now.duration_since(start) >= Self::DWELL,
             _ => {
                 self.entered = Some((monitor, now));
                 false
@@ -117,7 +129,7 @@ impl Edge {
         if preview {
             self.reset();
         }
-        Intent { reveal, preview }
+        Intent { reveal, preview, dwelling: !preview }
     }
 }
 
@@ -239,11 +251,16 @@ mod tests {
         let mut edge = Edge::default();
         let t = Instant::now();
         let at = |ms| t + Duration::from_millis(ms);
-        assert_eq!(edge.sample(t, 1, 6., 200.), Intent { reveal: true, preview: false });
-        assert!(!edge.sample(t, 1, 5., 12.).preview);
-        assert!(!edge.sample(at(189), 1, 0., -50.).preview);
-        assert!(edge.sample(at(190), 1, 5., 12.).preview);
+        assert_eq!(edge.sample(t, 1, 6., 200.), Intent { reveal: true, preview: false, dwelling: false });
+        assert!(!edge.is_dwelling());
+        assert_eq!(edge.sample(t, 1, 5., 12.), Intent { reveal: true, preview: false, dwelling: true });
+        assert!(edge.is_dwelling());
+        assert_eq!(edge.sample(at(189), 1, 0., -50.), Intent { reveal: true, preview: false, dwelling: true });
+        assert_eq!(edge.sample(at(190), 1, 5., 12.), Intent { reveal: true, preview: true, dwelling: false });
+        assert!(!edge.is_dwelling());
         assert_eq!(edge.sample(at(191), 1, 6.1, 0.), Intent::default());
+        assert!(Side::Here.shows_pill() && Side::Pill.shows_pill());
+        assert!(!Side::Panel.shows_pill() && !Side::Gone.shows_pill());
     }
 
     #[test]

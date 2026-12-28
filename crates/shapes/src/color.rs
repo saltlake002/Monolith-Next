@@ -203,6 +203,21 @@ impl Palette {
             }
         }
     }
+
+    /// Palette tuned for Top-Obsidian-to-Liquid-Glass surfaces (deep black crown melting into
+    /// clear refractive glass), keeping luminous contrast in both Dark and Light OS themes.
+    pub fn on_obsidian(self, strength: f32) -> Self {
+        let mut p = if self.dark { self } else { Self::new(true, readable(self.accent), strength) };
+        // Smoked contrast floor keeps white ink legible over bright windows in the clear lower glass zone.
+        p.card = rgb(0x0a0c10).alpha(0.32);
+        p.well = rgb(0x0a0c10).alpha(0.38);
+        p.track = Color::WHITE.alpha(0.16);
+        p.raised = Color::WHITE.alpha(0.22);
+        p.dim = Color::WHITE.alpha(0.74);
+        p.faint = Color::WHITE.alpha(0.52);
+        p.line = Color::WHITE.alpha(0.12);
+        p
+    }
 }
 
 #[cfg(test)]
@@ -241,6 +256,19 @@ mod tests {
                 assert!(p.text.contrast(p.solid) > 7.0);
                 assert!(p.on_accent.contrast(p.accent) > 3.0, "hue {h} dark {dark}: {}", p.on_accent.contrast(p.accent));
             }
+        }
+    }
+    #[test]
+    fn obsidian_palette_keeps_luminous_contrast_in_light_mode() {
+        let obsidian_top = rgb(0x020305);
+        for h in (0..360).step_by(30) {
+            let light = Palette::new(false, vivid(Color::from_hsl(h as f32, 0.8, 0.45)), 0.72);
+            let p = light.on_obsidian(0.72);
+            assert!(p.dark);
+            assert!(p.text.contrast(obsidian_top) > 15.0);
+            assert!(p.accent.contrast(rgb(0x131318)) >= 5.0);
+            assert!(p.card.luminance() < 0.05 && p.card.a >= 0.3);
+            assert!(p.well.luminance() < 0.05 && p.well.a >= 0.3);
         }
     }
 }

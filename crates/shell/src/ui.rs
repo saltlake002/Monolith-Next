@@ -122,8 +122,6 @@ pub struct Ui<'a, 'p> {
 /// What depends on the screen the view is on.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct Ctx {
-    /// How many app buttons fit in the bar.
-    pub apps: usize,
     pub monitor: isize,
     pub w: f32,
     pub h: f32,
@@ -136,8 +134,11 @@ pub enum Kind {
 }
 
 impl<'a, 'p> Ui<'a, 'p> {
-    pub fn new(p: &'a mut Painter<'p>, st: &'a State, _: Ctx) -> Self {
-        Ui { p, st, c: st.pal, out: Out::default() }
+    pub fn new(p: &'a mut Painter<'p>, st: &'a State, ctx: Ctx) -> Self {
+        Self::with_palette(p, st, st.pal, ctx)
+    }
+    pub fn with_palette(p: &'a mut Painter<'p>, st: &'a State, c: Palette, _: Ctx) -> Self {
+        Ui { p, st, c, out: Out::default() }
     }
     pub fn style(size: f32, weight: u16, color: Color, align: Align) -> TextStyle {
         TextStyle { size, weight, align, color, wrap: false }
@@ -229,7 +230,11 @@ impl<'a, 'p> Ui<'a, 'p> {
     }
     pub fn field(&mut self, r: Rect, f: Field, placeholder: &str, glyph: Option<char>, size: f32) {
         let on = self.st.field == Some(f);
-        self.p.fill(r, (r.h / 2.0).min(14.0), if on { self.c.raised } else { self.c.well });
+        let q = (r.h / 2.0).min(14.0);
+        self.p.fill(r, q, self.c.well);
+        if on {
+            self.p.fill(r, q, self.c.raised);
+        }
         let mut a = r.inset(14.0, 0.0);
         if let Some(gl) = glyph {
             self.p.icon(gl, a.cut_left(18.0), 15.0, self.c.dim);

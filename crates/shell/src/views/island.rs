@@ -249,6 +249,7 @@ pub fn pill(ui: &mut Ui) {
         if let Some((label, act)) = bar::legacy_whole(st, p) {
             let s = ui.spot(r, &label, r.h / 2.0, act);
             s.alt = Act::Open(What::Menu(Menu::Bar));
+            s.glow = None;
             // The wide bar's detail was empty for Island::Pill and its tip was only for
             // Island::Ai, so neither is lost here. A screenshot pill is dragged out, though:
             // the pickup belongs to the whole-pill spot that the pointer actually hits.
@@ -634,7 +635,7 @@ mod tests {
     #[test]
     fn legacy_pills_use_their_flow_size_and_paint_without_clipping() -> windows::core::Result<()> {
         let gfx = test_gfx()?;
-        let ctx = Ctx { apps: 0, monitor: 0, w: 1920.0, h: 1080.0 };
+        let ctx = Ctx { monitor: 0, w: 1920.0, h: 1080.0 };
 
         let mut volume = base_state();
         volume.sound.volume = 0.42;
@@ -642,6 +643,7 @@ mod tests {
         assert_eq!(volume.pill(), Pill::Volume);
         let spots = render_legacy(&gfx, ctx, &volume, bar::PILL_H)?;
         assert_eq!(spots.len(), 1);
+        assert_eq!(spots[0].glow, None);
         assert!(matches!(&spots[0].act, Act::Toggle(What::Control)));
         assert!(matches!(&spots[0].alt, Act::Open(What::Menu(Menu::Bar))));
 
@@ -655,6 +657,8 @@ mod tests {
         assert_eq!(spots.len(), 3);
         let pause = spots.iter().find(|s| matches!(&s.act, Act::TimerPause)).expect("timer pause action missing");
         let stop = spots.iter().find(|s| matches!(&s.act, Act::TimerStop)).expect("timer stop action missing");
+        assert_eq!(spots[0].glow, None, "transient pill body should rely on crystal sheen rather than a legacy hover box");
+        assert!(pause.glow.is_some() && stop.glow.is_some(), "inner timer buttons keep hover highlights");
         assert!(top_at(&spots, pause.r.cx(), pause.r.cy()).is_some_and(|s| matches!(&s.act, Act::TimerPause)), "the pause button must sit above the whole-pill spot");
         assert!(top_at(&spots, stop.r.cx(), stop.r.cy()).is_some_and(|s| matches!(&s.act, Act::TimerStop)), "the stop button must sit above the whole-pill spot");
         assert!(top_at(&spots, 4.0, 24.0).is_some_and(|s| matches!(&s.act, Act::Toggle(What::Control))), "the rest of the timer opens Control center");
@@ -703,6 +707,7 @@ mod tests {
         assert_eq!(shot.pill(), Pill::Shot);
         let spots = render_legacy(&gfx, ctx, &shot, bar::PILL_H)?;
         assert_eq!(spots.len(), 1);
+        assert_eq!(spots[0].glow, None);
         assert!(matches!(&spots[0].act, Act::Open(What::Shot)), "clicking the screenshot pill must still open the screenshot panel");
         assert_eq!(spots[0].take, Some(id), "dragging the screenshot pill must still hand its picture to the pointer");
 
@@ -732,7 +737,7 @@ mod tests {
     #[test]
     fn liquid_glass_capsule_and_control_center_fit_concentric_bounds() -> windows::core::Result<()> {
         let gfx = test_gfx()?;
-        let ctx = Ctx { apps: 0, monitor: 0, w: 1920.0, h: 1080.0 };
+        let ctx = Ctx { monitor: 0, w: 1920.0, h: 1080.0 };
 
         for locale in [Locale::Zh, Locale::En] {
             set_locale(locale);

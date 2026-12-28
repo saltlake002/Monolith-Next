@@ -13,8 +13,7 @@ pub const STRIP: f32 = bar::PILL_H + MARGIN * 2.0 - 4.0;
 
 /// The one island on a screen, in units of the interface. `grown` is its size while a panel has
 /// taken over the glass.
-pub fn islands(st: &State, sh: &Shared, ctx: &mut Ctx, grown: Option<(Island, (f32, f32))>) -> Vec<(Island, Rect)> {
-    ctx.apps = 0;
+pub fn islands(st: &State, sh: &Shared, ctx: Ctx, grown: Option<(Island, (f32, f32))>) -> Vec<(Island, Rect)> {
     let (w, h) = grown.map(|(_, size)| size).unwrap_or_else(|| island::size(st, sh));
     let w = w.min((ctx.w - MARGIN * 2.).max(1.));
     vec![(Island::Pill, rect((ctx.w - w) * 0.5, 9., w, h.min((ctx.h - 72.).max(1.))))]
@@ -44,7 +43,7 @@ mod tests {
     use smooth_compose::Gfx;
     fn screen(w: f32, h: f32) -> (Ctx, State) {
         let look = smooth_platform::util::SystemLook { dark: true, transparency: true, animations: true, h24: true, locale: smooth_core::i18n::Locale::En, accent: None };
-        (Ctx { apps: 0, monitor: 0, w, h }, State::new(Default::default(), look))
+        (Ctx { monitor: 0, w, h }, State::new(Default::default(), look))
     }
     fn shared() -> Shared {
         Gfx::fonts().unwrap()
@@ -52,9 +51,9 @@ mod tests {
     #[test]
     fn compact_desktop_is_centred_at_the_top_and_grows_from_there() {
         let sh = shared();
-        let (mut ctx, st) = screen(1920., 1080.);
+        let (ctx, st) = screen(1920., 1080.);
         for grown in [None, Some((Island::Pill, (420., 428.)))] {
-            let v = islands(&st, &sh, &mut ctx, grown);
+            let v = islands(&st, &sh, ctx, grown);
             assert_eq!(v.len(), 1);
             let (kind, r) = v[0];
             assert_eq!(kind, Island::Pill);

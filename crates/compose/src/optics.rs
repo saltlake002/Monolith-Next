@@ -11,6 +11,7 @@ use std::{
     },
 };
 mod gpu;
+pub mod ripple;
 mod worker;
 use windows::core::*;
 use windows::Win32::Graphics::Gdi::*;
@@ -247,13 +248,14 @@ fn lens_rows(frame: FullFrame, radius: f32, sub_lenses: &[Shape], k: f32, start:
     let r = radius.min(hw).min(hh).max(2.0);
     let small_capsule = frame.h as f32 <= 64.0 * k;
 
-    // 1. Precision-machined thin optical crystal sheet height field Z(x, y):
-    // Gentle, natural ~5..9px meniscus refraction at edges & corners (never a thick rubbery fish-eye bumper!).
+    // 1. Precision-machined optical crystal height field Z(x, y):
+    // Clean, decisive curved meniscus bevel around outer edges & corners for genuine Snell lensing & prism dispersion,
+    // while keeping the flat interior sleek and undistorted behind UI typography.
     let gw = w + 2;
     let gh = (end + 5).min(h + 2) - origin;
     let mut z_map = vec![0.0_f32; gw * gh];
-    let meniscus_w = if small_capsule { (11.0 * k).min(r * 0.85) } else { (18.0 * k).min(r * 0.78) };
-    let outer_height = if small_capsule { 8.5 * k } else { 10.5 * k };
+    let meniscus_w = if small_capsule { (12.5 * k).min(r * 0.88) } else { (22.0 * k).min(r * 0.82) };
+    let outer_height = if small_capsule { 11.5 * k } else { 15.0 * k };
     let dome_height = if small_capsule { 1.8 * k } else { 3.2 * k };
     let inv_mw = 1.0 / meniscus_w.max(1.0);
     let inv_dome_fade = 1.0 / (3.5 * k.max(1.0));
@@ -317,7 +319,7 @@ fn lens_rows(frame: FullFrame, radius: f32, sub_lenses: &[Shape], k: f32, start:
     let pad_f = frame.pad as f32;
     let eta = 1.0_f32 / 1.48_f32;
     let eta2 = eta * eta;
-    let base_depth = if small_capsule { 11.5 * k } else { 13.5 * k };
+    let base_depth = if small_capsule { 14.0 * k } else { 17.5 * k };
     let inv_h = 1.0 / (h.saturating_sub(1).max(1) as f32);
     for (y, row) in (start..end).zip(taps.chunks_exact_mut(w)) {
         let fy = y as f32 + 0.5;
@@ -374,31 +376,34 @@ fn lens_rows(frame: FullFrame, radius: f32, sub_lenses: &[Shape], k: f32, start:
             let bx = (fx + dx + pad_f).clamp(2.0, max_bx);
             let by = (fy + dy + pad_f).clamp(2.0, max_by);
 
-            // Subtle subpixel Abbe chromatic dispersion along the translucent lower meniscus:
+            // Real physical Cauchy/Abbe chromatic dispersion along the curved outer meniscus bevel:
+            // follows the actual Snell refraction vector (dx, dy) so blue refracts more than red,
+            // tapering cleanly to zero in the flat interior so UI typography stays razor-sharp.
             let slope = (1.0 - nz).clamp(0.0, 1.0).sqrt();
-            let rim_taper = smooth(d_outer / (1.8 * k.max(0.5)));
-            let lower_glass_vis = smooth((vy - 0.18) / 0.65);
-            let disp_px = (slope * 0.95 * k * rim_taper * lower_glass_vis).clamp(0.0, 1.35 * k);
-            let grad_len = nx.hypot(ny).max(1e-4);
-            let cx16 = ((nx / grad_len) * disp_px * 16.0).round().clamp(-32.0, 32.0) as i8;
-            let cy16 = ((ny / grad_len) * disp_px * 16.0).round().clamp(-32.0, 32.0) as i8;
+            let rim_taper = smooth(d_outer / (0.85 * k.max(0.5)));
+            let meniscus_band = 1.0 - smooth((z_dip - if small_capsule { 11.0 } else { 20.0 }) / 6.5);
+            let disp_gain = if small_capsule { 0.44 } else { 0.38 };
+            let disp_scale = disp_gain * rim_taper * meniscus_band * smooth((slope - 0.08) / 0.24);
+            let cx16 = (dx * disp_scale * 16.0).round().clamp(-124.0, 124.0) as i8;
+            let cy16 = (dy * disp_scale * 16.0).round().clamp(-124.0, 124.0) as i8;
 
             // --- iOS 27 TOP-TO-BOTTOM OBSIDIAN-TO-LIQUID-GLASS TRANSMISSION CURVE ---
             // Calibrated directly to Apple's iOS 27 / macOS 27 Siri AI floating sheets & Dynamic Island capsules:
             // - Top zone is deep, authoritative OLED black (#020305, ~98% opacity).
             // - Along curved left/right glass edges (`edge_lift`), translucent light creeps slightly higher
-            //   forming Apple's signature organic curved obsidian tongue (measured directly on Image 1 & Image 6!).
+            //   forming Apple's signature organic curved obsidian tongue & exposing real prism rim dispersion.
             // - Melts smoothly downward into ~94% crystal-clear refractive Liquid Glass at the bottom lip!
             let horiz_norm = (px.abs() / hw.max(1.0)).clamp(0.0, 1.0);
-            let meniscus_proximity = 1.0 - smooth(z_dip / (if small_capsule { 11.0 } else { 22.0 }));
+            let meniscus_proximity = 1.0 - smooth(z_dip / (if small_capsule { 11.5 } else { 22.0 }));
             let edge_lift =
-                if small_capsule { 0.08 * horiz_norm * horiz_norm + 0.08 * meniscus_proximity } else { (0.09 * horiz_norm * horiz_norm + 0.11 * meniscus_proximity) * smooth((vy - 0.10) / 0.35) };
+                if small_capsule { 0.10 * horiz_norm * horiz_norm + 0.28 * meniscus_proximity } else { (0.10 * horiz_norm * horiz_norm + 0.24 * meniscus_proximity) * smooth((vy - 0.06) / 0.28) };
             let vy_eff = (vy + edge_lift).clamp(0.0, 1.0);
+            let lower_glass_vis = smooth((vy - 0.14) / 0.62);
 
             let obs_alpha = if small_capsule {
-                // Compact top capsule (38 DIP): sleek obsidian crown at top bezel melting into clear refractive liquid belly & bottom U-lip!
-                let u = ((vy_eff - 0.12) / 0.88).clamp(0.0, 1.0);
-                0.10 + 0.86 * (1.0 - u).powf(1.65)
+                // Compact top capsule (38 DIP): sleek obsidian crown at top bezel melting into clear refractive liquid belly & dispersive bevels.
+                let u = ((vy_eff - 0.10) / 0.90).clamp(0.0, 1.0);
+                0.06 + 0.90 * (1.0 - u).powf(1.68)
             } else {
                 // Expanded Control Center (428 DIP): pure black top ~14%, rich progressive melt through middle,
                 // crystal-clear semi-transparent Liquid Glass across the lower third & bottom lip!
@@ -411,17 +416,18 @@ fn lens_rows(frame: FullFrame, radius: f32, sub_lenses: &[Shape], k: f32, start:
             };
             let obsidian = (obs_alpha.clamp(0.0, 0.99) * 255.0).round() as u8;
 
-            // --- PROGRESSIVE VERTICAL OPTICAL DIFFUSION (`deep` -> `mid` -> `crisp`) ---
-            // Continuous top-to-bottom optical clearing with NO abrupt 16px border shelf!
+            // --- PROGRESSIVE VERTICAL OPTICAL DIFFUSION (`raw` crystal rim -> `mid` frosted gel -> `deep` bloom) ---
+            // Keep the steep curved outer meniscus bevel 100% unblurred crystal optics so Cauchy RGB fringes stay razor-sharp,
+            // while inner UI cards sit on creamy `mid..deep` frosted cushions for effortless typography contrast.
             let blur_f = if small_capsule {
-                let vertical_clear = 1.0 - 0.72 * smooth((vy_eff - 0.18) / 0.82);
-                let rim_clear = 0.35 + 0.65 * smooth((z_dip - 0.8) / 6.5);
-                (0.16 + 0.52 * vertical_clear) * rim_clear
+                let vertical_clear = 1.0 - 0.72 * smooth((vy_eff - 0.16) / 0.80);
+                let rim_clear = smooth((z_dip - 4.0) / 8.5);
+                (0.14 + 0.58 * vertical_clear) * rim_clear
             } else {
-                let vertical_blur = 1.0 - 0.72 * smooth((vy_eff - 0.38) / 0.62);
-                let lip_clear = 0.55 + 0.45 * smooth((z_dip - 0.6) / 5.5);
-                let sheet_blur = vertical_blur * (1.0 - (1.0 - lip_clear) * smooth((vy_eff - 0.45) / 0.50));
-                let pill_cushion = if sub_inward > 0.0 { 0.46 * smooth(sub_inward / (4.0 * k.max(1.0))) } else { 0.0 };
+                let vertical_blur = 1.0 - 0.72 * smooth((vy_eff - 0.36) / 0.64);
+                let rim_clear = smooth((z_dip - 5.5) / 11.5);
+                let sheet_blur = vertical_blur * rim_clear;
+                let pill_cushion = if sub_inward > 0.0 { 0.54 * smooth(sub_inward / (4.0 * k.max(1.0))) } else { 0.0 };
                 sheet_blur.max(pill_cushion)
             };
             let blur_mix = (blur_f.clamp(0.0, 1.0) * 255.0).round() as u8;
@@ -678,7 +684,24 @@ fn sample_subpixel_ch(buf: &[u8], stride: i32, max_x: i32, max_y: i32, x16: i32,
 #[inline]
 #[allow(clippy::too_many_arguments)]
 fn sample_rgb_dispersed(buf: &[u8], stride: i32, max_x: i32, max_y: i32, gx: i32, gy: i32, cx: i32, cy: i32) -> (f32, f32, f32) {
-    (sample_subpixel_ch(buf, stride, max_x, max_y, gx + cx, gy + cy, 0), sample_subpixel_ch(buf, stride, max_x, max_y, gx, gy, 1), sample_subpixel_ch(buf, stride, max_x, max_y, gx - cx, gy - cy, 2))
+    if cx == 0 && cy == 0 {
+        return (sample_subpixel_ch(buf, stride, max_x, max_y, gx, gy, 0), sample_subpixel_ch(buf, stride, max_x, max_y, gx, gy, 1), sample_subpixel_ch(buf, stride, max_x, max_y, gx, gy, 2));
+    }
+    let hx = cx / 2;
+    let hy = cy / 2;
+    // Continuous 5-band Cauchy spectral dispersion (weights per channel sum to exactly 1.0):
+    // Overlapping bands (-c, -h, 0, +h, +c) yield silky prism fringes without triple-image text gaps,
+    // and add zero tint to uniform backgrounds.
+    let b = sample_subpixel_ch(buf, stride, max_x, max_y, gx, gy, 0) * 0.08
+        + sample_subpixel_ch(buf, stride, max_x, max_y, gx + hx, gy + hy, 0) * 0.34
+        + sample_subpixel_ch(buf, stride, max_x, max_y, gx + cx, gy + cy, 0) * 0.58;
+    let g = sample_subpixel_ch(buf, stride, max_x, max_y, gx - hx, gy - hy, 1) * 0.20
+        + sample_subpixel_ch(buf, stride, max_x, max_y, gx, gy, 1) * 0.60
+        + sample_subpixel_ch(buf, stride, max_x, max_y, gx + hx, gy + hy, 1) * 0.20;
+    let r = sample_subpixel_ch(buf, stride, max_x, max_y, gx - cx, gy - cy, 2) * 0.58
+        + sample_subpixel_ch(buf, stride, max_x, max_y, gx - hx, gy - hy, 2) * 0.34
+        + sample_subpixel_ch(buf, stride, max_x, max_y, gx, gy, 2) * 0.08;
+    (b, g, r)
 }
 
 #[inline]
@@ -752,12 +775,11 @@ fn eval_lens_pixels(taps: &[LensTap], crisp: &[u8], mid: &[u8], deep: &[u8], str
 }
 
 #[inline]
-fn blur_radii(h: i32, k: f32) -> (usize, usize, usize) {
+fn blur_radii(h: i32, k: f32) -> (usize, usize) {
     let small = h as f32 <= 64.0 * k;
-    let crisp = (2.0 * k).round().clamp(1.0, 5.0) as usize;
     let mid = ((if small { 3.4 } else { 5.4 }) * k).round().clamp(2.0, 12.0) as usize;
     let deep = ((if small { 6.8 } else { 14.0 }) * k).round().clamp(4.0, 28.0) as usize;
-    (crisp, mid, deep)
+    (mid, deep)
 }
 
 #[derive(Clone)]
@@ -777,13 +799,13 @@ impl Recipe {
 
     fn bytes(&self, enabled: bool) -> usize {
         if self.use_gpu(enabled) {
-            // DIB + comparison copy + upload + scratch pair + three levels,
+            // DIB + comparison copy + upload + scratch pair + two blurred levels,
             // plus tap texture, output and double buffered composition surface.
-            return self.frame.len() * 10 + (self.frame.w * self.frame.h) as usize * 28;
+            return self.frame.len() * 9 + (self.frame.w * self.frame.h) as usize * 28;
         }
-        // DIB, previous raw sample, three blur levels, two u16 work buffers,
+        // DIB, previous raw sample, two blur levels, two u16 work buffers,
         // lens map and two output buffers (including a frame held by the UI).
-        self.frame.len() * 9 + self.frame.stride() as usize * 16 + (self.frame.w * self.frame.h) as usize * (size_of::<LensTap>() + 8)
+        self.frame.len() * 8 + self.frame.stride() as usize * 16 + (self.frame.w * self.frame.h) as usize * (size_of::<LensTap>() + 8)
     }
 }
 
@@ -791,14 +813,13 @@ struct Lens {
     frame: FullFrame,
     taps: Vec<LensTap>,
     raw_prev: Vec<u8>,
-    crisp: Vec<u8>,
     mid: Vec<u8>,
     deep: Vec<u8>,
     sums: Vec<u32>,
     work_a: Vec<u16>,
     work_b: Vec<u16>,
     pixels: Arc<Vec<u8>>,
-    radii: (usize, usize, usize),
+    radii: (usize, usize),
     tone: Tone,
     revision: Option<u64>,
 }
@@ -811,7 +832,6 @@ impl Lens {
             frame,
             taps: build_lens_taps(frame, recipe.radius, &recipe.subs, recipe.scale, recipe.tone.dark),
             raw_prev: vec![0; len],
-            crisp: vec![0; len],
             mid: vec![0; len],
             deep: vec![0; len],
             sums: vec![0; frame.stride() as usize * 4],
@@ -832,11 +852,10 @@ impl Lens {
         self.revision = Some(revision);
         self.raw_prev.copy_from_slice(raw);
         let (sw, sh) = (self.frame.stride() as usize, self.frame.height() as usize);
-        let (r_crisp, r_mid, r_deep) = self.radii;
-        blur_rgb_gaussian(raw, sw, sh, r_crisp, 2, &mut self.crisp, &mut self.work_a, &mut self.work_b, &mut self.sums);
+        let (r_mid, r_deep) = self.radii;
         blur_rgb_gaussian(raw, sw, sh, r_mid, 3, &mut self.mid, &mut self.work_a, &mut self.work_b, &mut self.sums);
         blur_rgb_gaussian(&self.mid, sw, sh, r_deep, 2, &mut self.deep, &mut self.work_a, &mut self.work_b, &mut self.sums);
-        let changed = eval_lens_pixels(&self.taps, &self.crisp, &self.mid, &self.deep, self.frame.stride(), self.frame.height(), self.tone, Arc::make_mut(&mut self.pixels).as_mut_slice());
+        let changed = eval_lens_pixels(&self.taps, raw, &self.mid, &self.deep, self.frame.stride(), self.frame.height(), self.tone, Arc::make_mut(&mut self.pixels).as_mut_slice());
         (changed || fresh).then(|| self.pixels.clone())
     }
 }

@@ -242,6 +242,7 @@ impl App {
             return;
         }
         self.close(true);
+        self.reset_edge(false);
         self.cancel(crate::app::Tick::Tip);
         self.hover = None;
         self.pointer = None;

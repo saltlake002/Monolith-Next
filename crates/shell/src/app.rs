@@ -54,7 +54,6 @@ pub enum Tick {
     Land,
     /// What is being dragged hangs straight again.
     Level,
-    Reveal,
     IslandEdge,
     /// The island has finished folding back; let it leave if it should hide.
     IslandRest,
@@ -415,12 +414,11 @@ impl App {
             self.dirty |= topic::VIEW;
         }
         if available && !self.capture.editing() {
-            let cadence = if self.panel().is_some() || self.shown.menu.is_some() { 33 } else { 65 };
+            let cadence = if self.panel().is_some() || self.shown.menu.is_some() || self.edge.is_dwelling() { 33 } else { 65 };
             self.after(Tick::IslandEdge, cadence);
         } else {
-            self.edge.reset();
+            self.reset_edge(false);
             self.cancel(Tick::IslandEdge);
-            self.cancel(Tick::Reveal);
         }
     }
 
@@ -485,7 +483,7 @@ impl App {
 
     /// Start and stop whatever costs something, depending on what is on show.
     fn demand(&mut self) {
-        let bar = self.visible && !self.game && self.screens.iter().any(|s| s.side == Side::Here);
+        let bar = self.visible && !self.game && self.screens.iter().any(|s| s.side.shows_pill());
         let widget = match self.shown.panel.as_ref().map(|p| &p.what) {
             Some(What::Widget(i)) => Some(*i),
             _ => None,
@@ -580,7 +578,7 @@ impl App {
                 }
             }
             Tick::Stats => {
-                let bar = self.visible && !self.game && self.screens.iter().any(|s| s.side == Side::Here);
+                let bar = self.visible && !self.game && self.screens.iter().any(|s| s.side.shows_pill());
                 let widget = match self.shown.panel.as_ref().map(|p| &p.what) {
                     Some(What::Widget(i)) => Some(*i),
                     _ => None,
@@ -645,13 +643,6 @@ impl App {
             }
             Tick::IslandEdge => self.island_edge(),
             Tick::IslandRest => self.aside(),
-            Tick::Reveal if self.capture.editing() => {}
-            Tick::Reveal => {
-                if let Some(s) = self.screens.iter().find(|s| s.side != Side::Here && self.desktop().available(s.m.id) && self.at_edge(s)) {
-                    self.revealed = Some(s.m.id);
-                    self.look_around();
-                }
-            }
             Tick::Apps => {
                 self.apps_at = None;
                 self.refresh_apps();
@@ -1267,7 +1258,7 @@ impl App {
             self.close(false);
         }
         if self.covered != covered {
-            self.edge.reset();
+            self.reset_edge(false);
         }
         self.covered = covered;
         self.aside();
@@ -1293,8 +1284,6 @@ impl App {
             let panel = self.shown.panel.as_ref().filter(|p| p.monitor == id).map(|p| in_the_middle(&p.what));
             let taking = self.taking.as_ref().is_some_and(|t| s.touches(t.size, t.at));
             let menu = self.shown.menu.as_ref().is_some_and(|p| p.monitor == id);
-            // A screenshot preview can float above the pill while the other islands stay hidden.
-            let shot = panel.is_some() && self.panel() == Some(&What::Shot);
             // Nor does the pill, while it is pointed at.
             let pointed = s.side == Side::Pill && matches!(self.hover, Some((w, Slot::Bar(Island::Pill), _)) if w == s.input);
             let side = if full {
@@ -1303,9 +1292,9 @@ impl App {
                 Side::of(Scene {
                     away,
                     revealed: self.revealed == Some(id),
-                    used: panel == Some(false) && !shot || panel.is_none() && menu,
+                    used: panel == Some(false) || panel.is_none() && menu,
                     middle: panel == Some(true) || taking || self.shown.picker.as_ref().is_some_and(|p| p.monitor == id),
-                    news: pointed || shot || self.news(full),
+                    news: pointed || self.news(full),
                 })
             };
             if s.side != side {
@@ -1356,27 +1345,38 @@ impl App {
         let (x, y) = self.pointer();
         (util::monitor_at(x, y) == s.m.id).then(|| s.point(x - s.m.x, 0).0)
     }
+    pub(crate) fn reset_edge(&mut self, gentle: bool) {
+        self.edge.reset();
+        for s in &mut self.screens {
+            s.edge_dwell_end(self.motion, gentle);
+        }
+    }
     // Observe the pointer instead of covering the title bar with an input window.
-    // Crossing the top calls back a hidden pill. A deliberate dwell over its centre
-    // previews the controls without activating Monolith or taking keyboard focus.
+    // Crossing the top calls back a hidden pill with a one-shot liquid shimmer. A deliberate
+    // dwell over its centre gathers a subtle edge cue and previews controls without taking focus.
     fn island_edge(&mut self) {
         if self.capture.editing() {
+            self.reset_edge(false);
             return;
         }
         use windows::Win32::UI::Input::KeyboardAndMouse::VK_LBUTTON;
         if !self.desktop().active || !matches!(self.grab, crate::input::Grab::None) || self.shown.menu.is_some() || win::held(VK_LBUTTON) {
-            self.edge.reset();
+            self.reset_edge(false);
             return;
         }
         let (x, y) = self.pointer();
         let monitor = util::monitor_at(x, y);
-        let screen = self.screens.iter().find(|s| s.m.id == monitor && !self.covered.contains(&monitor));
-        let target = screen.and_then(|s| Some((s.m.id, s.side, s.point(x - s.m.x, y - s.m.y), s.island(Island::Pill)?)));
+        let target = self
+            .screens
+            .iter()
+            .enumerate()
+            .find(|(_, s)| s.m.id == monitor && !self.covered.contains(&monitor))
+            .and_then(|(idx, s)| Some((idx, s.m.id, s.side, s.point(x - s.m.x, y - s.m.y), s.island(Island::Pill)?)));
         if self.panel().is_some() {
-            self.edge.reset();
+            self.reset_edge(true);
             if self.soft && self.panel() == Some(&What::Control) {
                 let near =
-                    target.is_some_and(|(id, _, (x, y), r)| self.shown.panel.as_ref().is_some_and(|p| p.monitor == id) && x >= r.x - 6. && x <= r.right() + 6. && y >= 0. && y <= r.bottom() + 8.);
+                    target.is_some_and(|(_, id, _, (x, y), r)| self.shown.panel.as_ref().is_some_and(|p| p.monitor == id) && x >= r.x - 6. && x <= r.right() + 6. && y >= 0. && y <= r.bottom() + 8.);
                 if near {
                     self.cancel(Tick::Unhover);
                 } else {
@@ -1385,17 +1385,41 @@ impl App {
             }
             return;
         }
-        let Some((id, side, (x, y), r)) = target else {
-            self.edge.reset();
+        let Some((idx, id, side, (x, y), r)) = target else {
+            self.reset_edge(true);
             return;
         };
         let intent = self.edge.sample(Instant::now(), id, y, (x - r.cx()).abs() - r.w / 2.);
+        let was_hidden = !side.shows_pill();
         if intent.reveal && side != Side::Here {
             self.revealed = Some(id);
             self.look_around();
         }
-        if intent.preview && self.desktop().available(id) {
+        if intent.dwelling {
+            for (i, s) in self.screens.iter_mut().enumerate() {
+                if i != idx {
+                    s.edge_dwell_end(self.motion, true);
+                }
+            }
+            if !self.screens[idx].edge_dwelling() {
+                self.screens[idx].edge_dwell(self.motion, r.cx(), r.w, Edge::DWELL);
+            }
+        } else if intent.preview && self.desktop().available(id) {
+            for (i, s) in self.screens.iter_mut().enumerate() {
+                if i == idx {
+                    s.edge_dwell_release(self.motion);
+                } else {
+                    s.edge_dwell_end(self.motion, true);
+                }
+            }
             self.open_soft(What::Control, id, r);
+        } else {
+            for s in &mut self.screens {
+                s.edge_dwell_end(self.motion, true);
+            }
+            if intent.reveal && was_hidden && self.screens[idx].side.shows_pill() {
+                self.screens[idx].edge_wake(self.motion, x);
+            }
         }
     }
     pub fn at_edge(&self, s: &Overlay) -> bool {
@@ -1440,6 +1464,7 @@ impl App {
     /// Open a panel. `from`: what it belongs to; found out when not given.
     pub fn open(&mut self, what: What, monitor: Option<isize>, from: Option<Rect>) {
         self.wake_from_game();
+        self.reset_edge(true);
         self.close_menu();
         self.cancel(Tick::Unhover);
         // A screen that has just lost its bar cannot show anything.
@@ -1555,6 +1580,7 @@ impl App {
     }
     pub fn open_menu(&mut self, what: What, monitor: isize, x: f32, y: f32) {
         self.wake_from_game();
+        self.reset_edge(true);
         self.shown.tip = None;
         self.cancel(Tick::Tip);
         self.focus = None;

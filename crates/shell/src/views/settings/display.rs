@@ -389,7 +389,7 @@ mod tests {
     }
 
     fn measure_and_paint(gfx: &smooth_compose::Gfx, st: &State, scale: f32) -> windows::core::Result<Measured> {
-        let ctx = Ctx { apps: 8, monitor: 1, w: 1920., h: 1080. };
+        let ctx = Ctx { monitor: 1, w: 1920., h: 1080. };
         let mut body_meta = (Rect::default(), 0.);
         gfx.offscreen((W * scale).ceil() as u32, (H * scale).ceil() as u32, scale, |p| {
             let mut ui = Ui::new(p, st, ctx);
@@ -582,7 +582,7 @@ mod tests {
 
     fn export_display_previews(dir: &std::path::Path, gfx: &smooth_compose::Gfx) -> windows::core::Result<()> {
         std::fs::create_dir_all(dir).expect("create display preview directory");
-        let ctx = Ctx { apps: 8, monitor: 1, w: 1920., h: 1080. };
+        let ctx = Ctx { monitor: 1, w: 1920., h: 1080. };
         let base_display = DisplayState {
             gallery: Some(0b10_0000_0101),
             connected: true,

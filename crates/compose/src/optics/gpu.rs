@@ -159,9 +159,9 @@ pub(super) struct Gpu {
     raw: Texture,
     map: Texture,
     work: [Texture; 2],
-    levels: [Texture; 3],
+    levels: [Texture; 2],
     output: Texture,
-    radii: [usize; 3],
+    radii: [usize; 2],
     tone: Tone,
     chain: Option<(u64, IDXGISwapChain1)>,
     previous: Vec<u8>,
@@ -179,7 +179,7 @@ impl Gpu {
         let scratch = || Texture::new(dev, sw, sh, DXGI_FORMAT_R16G16B16A16_UINT, true);
         let level = || Texture::new(dev, sw, sh, DXGI_FORMAT_R8G8B8A8_UINT, true);
         let work = [scratch()?, scratch()?];
-        let levels = [level()?, level()?, level()?];
+        let levels = [level()?, level()?];
         let output = Texture::new(dev, width, height, DXGI_FORMAT_R8G8B8A8_UINT, true)?;
         // A stable wire layout, independent of Rust struct padding. Signed dispersion is biased by 128.
         let packed: Vec<[u32; 4]> = build_lens_taps(recipe.frame, recipe.radius, &recipe.subs, recipe.scale, recipe.tone.dark)
@@ -197,8 +197,8 @@ impl Gpu {
         unsafe {
             device.ctx.UpdateSubresource(&map.texture, 0, None, packed.as_ptr().cast(), width * 16, 0);
         }
-        let (a, b, c) = blur_radii(h, recipe.scale);
-        Ok(Self { device, raw, map, work, levels, output, radii: [a, b, c], tone: recipe.tone, chain: None, previous: Vec::new() })
+        let (mid, deep) = blur_radii(h, recipe.scale);
+        Ok(Self { device, raw, map, work, levels, output, radii: [mid, deep], tone: recipe.tone, chain: None, previous: Vec::new() })
     }
 
     fn compute(&self, raw: &[u8]) -> Result<()> {
@@ -209,8 +209,8 @@ impl Gpu {
         unsafe {
             d.ctx.UpdateSubresource(&self.raw.texture, 0, None, raw.as_ptr().cast(), self.raw.w * 4, 0);
         }
-        for (level, count) in [4, 6, 4].into_iter().enumerate() {
-            let mut src = if level == 2 { &self.levels[1] } else { &self.raw };
+        for (level, count) in [6, 4].into_iter().enumerate() {
+            let mut src = if level == 1 { &self.levels[0] } else { &self.raw };
             for pass in 0..count {
                 let last = pass + 1 == count;
                 let dst = if last { &self.levels[level] } else { &self.work[pass % 2] };
@@ -223,7 +223,7 @@ impl Gpu {
         let t = self.tone;
         let mut params = [0u32; 12];
         params[4..9].copy_from_slice(&[t.sat, t.scale, t.bias, t.knee, t.ceiling].map(f32::to_bits));
-        let src = [self.levels[0].read.clone(), self.levels[1].read.clone(), self.levels[2].read.clone(), self.map.read.clone()];
+        let src = [self.raw.read.clone(), self.levels[0].read.clone(), self.levels[1].read.clone(), self.map.read.clone()];
         d.dispatch(&d.lens, &src, &self.output, params);
         unsafe { d.dev.GetDeviceRemovedReason() }
     }

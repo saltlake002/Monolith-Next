@@ -127,7 +127,6 @@ pub struct Glass {
     values: RefCell<[Animated; 5]>,
     visible: Cell<bool>,
     pressed: Cell<bool>,
-    lifted: Cell<f32>,
     fade_until: Cell<Option<Instant>>,
     /// The current target is a smaller outline than the previous one (the island closing into
     /// its pill), so its optical bitmap would not fit the still larger live glass.
@@ -226,7 +225,6 @@ impl Glass {
             values: RefCell::new([Animated::new(0.0); 5]),
             visible: Cell::new(false),
             pressed: Cell::new(false),
-            lifted: Cell::new(0.0),
             fade_until: Cell::new(None),
             shrinking: Cell::new(false),
             frost: RefCell::new(None),
@@ -504,7 +502,7 @@ impl Glass {
             *slot = Some((shape, crate::optics::Refraction::new(&self.gfx, &self.refract_layer, shape, &subs, k, tone)?));
         }
         if let Some((_, sample)) = slot.as_mut() {
-            if sample.update(output, output.left + r.x.round() as i32, output.top + (r.y + self.lifted.get()).round() as i32, request)? {
+            if sample.update(output, output.left + r.x.round() as i32, output.top + r.y.round() as i32, request)? {
                 // Keep the system backdrop, tint and rim until a real frame is painted.
                 self.lens.SetIsVisible(false)?;
                 self.tint.SetIsVisible(false)?;
@@ -575,13 +573,6 @@ impl Glass {
         let r = self.target().rect;
         self.root.SetCenterPoint(Vector3 { X: r.cx(), Y: r.cy(), Z: 0.0 })?;
         scale(&self.root, None, if down { 0.955 } else { 1.0 }, on, Duration::ZERO)
-    }
-    /// Rise towards the pointer by `dy` pixels; 0 to lie down again.
-    pub fn lift(&self, dy: f32, on: Option<Spring>) -> Result<()> {
-        if self.lifted.replace(dy) == dy {
-            return Ok(());
-        }
-        go(&self.root, h!("Offset.Y"), None, dy, on, Duration::ZERO)
     }
     /// The point that stays while the glass grows, for expressions about it.
     pub(crate) fn rest(&self, v: &Visual) -> Result<()> {

@@ -355,15 +355,19 @@ pub fn shot(ui: &mut Ui) {
     let (st, c) = (ui.st, ui.c);
 
     let mut a = ui.p.area().inset(SHOT_PAD, SHOT_PAD);
-    let mut foot = a.cut_bottom(SHOT_FOOT);
+    let foot_box = a.cut_bottom(SHOT_FOOT);
+    let mut foot = foot_box.inset(6.0, 0.0);
     a.cut_bottom(8.0);
     ui.p.fill(a, 18.0, c.well);
+    ui.p.fill(foot_box, 14.0, c.card);
+    ui.p.stroke(foot_box, 14.0, 0.8, c.line);
     if let Some((_, b)) = &st.native {
         if let Some((w, h)) = preview::fit_size((b.w, b.h), (a.w, a.h)) {
             ui.p.image(b, a.center(w, h), 6., 1.);
         }
         ui.icon_button(foot.cut_right(36.).center(34., 34.), g::CLOSE, tr("Dismiss"), Act::DismissCapture);
         ui.icon_button(foot.cut_right(36.).center(34., 34.), g::PIN, "贴到桌面", Act::PinCapture);
+        foot.cut_left(6.0);
         // Never swap Dismiss for Delete or desktop pin for history pin under
         // the pointer when the optional PNG archive finishes.
         if let Some(i) = shot_item(st) {
@@ -399,7 +403,7 @@ pub fn shot(ui: &mut Ui) {
     ] {
         ui.icon_button(foot.cut_right(36.0).center(34.0, 34.0), glyph, label, act);
     }
-    foot.cut_left(8.0);
+    foot.cut_left(6.0);
     foot.cut_right(4.0);
     ui.text(tr("Drag it anywhere"), rect(foot.x, foot.y + 3.0, foot.w, 19.0), 13.0, 600, c.text);
     ui.text(&about(i), rect(foot.x, foot.y + 21.0, foot.w, 16.0), 11.5, 400, c.dim);

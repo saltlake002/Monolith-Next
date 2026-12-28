@@ -40,7 +40,17 @@ float channel(Texture2D<uint4> tex, int2 pos, int2 limit, uint c) {
 }
 
 float3 disperse(Texture2D<uint4> tex, int2 p, int2 d, int2 limit) {
-    return float3(channel(tex,p+d,limit,0),channel(tex,p,limit,1),channel(tex,p-d,limit,2));
+    float3 res;
+    if (d.x == 0 && d.y == 0) {
+        res = float3(channel(tex,p,limit,0),channel(tex,p,limit,1),channel(tex,p,limit,2));
+    } else {
+        int2 h = int2(float2(d) * 0.5);
+        float b = channel(tex,p,limit,0)*0.08 + channel(tex,p+h,limit,0)*0.34 + channel(tex,p+d,limit,0)*0.58;
+        float g = channel(tex,p-h,limit,1)*0.20 + channel(tex,p,limit,1)*0.60 + channel(tex,p+h,limit,1)*0.20;
+        float r = channel(tex,p-d,limit,2)*0.58 + channel(tex,p-h,limit,2)*0.34 + channel(tex,p,limit,2)*0.08;
+        res = float3(b,g,r);
+    }
+    return res;
 }
 
 float luminance(float3 bgr) {

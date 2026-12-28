@@ -1,7 +1,7 @@
 //! The mouse and the keyboard.
 use crate::acts::At;
 use crate::app::{App, Tick};
-use crate::overlay::{Panel, Side, Slot};
+use crate::overlay::{Panel, Slot};
 use crate::state::*;
 use crate::surface::Place;
 use crate::ui::Role;
@@ -71,22 +71,10 @@ impl App {
 
     // The mouse.
 
-    /// The pointer moved on screen `n`; if the bar is away, see whether it is being called.
-    fn at_the_edge(&mut self, n: usize) {
-        // What is full screen has the edge to itself: a video has buttons there, and in a game the
-        // pointer goes anywhere without being seen.
-        if self.screens[n].side == Side::Here || self.waiting(Tick::Reveal) || !self.desktop().available(self.screens[n].m.id) {
-            return;
-        }
-        let x = self.screens[n].point(self.last.0 - self.screens[n].m.x, 0).0;
-        self.screens[n].touched(&self.st, self.motion, x);
-        self.after(Tick::Reveal, 30);
-    }
     fn moved(&mut self, h: isize, x: i32, y: i32) {
         let Some(n) = self.index(h) else { return };
         let pos = (self.screens[n].m.x + x, self.screens[n].m.y + y);
         self.last = pos;
-        self.at_the_edge(n);
         let (x, y) = self.screens[n].point(x, y);
         match &self.grab {
             Grab::None => {
@@ -124,30 +112,30 @@ impl App {
         let hit = at.and_then(|(x, y)| self.screens[n].hit(&self.st, x, y)).map(|(s, p)| (win, s, p));
         self.pointer = at.map(|(x, y)| (win, x, y));
         if !self.motion.reduced {
-            if let Some(s) = self.screens[n].surface(Slot::Bar(Island::Pill)) {
-                let r = s.rect;
-                let light = at.filter(|(x, y)| r.contains(*x, *y)).map(|(x, y)| ((x - r.x) / r.w, (y - r.y) / r.h));
-                let _ = s.glass.reflect(light);
+            let top = hit.map(|(_, slot, _)| slot);
+            for slot in [Slot::Menu, Slot::Sheet, Slot::Pop, Slot::Bar(Island::Pill)] {
+                if let Some(s) = self.screens[n].surface(slot) {
+                    let r = s.rect;
+                    let light = at.filter(|(x, y)| top == Some(slot) && r.w > 0.0 && r.h > 0.0 && r.contains(*x, *y)).map(|(x, y)| ((x - r.x) / r.w, (y - r.y) / r.h));
+                    let _ = s.glass.reflect(light);
+                }
             }
         }
         if hit == self.hover {
             return;
         }
         let was = std::mem::replace(&mut self.hover, hit);
-        // Another surface than before: that one loses its highlight.
+        // Another surface than before: that one loses its highlight and sheen.
         if let Some((w, slot, _)) = was.filter(|w| hit.is_none_or(|h| (h.0, h.1) != (w.0, w.1))) {
             if let Some(k) = self.index(w) {
-                let _ = self.screens[k].with(&self.st, self.motion, slot, |cx, s| s.page.hover(cx, None));
-                if let Slot::Bar(i) = slot {
-                    self.screens[k].lift(&self.st, i, false, self.motion);
-                }
+                let _ = self.screens[k].with(&self.st, self.motion, slot, |cx, s| {
+                    let _ = s.glass.reflect(None);
+                    s.page.hover(cx, None)
+                });
             }
         }
         if let Some((_, slot, place)) = hit {
             let _ = self.screens[n].with(&self.st, self.motion, slot, |cx, s| s.page.hover(cx, place));
-            if let (Slot::Bar(i), true) = (slot, was.is_none_or(|w| (w.0, w.1) != (win, slot))) {
-                self.screens[n].lift(&self.st, i, true, self.motion);
-            }
         }
         let spot = hit.and_then(|(_, s, p)| self.screens[n].spot(s, p?)).map(|(s, _)| s.clone());
         win::text_cursor(spot.as_ref().is_some_and(|s| s.role == Role::Field));
@@ -206,6 +194,7 @@ impl App {
 
     fn press(&mut self, h: isize, button: Button, x: i32, y: i32) {
         let Some(n) = self.index(h) else { return };
+        self.reset_edge(false);
         let (x, y) = self.screens[n].point(x, y);
         self.point(n, Some((x, y)));
         self.hide_tip();
@@ -781,7 +770,6 @@ impl App {
         let Some(n) = self.index(h) else { return };
         match at {
             Some((x, y)) => {
-                self.at_the_edge(n);
                 let (x, y) = self.screens[n].point(x, y);
                 let on_pill = matches!(self.screens[n].hit(&self.st, x, y), Some((Slot::Bar(Island::Pill), _)));
                 if on_pill && self.shown.panel.is_none() && self.st.cfg.feeds.clipboard {

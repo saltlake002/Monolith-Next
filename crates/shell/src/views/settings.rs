@@ -371,7 +371,7 @@ mod tests {
     #[test]
     fn screenshot_button_and_status_fit_the_island_page() -> windows::core::Result<()> {
         let gfx = crate::test_gfx()?;
-        let ctx = Ctx { apps: 10, monitor: 1, w: 1920., h: 1080. };
+        let ctx = Ctx { monitor: 1, w: 1920., h: 1080. };
         let look = smooth_platform::util::SystemLook { dark: true, transparency: true, animations: true, h24: true, locale: smooth_core::i18n::Locale::En, accent: None };
         let mut st = State::new(Default::default(), look);
         for key in [None, Some("Alt + X"), Some("Ctrl + Alt + X")] {
