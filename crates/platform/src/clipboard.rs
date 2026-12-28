@@ -94,21 +94,35 @@ pub fn read_changed(owner: isize, last: &mut u32) -> Option<Clip> {
 pub fn sequence() -> u32 {
     unsafe { GetClipboardSequenceNumber() }
 }
-/// Verify ownership under OpenClipboard as well. It can change during a delayed read.
 pub fn read_except(reader: isize, last: &mut u32, ignore: isize) -> Option<Clip> {
-    unsafe {
-        let _open = Open::new(reader)?;
-        if ignore != 0 && owner() == ignore {
-            return None;
-        }
-        let sequence = GetClipboardSequenceNumber();
-        if sequence != 0 && sequence == *last {
-            return None;
-        }
-        let clip = read_open()?;
-        *last = GetClipboardSequenceNumber();
-        Some(clip)
+    read_with_source(reader, last, ignore).map(|(clip, _)| clip)
+}
+
+/// Sample the owner and its data under the same clipboard lock. Resolving an
+/// image owner's executable and decoding PNGs can wait until the lock is gone.
+pub fn read_with_source(reader: isize, last: &mut u32, ignore: isize) -> Option<(Clip, Option<u32>)> {
+    let _open = Open::new(reader)?;
+    let source = owner();
+    read_once(last, source, ignore, sequence, || {
+        let pid = (source != 0).then(|| crate::wins::pid(crate::util::hwnd(source)));
+        read_open().map(|clip| (clip, pid))
+    })
+}
+
+fn read_once<T>(last: &mut u32, source: isize, ignore: isize, sequence: impl Fn() -> u32, read: impl FnOnce() -> Option<T>) -> Option<T> {
+    let current = sequence();
+    if (ignore != 0 && source == ignore) || (current != 0 && current == *last) {
+        return None;
     }
+    let value = read();
+    // Delayed rendering can advance the sequence. Remember excluded formats
+    // too, so a burst of identical notifications doesn't keep reading them.
+    *last = sequence();
+    value
+}
+
+fn allows_history(flag: Option<&[u8]>) -> bool {
+    flag.and_then(|b| b.first()) == Some(&1)
 }
 
 fn read_open() -> Option<Clip> {
@@ -120,7 +134,7 @@ fn read_open() -> Option<Clip> {
             }
         }
         let history = RegisterClipboardFormatW(w!("CanIncludeInClipboardHistory"));
-        if has(history) && bytes(history).is_some_and(|b| b.first() == Some(&0)) {
+        if has(history) && !allows_history(bytes(history).as_deref()) {
             return None;
         }
         if has(CF_HDROP.0 as u32) {
@@ -271,6 +285,32 @@ pub fn write(owner: isize, c: &Clip) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn history_flag_fails_closed_when_missing_or_unreadable() {
+        for flag in [None, Some(&[][..]), Some(&[0, 0, 0, 0]), Some(&[2])] {
+            assert!(!allows_history(flag));
+        }
+        assert!(allows_history(Some(&[1, 0, 0, 0])));
+    }
+    #[test]
+    fn self_writes_and_duplicate_exclusions_never_read_the_payload() {
+        let mut last = 0;
+        let seq = std::cell::Cell::new(7);
+        let current = || seq.get();
+        let unexpected = || -> Option<()> { panic!("unexpected clipboard access") };
+        assert_eq!(read_once(&mut last, 42, 42, current, unexpected), None);
+        assert_eq!(read_once(&mut last, 11, 42, current, || None::<()>), None);
+        assert_eq!(last, 7);
+        assert_eq!(read_once(&mut last, 11, 42, current, unexpected), None);
+        seq.set(8);
+        let item = read_once(&mut last, 11, 42, current, || {
+            seq.set(9);
+            Some("delayed")
+        });
+        assert_eq!((item, last), (Some("delayed"), 9));
+        assert_eq!(read_once(&mut last, 11, 42, current, unexpected), None);
+        assert_eq!(read_once(&mut last, 0, 0, || 0, || Some(1)), Some(1));
+    }
     #[test]
     fn opaque_snip_round_trips_without_opening_the_clipboard() {
         let p = Pixels { w: 3, h: 3, bgra: (0..9).flat_map(|i| [i * 12, 41, 255 - i, 255]).collect() };

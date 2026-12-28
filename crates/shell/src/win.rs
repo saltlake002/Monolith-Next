@@ -3,6 +3,7 @@
 use smooth_platform::util::{hwnd, id};
 use std::cell::{Cell, RefCell};
 use std::collections::VecDeque;
+use std::time::{Duration, Instant};
 use windows::core::*;
 use windows::Win32::Foundation::*;
 use windows::Win32::Graphics::Gdi::*;
@@ -50,7 +51,7 @@ pub enum Ev {
     Clipboard,
     Settings(u32),
     Control,
-    Capture,
+    Capture(i32),
     Snip(isize, crate::capture::Input),
     Display,
     /// Woke up from sleep.
@@ -226,7 +227,7 @@ unsafe extern "system" fn proc(h: HWND, m: u32, w: WPARAM, l: LPARAM) -> LRESULT
             }
             WM_CLIPBOARDUPDATE => push(Ev::Clipboard),
             WM_SETTINGCHANGE => push(Ev::Settings(w.0 as u32)),
-            WM_HOTKEY if w.0 == CAPTURE_ID as usize => push(Ev::Capture),
+            WM_HOTKEY if matches!(w.0 as i32, CAPTURE_ID | FALLBACK_ID) => push(Ev::Capture(w.0 as i32)),
             WM_HOTKEY if w.0 == CONTROL_ID as usize => push(Ev::Control),
             WM_DISPLAYCHANGE | WM_DPICHANGED => push(Ev::Display),
             WM_POWERBROADCAST => match w.0 as u32 {
@@ -453,16 +454,54 @@ pub fn call(c: Call) -> Option<u32> {
 }
 
 const CAPTURE_ID: i32 = 0x4d4a;
-fn try_capture_key(mut register: impl FnMut(HOT_KEY_MODIFIERS, VIRTUAL_KEY) -> bool) -> Option<&'static str> {
-    [(MOD_ALT, "Alt + X"), (MOD_CONTROL | MOD_ALT, "Ctrl + Alt + X")].into_iter().find_map(|(mods, label)| register(mods | MOD_NOREPEAT, VK_X).then_some(label))
+const FALLBACK_ID: i32 = 0x4d4b;
+const RETRY: Duration = Duration::from_secs(2);
+
+#[derive(Default)]
+pub struct CaptureBinding {
+    active: Option<i32>,
+    retry: Option<Instant>,
 }
-pub fn capture_hotkey(host: isize, on: bool) -> Option<&'static str> {
-    unsafe {
-        let _ = UnregisterHotKey(Some(hwnd(host)), CAPTURE_ID);
+
+impl CaptureBinding {
+    pub fn accepts(&self, id: i32) -> bool {
+        self.active == Some(id)
+    }
+    pub fn sync(&mut self, host: isize, on: bool) -> Option<&'static str> {
+        let h = Some(hwnd(host));
+        self.update(on, Instant::now(), |id, mods| unsafe {
+            match mods {
+                Some(m) => RegisterHotKey(h, id, m, VK_X.0 as u32).is_ok(),
+                None => UnregisterHotKey(h, id).is_ok(),
+            }
+        })
+    }
+
+    // Reuse normal desktop wakeups. Keep the fallback registered until Alt+X
+    // actually belongs to us, even if the other screenshot app runs all day.
+    fn update(&mut self, on: bool, now: Instant, mut bind: impl FnMut(i32, Option<HOT_KEY_MODIFIERS>) -> bool) -> Option<&'static str> {
         if !on {
+            if let Some(id) = self.active.take() {
+                bind(id, None);
+            }
+            self.retry = None;
             return None;
         }
-        try_capture_key(|mods, k| RegisterHotKey(Some(hwnd(host)), CAPTURE_ID, mods, k.0 as u32).is_ok())
+        if !self.accepts(CAPTURE_ID) && self.retry.is_none_or(|due| now >= due) {
+            if bind(CAPTURE_ID, Some(MOD_ALT | MOD_NOREPEAT)) {
+                if self.accepts(FALLBACK_ID) {
+                    bind(FALLBACK_ID, None);
+                }
+                self.active = Some(CAPTURE_ID);
+                self.retry = None;
+            } else {
+                if self.active.is_none() && bind(FALLBACK_ID, Some(MOD_ALT | MOD_CONTROL | MOD_NOREPEAT)) {
+                    self.active = Some(FALLBACK_ID);
+                }
+                self.retry = Some(now + RETRY);
+            }
+        }
+        self.active.map(|id| if id == CAPTURE_ID { "Alt + X" } else { "Ctrl + Alt + X" })
     }
 }
 
@@ -482,21 +521,49 @@ pub fn exclude_from_capture(h: isize, on: bool) -> bool {
 mod tests {
     use super::*;
     #[test]
-    fn capture_binding_prefers_alt_x_and_never_registers_cut() {
-        for success in 0..=2 {
-            let mut calls = vec![];
-            let key = try_capture_key(|mods, k| {
-                assert_eq!(k, VK_X);
-                assert!(mods.contains(MOD_ALT) && mods.contains(MOD_NOREPEAT));
-                calls.push(mods);
-                calls.len() == success
+    fn capture_binding_recovers_without_dropping_the_fallback_or_registering_cut() {
+        let mut key = CaptureBinding::default();
+        let start = Instant::now();
+        let mut calls = Vec::new();
+        let mut step = |t, on, available| {
+            calls.clear();
+            let label = key.update(on, start + Duration::from_secs(t), |id, mods| {
+                calls.push((id, mods));
+                mods.is_none() || Some(id) == available
             });
-            assert_eq!(key, [None, Some("Alt + X"), Some("Ctrl + Alt + X")][success]);
-            assert_eq!(calls[0], MOD_ALT | MOD_NOREPEAT);
-            assert_eq!(calls.len(), if success == 1 { 1 } else { 2 });
-            if calls.len() == 2 {
-                assert_eq!(calls[1], MOD_ALT | MOD_CONTROL | MOD_NOREPEAT)
-            }
+            (label, calls.clone())
+        };
+        let primary = (CAPTURE_ID, Some(MOD_ALT | MOD_NOREPEAT));
+        let fallback = (FALLBACK_ID, Some(MOD_ALT | MOD_CONTROL | MOD_NOREPEAT));
+        assert_eq!(step(0, true, None), (None, vec![primary, fallback]));
+        assert_eq!(step(1, true, Some(FALLBACK_ID)), (None, vec![]));
+        assert_eq!(step(2, true, Some(FALLBACK_ID)), (Some("Ctrl + Alt + X"), vec![primary, fallback]));
+        assert_eq!(step(4, true, None), (Some("Ctrl + Alt + X"), vec![primary]));
+        assert_eq!(step(6, true, Some(CAPTURE_ID)), (Some("Alt + X"), vec![primary, (FALLBACK_ID, None)]));
+        assert_eq!(step(9, true, None), (Some("Alt + X"), vec![]));
+        assert!(!key.accepts(FALLBACK_ID));
+        assert!(key.accepts(CAPTURE_ID));
+    }
+
+    #[test]
+    fn pausing_capture_releases_either_binding_and_cancels_retry() {
+        for active in [CAPTURE_ID, FALLBACK_ID] {
+            let now = Instant::now();
+            let mut key = CaptureBinding::default();
+            key.update(true, now, |id, _| id == active);
+            assert!(key.accepts(active));
+            let mut calls = vec![];
+            assert_eq!(
+                key.update(false, now, |id, mods| {
+                    calls.push((id, mods));
+                    true
+                }),
+                None
+            );
+            assert_eq!(calls, [(active, None)]);
+            assert!(!key.accepts(active));
+            key.update(false, now + RETRY, |_, _| panic!("paused"));
+            assert_eq!(key.update(true, now + RETRY, |_, _| true), Some("Alt + X"));
         }
     }
 

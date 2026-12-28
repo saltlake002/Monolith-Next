@@ -179,7 +179,7 @@ pub struct App {
     pub game: bool,
     visible: bool,
     visibility: monolith_session::Visibility,
-    capture_requested: bool,
+    capture_binding: win::CaptureBinding,
     listening: bool,
     used: (String, i64),
     /// The last notification shown, and when.
@@ -285,7 +285,7 @@ impl App {
             game: false,
             visible: true,
             visibility: Default::default(),
-            capture_requested: false,
+            capture_binding: win::CaptureBinding::default(),
             listening: false,
             used: (String::new(), util::now()),
             said: (String::new(), Instant::now()),
@@ -443,9 +443,9 @@ impl App {
         // Do not consume the screenshot shortcut while a foreground fullscreen
         // application owns the keyboard, even with a free secondary monitor.
         let capture = self.desktop().active && !self.run.trial && !self.capture.editing() && !self.front_full;
-        if self.capture_requested != capture {
-            self.capture_requested = capture;
-            self.st.capture_key = win::capture_hotkey(self.host, capture);
+        let key = self.capture_binding.sync(self.host, capture);
+        if self.st.capture_key != key {
+            self.st.capture_key = key;
             self.dirty |= topic::VIEW;
         }
         if available && !self.capture.editing() {
@@ -809,8 +809,8 @@ impl App {
                 self.capture.reset();
                 self.after(Tick::Display, 400);
             }
-            Ev::Capture if self.st.capture_key.is_some() => self.request_capture(),
-            Ev::Capture => {}
+            Ev::Capture(id) if self.capture_binding.accepts(id) => self.request_capture(),
+            Ev::Capture(_) => {}
             Ev::Snip(h, e) => {
                 let was = self.capture.editing();
                 self.capture_event(h, e);
@@ -2091,7 +2091,7 @@ impl App {
     }
     fn leave(&mut self) {
         self.capture.reset();
-        win::capture_hotkey(self.host, false);
+        self.capture_binding.sync(self.host, false);
         self.screen_time();
         self.save();
         if let Some(m) = self.to.media.take() {

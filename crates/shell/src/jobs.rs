@@ -264,20 +264,19 @@ pub fn clips(link: &Link) -> Clips {
                 continue;
             }
             queue.changed.store(false, SeqCst);
-            // What we copied ourselves is already where it belongs.
-            if os::clipboard::owner() == link.host {
-                continue;
-            }
-            // Asked first: the program may be gone once its picture has been read.
-            let from = os::clipboard::owner_program().unwrap_or_default();
-            let shot = is_shot(&from, os::keys::since_snip());
+            let since_snip = os::keys::since_snip();
+            let Some((clip, pid)) = os::clipboard::read_with_source(0, &mut sequence, link.host) else { continue };
+            let shot = || is_shot(&pid.and_then(os::util::process_path).unwrap_or_default(), since_snip);
             let plain = |kind| Some(Copied { session: Arc::downgrade(&queue), pending: None, kind, picture: None, small: None });
-            let c = os::clipboard::read_except(0, &mut sequence, link.host).and_then(|c| match c {
+            let c = match clip {
                 os::clipboard::Clip::Text(t) => plain(StashKind::Text(t)),
                 os::clipboard::Clip::Files(f) => plain(StashKind::Files(f)),
-                os::clipboard::Clip::Image(p) => keep_picture(&p, None, shot, true, &queue),
-                os::clipboard::Clip::Png(b) => keep_picture(&os::image::decode(&b, 0).ok()?, Some(&b), shot, true, &queue),
-            });
+                os::clipboard::Clip::Image(p) => keep_picture(&p, None, shot(), true, &queue),
+                os::clipboard::Clip::Png(b) => {
+                    let shot = shot();
+                    os::image::decode(&b, 0).ok().and_then(|p| keep_picture(&p, Some(&b), shot, true, &queue))
+                }
+            };
             if let Some(c) = c {
                 if !queue.closed.load(SeqCst) {
                     link.send(Msg::Copied(sequence, c));
