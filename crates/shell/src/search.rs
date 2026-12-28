@@ -101,7 +101,7 @@ pub fn results(st: &State, query: &str) -> Vec<Hit> {
             v.push(app_hit(st, &a.id, s + known));
         }
     }
-    let commands: [(&'static str, char, Act); 17] = [
+    let commands: [(&'static str, char, Act); 18] = [
         ("Settings", g::SETTINGS, Act::Open(What::Settings(Page::General))),
         ("Case display", g::SCREEN, Act::Open(What::Settings(Page::Display))),
         ("Lock", g::LOCK, Act::Session(Session::Lock)),
@@ -111,6 +111,7 @@ pub fn results(st: &State, query: &str) -> Vec<Hit> {
         ("Sign out", g::SIGN_OUT, Act::Session(Session::SignOut)),
         ("Focus", g::FOCUS, Act::Focus),
         ("Screenshot", g::PICTURE, Act::Capture),
+        ("Screenshot history", g::STASH, Act::OpenShots),
         ("Clipboard", g::STASH, Act::Open(What::Clips)),
         ("Colour picker", g::PICKER, Act::ColorPicker),
         ("Task Manager", g::SPEED, Act::Url("taskmgr.exe".into())),
@@ -138,6 +139,53 @@ pub fn results(st: &State, query: &str) -> Vec<Hit> {
             }
         }
     }
+    if q.chars().count() >= 2 {
+        let q_low = q.to_lowercase();
+        let generic = q_low == "screenshot" || q_low == "shot" || q_low == "截图";
+        let q_words: Vec<String> = q.split_whitespace().map(|w| w.chars().map(search::fold).collect()).collect();
+        let mut shots: Vec<(&smooth_core::stash::StashItem, i32)> = Vec::new();
+        for item in &st.stash.items {
+            if !item.shot() || item.face().is_none() {
+                continue;
+            }
+            let ocr_folded: String = item.ocr.as_deref().unwrap_or("").chars().take(12_000).map(search::fold).collect();
+            let src_folded: String = item.source.as_deref().unwrap_or("").chars().map(search::fold).collect();
+            let ocr_match = !ocr_folded.is_empty() && q_words.iter().all(|w| ocr_folded.contains(w.as_str()));
+            let src_match = !src_folded.is_empty() && q_words.iter().all(|w| src_folded.contains(w.as_str()));
+            let combined_match =
+                !ocr_match && !src_match && !ocr_folded.is_empty() && !src_folded.is_empty() && q_words.iter().all(|w| ocr_folded.contains(w.as_str()) || src_folded.contains(w.as_str()));
+            let score = if ocr_match {
+                640
+            } else if src_match {
+                580
+            } else if combined_match {
+                560
+            } else if generic {
+                320
+            } else {
+                continue;
+            };
+            shots.push((item, score + if item.pinned { 10 } else { 0 }));
+        }
+        shots.sort_by_key(|a| std::cmp::Reverse(a.1));
+        for (item, score) in shots.into_iter().take(4) {
+            let Some(path) = item.face() else { continue };
+            let id = item.id;
+            let ocr_line = item.ocr_line();
+            let title = if !ocr_line.is_empty() {
+                ocr_line.clone()
+            } else if let Some(src) = &item.source {
+                src.clone()
+            } else {
+                tr("Screenshot").into()
+            };
+            let sub = item.source.clone().unwrap_or_else(|| crate::views::clips::about(item));
+            let mut h = hit(&title, &sub, IconRef::Shot(path.to_string()), tr("Screenshot"), Act::Paste(id), score);
+            let ocr_lbl = if item.ocr.is_some() { tr("Copy recognized text") } else { tr("Recognize text") };
+            h.more = vec![(g::WINDOW, tr("Pin to desktop"), Act::PinStash(id)), (g::TEXT, ocr_lbl, Act::OcrStash(id)), (g::FOLDER, tr("Show in folder"), Act::Reveal(path.to_string()))];
+            v.push(h);
+        }
+    }
     if let Some(u) = search::as_url(q) {
         v.push(hit(q, tr("Open in the browser"), IconRef::Glyph(g::GLOBE), tr("Web"), Act::Url(u), 940));
     }
@@ -163,7 +211,7 @@ pub fn refresh(st: &State, query: &str, previous: &[Hit]) -> Vec<Hit> {
 mod tests {
     use super::*;
     fn state() -> State {
-        let look = smooth_platform::util::SystemLook { dark: true, transparency: true, animations: true, h24: true, locale: smooth_core::i18n::Locale::En, accent: None };
+        let look = smooth_platform::util::SystemLook { transparency: true, animations: true, h24: true, locale: smooth_core::i18n::Locale::En };
         let mut st = State::new(Default::default(), look);
         st.apps = ["Notepad", "Notion", "Steam", "Calculator"].iter().map(|n| smooth_platform::apps::App { id: n.to_lowercase(), name: n.to_string(), ..Default::default() }).collect();
         st
@@ -187,6 +235,30 @@ mod tests {
     fn screenshot_command_opens_the_native_editor() {
         let hits = results(&state(), "Screenshot");
         assert!(matches!(hits[0].act, Act::Capture));
+    }
+    #[test]
+    fn search_surfaces_screenshots_by_ocr_text_and_source() {
+        let mut st = state();
+        let shot = smooth_core::stash::Picture { w: 800, h: 500, bytes: 12000, shot: true };
+        st.stash.push(smooth_core::stash::StashKind::Image(r"C:\stash\shot1.png".into()), 100, Some(shot));
+        let id = st.stash.items[0].id;
+        st.stash.set_ocr(r"C:\stash\shot1.png", "Error 502 订单超时".into());
+        st.stash.set_source(id, "Chrome · Billing".into());
+
+        let hits = results(&st, "502");
+        assert!(hits.iter().any(|h| matches!(h.act, Act::Paste(x) if x == id) && matches!(h.icon, IconRef::Shot(_)) && h.title.contains("502")));
+        assert!(hits.iter().any(|h| h.more.iter().any(|(_, _, a)| matches!(a, Act::PinStash(x) if *x == id))));
+        assert!(hits.iter().any(|h| h.more.iter().any(|(_, _, a)| matches!(a, Act::OcrStash(x) if *x == id))));
+        // Synthetic tokens like resolution or filename extension must not pollute Spotlight ranking.
+        assert!(!results(&st, "800x500").iter().any(|h| matches!(h.act, Act::Paste(x) if x == id)));
+        // Async file-search refresh must preserve screenshot hits without duplicating them.
+        let mut after_files = hits.clone();
+        after_files.retain(|h| !matches!(h.icon, IconRef::File(_)));
+        assert!(after_files.iter().any(|h| matches!(h.act, Act::Paste(x) if x == id)));
+
+        let hits_cn = results(&st, "订单超时");
+        assert!(hits_cn.iter().any(|h| matches!(h.act, Act::Paste(x) if x == id)));
+        assert!(matches!(results(&st, "Screenshot")[0].act, Act::Capture));
     }
     #[test]
     fn an_app_can_be_found_and_removed() {

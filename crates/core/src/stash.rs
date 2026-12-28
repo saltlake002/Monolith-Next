@@ -55,6 +55,10 @@ pub struct StashItem {
     pub kind: StashKind,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub picture: Option<Picture>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub ocr: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub source: Option<String>,
 }
 
 /// A part of the list.
@@ -62,12 +66,13 @@ pub struct StashItem {
 pub enum Sort {
     #[default]
     All,
+    Shots,
     Pictures,
     Texts,
     Files,
 }
 impl Sort {
-    pub const ALL: [Sort; 4] = [Sort::All, Sort::Pictures, Sort::Texts, Sort::Files];
+    pub const ALL: [Sort; 5] = [Sort::All, Sort::Shots, Sort::Pictures, Sort::Texts, Sort::Files];
 }
 
 impl StashItem {
@@ -120,10 +125,29 @@ impl StashItem {
     pub fn is(&self, s: Sort) -> bool {
         match s {
             Sort::All => true,
+            Sort::Shots => self.shot(),
             Sort::Pictures => self.face().is_some(),
             Sort::Texts => matches!(self.kind, StashKind::Text(_) | StashKind::Code { .. }),
             Sort::Files => matches!(self.kind, StashKind::Files(_)),
         }
+    }
+    /// First single-line excerpt of recognized OCR text for list/card preview.
+    pub fn ocr_line(&self) -> String {
+        let Some(t) = self.ocr.as_deref() else { return String::new() };
+        let mut out = String::with_capacity(t.len().min(160));
+        let mut space = false;
+        for c in t.trim_start().chars().take(160) {
+            if c.is_whitespace() {
+                space = !out.is_empty();
+            } else {
+                if space {
+                    out.push(' ');
+                    space = false;
+                }
+                out.push(c);
+            }
+        }
+        out
     }
     /// What a search looks through.
     fn words(&self) -> String {
@@ -132,13 +156,24 @@ impl StashItem {
             StashKind::Text(t) => t.chars().take(FAR).collect(),
             StashKind::Files(f) => f.iter().flat_map(|f| [f.as_str(), "\n"]).collect(),
             StashKind::Code { code, from } => format!("{code}\n{from}\ncode\n{}", tr("Code")),
-            StashKind::Image(_) => String::new(),
+            StashKind::Image(p) => p.rsplit(['\\', '/']).next().unwrap_or(p).to_string(),
         };
+        if let Some(ocr) = &self.ocr {
+            t.push('\n');
+            t.extend(ocr.chars().take(FAR));
+        }
+        if let Some(src) = &self.source {
+            t.push('\n');
+            t.push_str(src);
+        }
+        if let Some(pic) = self.picture {
+            t += &format!("\n{}x{} {}×{}", pic.w, pic.h, pic.w, pic.h);
+        }
         if self.face().is_some() {
             t += &format!("\npicture\n{}", tr("Picture"));
         }
         if self.shot() {
-            t += &format!("\nscreenshot\n{}", tr("Screenshot"));
+            t += &format!("\nscreenshot\nshot\n{}", tr("Screenshot"));
         }
         if self.link().is_some() {
             t += "\nlink";
@@ -204,13 +239,30 @@ impl Stash {
     const PICTURE_BYTES: u64 = 400_000_000;
     const TEXT_BYTES: u64 = 1_500_000;
 
+    /// Ensure every item has a unique non-zero ID and `next` sits strictly above all existing IDs.
+    pub fn repair(&mut self) {
+        let mut max_id = self.next;
+        for item in &self.items {
+            max_id = max_id.max(item.id);
+        }
+        let mut seen = std::collections::HashSet::with_capacity(self.items.len());
+        for item in &mut self.items {
+            if item.id == 0 || !seen.insert(item.id) {
+                max_id = max_id.saturating_add(1).max(1);
+                item.id = max_id;
+                seen.insert(item.id);
+            }
+        }
+        self.next = max_id;
+    }
+
     /// The same thing copied again moves up. Returns image files that fell out.
     pub fn push(&mut self, kind: StashKind, at: i64, picture: Option<Picture>) -> Vec<String> {
         let mut new = match self.items.iter().position(|x| x.kind == kind) {
             Some(i) => self.items.remove(i),
             None => {
-                self.next += 1;
-                StashItem { id: self.next, at, pinned: false, kind, picture: None }
+                self.next = self.next.saturating_add(1).max(1);
+                StashItem { id: self.next, at, pinned: false, kind, picture: None, ocr: None, source: None }
             }
         };
         new.at = at;
@@ -227,7 +279,7 @@ impl Stash {
         let mut gone = vec![];
         loop {
             let of: Vec<usize> = (0..self.items.len()).filter(|&i| !self.items[i].pinned && self.items[i].is_image() == image).collect();
-            let sum: u64 = of.iter().map(|&i| self.items[i].weight()).sum();
+            let sum: u64 = of.iter().fold(0u64, |acc, &i| acc.saturating_add(self.items[i].weight()));
             match of.last() {
                 Some(&last) if of.len() > 1 && (of.len() > most || sum > bytes) => gone.push(self.items.remove(last)),
                 _ => return images(&gone),
@@ -236,6 +288,41 @@ impl Stash {
     }
     pub fn get(&self, id: u64) -> Option<&StashItem> {
         self.items.iter().find(|i| i.id == id)
+    }
+    pub fn set_ocr(&mut self, path: &str, text: String) -> bool {
+        fn parent_key(p: &str) -> Option<&str> {
+            let dir = std::path::Path::new(p).parent()?.file_name()?.to_str()?;
+            (dir.len() == 16 && dir.bytes().all(|b| b.is_ascii_hexdigit())).then_some(dir)
+        }
+        let clean = text.trim();
+        let next = (!clean.is_empty()).then(|| clean.chars().take(12_000).collect::<String>());
+        let key = parent_key(path);
+        let idx = self.items.iter().position(|i| i.face() == Some(path)).or_else(|| {
+            let k = key?;
+            self.items.iter().position(|i| matches!(&i.kind, StashKind::Image(p) if parent_key(p) == Some(k)))
+        });
+        let Some(idx) = idx else {
+            return false;
+        };
+        let item = &mut self.items[idx];
+        if item.ocr == next {
+            return false;
+        }
+        item.ocr = next;
+        true
+    }
+    pub fn set_source(&mut self, id: u64, source: String) -> bool {
+        let Some(item) = self.items.iter_mut().find(|i| i.id == id) else { return false };
+        let clean = source.trim();
+        if clean.is_empty() {
+            return false;
+        }
+        let next = Some(clean.chars().take(160).collect());
+        if item.source == next {
+            return false;
+        }
+        item.source = next;
+        true
     }
     pub fn remove(&mut self, id: u64) -> Vec<String> {
         let (gone, keep) = std::mem::take(&mut self.items).into_iter().partition(|i| i.id == id);
@@ -365,7 +452,7 @@ mod tests {
     }
     #[test]
     fn knows_what_it_is() {
-        let of = |k| StashItem { id: 1, at: 0, pinned: false, kind: k, picture: None };
+        let of = |k| StashItem { id: 1, at: 0, pinned: false, kind: k, picture: None, ocr: None, source: None };
         assert_eq!(of(text(" https://a.example/x \n")).link(), Some("https://a.example/x"));
         assert_eq!(of(text("see https://a.example/x")).link(), None);
         assert!(of(text("#7aa2f7")).color().is_some() && of(text("#7aa2f")).color().is_none() && of(text("#general")).color().is_none());
@@ -396,7 +483,7 @@ mod tests {
     }
 
     fn line_item(kind: StashKind) -> StashItem {
-        StashItem { id: 1, at: 0, pinned: false, kind, picture: None }
+        StashItem { id: 1, at: 0, pinned: false, kind, picture: None, ocr: None, source: None }
     }
 
     fn legacy_line(t: &str) -> String {
@@ -456,5 +543,45 @@ mod tests {
         for kind in [StashKind::Files(vec!["fake.txt".into()]), StashKind::Image("fake.png".into())] {
             assert_eq!(line_item(kind).line(), "");
         }
+    }
+
+    #[test]
+    fn finds_screenshots_by_ocr_text_source_window_and_shots_filter() {
+        let mut s = Stash::default();
+        s.push(image("shot-1"), 10, Some(SHOT));
+        let id1 = s.items[0].id;
+        assert!(s.set_ocr("shot-1.png", "Error 502 Bad Gateway\n订单确认".into()));
+        assert!(s.set_source(id1, "Chrome · Dashboard".into()));
+        s.push(image("pic-2"), 20, Some(Picture { shot: false, ..SHOT }));
+        s.push(text("plain note"), 30, None);
+
+        assert_eq!(s.find("", Sort::Shots), vec![id1]);
+        assert_eq!(s.find("502 gateway", Sort::Shots), vec![id1]);
+        assert_eq!(s.find("订单", Sort::All), vec![id1]);
+        assert_eq!(s.find("dashboard", Sort::Shots), vec![id1]);
+        assert_eq!(s.get(id1).unwrap().ocr_line(), "Error 502 Bad Gateway 订单确认");
+    }
+
+    #[test]
+    fn repair_fixes_zero_and_duplicate_ids_and_ocr_matches_same_content_folder() {
+        let mut s: Stash = serde_json::from_str(
+            r#"{"items":[
+                {"id":0,"at":1,"pinned":false,"kind":{"Image":"C:\\clips\\0123456789abcdef\\original.png"}},
+                {"id":5,"at":2,"pinned":false,"kind":{"Text":"a"}},
+                {"id":5,"at":3,"pinned":false,"kind":{"Text":"b"}}
+            ],"next":2}"#,
+        )
+        .unwrap();
+        s.repair();
+        let ids: Vec<u64> = s.items.iter().map(|i| i.id).collect();
+        assert!(ids.iter().all(|&id| id > 0));
+        let unique: std::collections::HashSet<u64> = ids.iter().copied().collect();
+        assert_eq!(unique.len(), ids.len());
+        s.push(text("c"), 4, None);
+        assert!(s.items[0].id > *ids.iter().max().unwrap());
+
+        assert!(s.set_ocr(r"C:\clips\0123456789abcdef\alias.png", "matched by folder".into()));
+        let img = s.items.iter().find(|i| matches!(&i.kind, StashKind::Image(_))).unwrap();
+        assert_eq!(img.ocr.as_deref(), Some("matched by folder"));
     }
 }

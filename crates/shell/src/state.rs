@@ -1,7 +1,7 @@
 //! Everything the interface can show, and everything it can ask for.
 use smooth_compose::Bitmap;
 use smooth_core::agents::{Agent, Phase};
-use smooth_core::color::{Color, Palette};
+use smooth_core::color::Palette;
 use smooth_core::config::{Agents, Config, Island};
 use smooth_core::edit::TextBox;
 use smooth_core::stash::{Sort, Stash};
@@ -102,6 +102,10 @@ pub enum Act {
     Paste(u64),
     Capture,
     PinCapture,
+    PinStash(u64),
+    OcrCapture,
+    OcrStash(u64),
+    OpenShots,
     DismissCapture,
     StashCopy(u64),
     StashPin(u64),
@@ -138,6 +142,7 @@ pub enum IconRef {
     Glyph(char),
     App(String),
     File(String),
+    Shot(String),
 }
 
 #[derive(Clone)]
@@ -216,8 +221,6 @@ pub struct State {
     pub cfg: Config,
     pub look: os::util::SystemLook,
     pub pal: Palette,
-    /// Taken from the wallpaper.
-    pub accent: Color,
     /// Local time in seconds.
     pub now: i64,
     pub control_key: bool,
@@ -233,7 +236,7 @@ pub struct State {
     pub wanted: RefCell<HashSet<String>>,
 
     pub track: Option<os::media::Track>,
-    pub cover: Option<(Arc<Pixels>, Rc<Bitmap>, Option<Color>)>,
+    pub cover: Option<(Arc<Pixels>, Rc<Bitmap>)>,
     pub levels: [f32; os::audio::BANDS],
     pub sound: os::audio::Sound,
 
@@ -241,7 +244,6 @@ pub struct State {
     pub scene: Option<monolith_bridge::SceneInfo>,
     pub panel_light: Option<u8>,
     pub agent_present: bool,
-    pub allow_display_sync: bool,
     pub stats: os::stats::Stats,
     pub cpu: VecDeque<f32>,
     pub gpu: VecDeque<f32>,
@@ -280,23 +282,16 @@ pub struct State {
 }
 
 impl State {
-    pub fn display_appearance(&self) -> monolith_bridge::Choice {
-        let color = self.pal.accent.hex();
-        monolith_bridge::Choice::Appearance { light: !self.pal.dark, accent: u32::from_str_radix(&color[1..], 16).unwrap() }
-    }
-
     pub fn single_player(&self) -> Option<bool> {
         self.track.as_ref().filter(|t| self.cfg.home.media && t.sources == 1).map(|t| t.playing)
     }
 
     pub fn new(cfg: Config, look: os::util::SystemLook) -> State {
-        let accent = smooth_core::color::rgb(0x7aa2f7);
         let now = os::util::local_now();
         State {
-            pal: Palette::new(look.dark, accent, cfg.look.tint),
+            pal: Palette::new(cfg.look.tint),
             cfg,
             look,
-            accent,
             now,
             control_key: false,
             capture_key: None,
@@ -316,7 +311,6 @@ impl State {
             scene: None,
             panel_light: None,
             agent_present: false,
-            allow_display_sync: true,
             stats: Default::default(),
             cpu: Default::default(),
             gpu: Default::default(),

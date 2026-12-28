@@ -139,7 +139,7 @@ impl Overlay {
         let root = c.CreateContainerVisual()?;
         target.SetRoot(&root)?;
         let (ripples_host, bars, panels) = (c.CreateContainerVisual()?, c.CreateContainerVisual()?, c.CreateContainerVisual()?);
-        let ripples = RippleStage::new(gfx, &ripples_host, st.pal.accent)?;
+        let ripples = RippleStage::new(gfx, &ripples_host)?;
         root.Children()?.InsertAtTop(&ripples_host)?;
         root.Children()?.InsertAtTop(&bars)?;
         root.Children()?.InsertAtTop(&panels)?;
@@ -160,7 +160,7 @@ impl Overlay {
             capture_hidden: false,
             deferred: 0,
             optical_shapes: [None; 4],
-            style: GlassStyle::new(gfx, Backdrop::Solid, scale, Self::shadow(st))?,
+            style: GlassStyle::new(gfx, Backdrop::Solid, scale, 0.85)?,
             wall: None,
             bar: vec![],
             carriers: vec![],
@@ -181,18 +181,11 @@ impl Overlay {
         win::visible(input, true);
         Ok(o)
     }
-    fn shadow(st: &State) -> f32 {
-        if st.pal.dark {
-            0.85
-        } else {
-            0.65
-        }
-    }
     fn pal(&self, st: &State) -> smooth_core::color::Palette {
         if matches!(self.style.backdrop, Backdrop::Solid) {
             st.pal
         } else {
-            st.pal.on_obsidian(st.cfg.look.tint)
+            st.pal.on_glass()
         }
     }
     /// Pixels of the window as units of the interface.
@@ -220,8 +213,7 @@ impl Overlay {
             }
             None => Backdrop::Live,
         };
-        self.style = GlassStyle::new(&self.gfx, backdrop, self.scale, Self::shadow(st))?;
-        self.ripples.recolor(st.pal.accent);
+        self.style = GlassStyle::new(&self.gfx, backdrop, self.scale, 0.85)?;
         let cx = Cx { gfx: &self.gfx, st, pal: self.pal(st), motion, ctx: self.ctx, scale: self.scale };
         for s in self.bar.iter_mut().map(|b| &mut b.1).chain([&mut self.pop, &mut self.sheet, &mut self.menu, &mut self.tip].into_iter().flatten()) {
             s.redo(&cx, &self.style)?;
@@ -772,7 +764,7 @@ mod tests {
             let _ = tx.send(());
         });
         let parent = gfx.compositor.CreateContainerVisual()?;
-        let mut stage = RippleStage::new(&gfx, &parent, smooth_core::color::Color::WHITE)?;
+        let mut stage = RippleStage::new(&gfx, &parent)?;
         let screen = RippleScreen { hz: 144, output: smooth_compose::optics::OutputBounds { left: 0, top: 0, width: 800, height: 600 }, size_dip: (800., 600.), scale: 1., capture: false };
         let duration = Duration::from_secs(3);
         stage.edge.edge_dwell(screen, 400., 240., duration);
@@ -792,7 +784,7 @@ mod tests {
 
     #[test]
     fn panels_grow_from_the_pill() {
-        let look = smooth_platform::util::SystemLook { dark: true, transparency: true, animations: true, h24: true, locale: smooth_core::i18n::Locale::En, accent: None };
+        let look = smooth_platform::util::SystemLook { transparency: true, animations: true, h24: true, locale: smooth_core::i18n::Locale::En };
         let st = State::new(Default::default(), look);
         for what in [What::Control, What::Start, What::Clips, What::Code, What::Shot, What::Widget(Island::Cpu), What::Widget(Island::Ai)] {
             assert_eq!(grows_from(&st, &what), Some(Island::Pill));

@@ -119,10 +119,6 @@ pub(super) fn draw(l: &mut List) {
     l.section(tr("Appearance"));
     choices(l, tr("Theme"), &[tr("Dark").into(), tr("Light").into()], d.light as usize, |i| C::Light(i == 1));
     colour(l, d);
-    l.button(tr("Use desktop"), tr("Apply desktop theme and accent once"), tr("Apply"), Act::Device(st.display_appearance()));
-    if st.allow_display_sync {
-        l.toggle(tr("Follow desktop appearance"), tr("Sync theme and accent when the desktop changes"), st.cfg.look.sync_display, |c| c.look.sync_display ^= true);
-    }
     l.switch(tr("Rotate 180°"), "", d.rotated, Act::Device(C::Rotate(!d.rotated)));
 
     l.section(tr("Temperature alerts"));
@@ -413,63 +409,56 @@ mod tests {
     fn display_controls_fit_measured_glass_page() -> windows::core::Result<()> {
         let gfx = init_gfx()?;
 
-        // 1. Rendering matrix: Zh/En x Dark/Light x Transparency On/Off x 100%/150%/200% scale
+        // 1. Rendering matrix: Zh/En x Transparency On/Off x 100%/150%/200% scale
         for locale in [Locale::Zh, Locale::En] {
             set_locale(locale);
-            for dark in [true, false] {
-                for transparency in [true, false] {
-                    for scale in [1.0f32, 1.5, 2.0] {
-                        let look = smooth_platform::util::SystemLook { dark, transparency, animations: true, h24: true, locale, accent: None };
-                        let mut cfg = Config::default();
-                        cfg.general.language = if locale == Locale::Zh { Lang::Zh } else { Lang::En };
-                        if !transparency {
-                            cfg.look.glass = Glass::Solid;
-                        }
-                        let mut st = State::new(cfg, look);
-                        st.allow_display_sync = true;
-                        st.agent_present = true;
-                        st.cpu.push_back(0.32);
-                        st.stats.cpu = 0.32;
-                        st.stats.mem_used = 16 * 1024 * 1024 * 1024;
-                        st.stats.mem_total = 32 * 1024 * 1024 * 1024;
-                        st.stats.activity = Some(monolith_bridge::Activity { active: 1, seconds: 42, attention: false, tokens: Some(12_800) });
+            for transparency in [true, false] {
+                for scale in [1.0f32, 1.5, 2.0] {
+                    let look = smooth_platform::util::SystemLook { transparency, animations: true, h24: true, locale };
+                    let mut cfg = Config::default();
+                    cfg.general.language = if locale == Locale::Zh { Lang::Zh } else { Lang::En };
+                    if !transparency {
+                        cfg.look.glass = Glass::Solid;
+                    }
+                    let mut st = State::new(cfg, look);
+                    st.agent_present = true;
+                    st.cpu.push_back(0.32);
+                    st.stats.cpu = 0.32;
+                    st.stats.mem_used = 16 * 1024 * 1024 * 1024;
+                    st.stats.mem_total = 32 * 1024 * 1024 * 1024;
+                    st.stats.activity = Some(monolith_bridge::Activity { active: 1, seconds: 42, attention: false, tokens: Some(12_800) });
 
-                        st.scene = Some(monolith_bridge::SceneInfo { hold: 30, profile: 1, night: true, pixel: true, ..Default::default() });
-                        let mut first_four_anchor: Option<Vec<Rect>> = None;
-                        for mode in 0..=4 {
-                            st.display = Some(DisplayState { mode, light: !dark, ..sample_display() });
-                            let Measured { area, total, spots, pixels } = measure_and_paint(&gfx, &st, scale)?;
-                            for spot in &spots {
-                                let r = spot.r;
-                                assert!(
-                                    r.x >= 0. && r.y >= 0. && r.right() <= area.w + 0.5 && r.bottom() <= total + 0.5,
-                                    "{} outside measured body ({locale:?}, dark={dark}, scale={scale})",
-                                    spot.label
-                                );
-                            }
-                            // First-screen budget: overview (4 cells) + 5 mode tabs + brightness slider + auto-scene toggle + current-page primary control all fit inside area.h (~538 DIP)
-                            let top_spots: Vec<Rect> = spots.iter().take(11).map(|s| s.r).collect();
-                            assert_eq!(top_spots.len(), 11);
-                            for r in &top_spots {
-                                assert!(r.bottom() <= area.h, "first-screen control overflowed {} > {}", r.bottom(), area.h);
-                            }
-                            // Current-page controls also stay visible on the first screen
-                            let page_spots: Vec<&Spot> = spots.iter().skip(11).take_while(|s| s.r.y < 430.).collect();
-                            assert!(!page_spots.is_empty());
-                            for s in page_spots {
-                                assert!(s.r.bottom() <= area.h, "mode {mode} control {} overflowed first screen ({} > {})", s.label, s.r.bottom(), area.h);
-                            }
-                            // Switching modes must never shift the first 4 blocks
-                            if let Some(ref prev) = first_four_anchor {
-                                assert_eq!(&top_spots, prev, "top 4 blocks shifted on mode {mode}");
-                            } else {
-                                first_four_anchor = Some(top_spots);
-                            }
-                            if transparency {
-                                assert!(pixels.as_chunks::<4>().0.iter().any(|px| px[3] > 0 && px[3] < 255));
-                            } else {
-                                assert!(pixels.as_chunks::<4>().0.iter().all(|px| px[3] == 255));
-                            }
+                    st.scene = Some(monolith_bridge::SceneInfo { hold: 30, profile: 1, night: true, pixel: true, ..Default::default() });
+                    let mut first_four_anchor: Option<Vec<Rect>> = None;
+                    for mode in 0..=4 {
+                        st.display = Some(DisplayState { mode, ..sample_display() });
+                        let Measured { area, total, spots, pixels } = measure_and_paint(&gfx, &st, scale)?;
+                        for spot in &spots {
+                            let r = spot.r;
+                            assert!(r.x >= 0. && r.y >= 0. && r.right() <= area.w + 0.5 && r.bottom() <= total + 0.5, "{} outside measured body ({locale:?}, scale={scale})", spot.label);
+                        }
+                        // First-screen budget: overview (4 cells) + 5 mode tabs + brightness slider + auto-scene toggle + current-page primary control all fit inside area.h (~538 DIP)
+                        let top_spots: Vec<Rect> = spots.iter().take(11).map(|s| s.r).collect();
+                        assert_eq!(top_spots.len(), 11);
+                        for r in &top_spots {
+                            assert!(r.bottom() <= area.h, "first-screen control overflowed {} > {}", r.bottom(), area.h);
+                        }
+                        // Current-page controls also stay visible on the first screen
+                        let page_spots: Vec<&Spot> = spots.iter().skip(11).take_while(|s| s.r.y < 430.).collect();
+                        assert!(!page_spots.is_empty());
+                        for s in page_spots {
+                            assert!(s.r.bottom() <= area.h, "mode {mode} control {} overflowed first screen ({} > {})", s.label, s.r.bottom(), area.h);
+                        }
+                        // Switching modes must never shift the first 4 blocks
+                        if let Some(ref prev) = first_four_anchor {
+                            assert_eq!(&top_spots, prev, "top 4 blocks shifted on mode {mode}");
+                        } else {
+                            first_four_anchor = Some(top_spots);
+                        }
+                        if transparency {
+                            assert!(pixels.as_chunks::<4>().0.iter().any(|px| px[3] > 0 && px[3] < 255));
+                        } else {
+                            assert!(pixels.as_chunks::<4>().0.iter().all(|px| px[3] == 255));
                         }
                     }
                 }
@@ -478,7 +467,7 @@ mod tests {
 
         // 2. Service & connection 7-state exclusivity + expiry/recovery + short-page scroll bound
         set_locale(Locale::Zh);
-        let look = smooth_platform::util::SystemLook { dark: true, transparency: true, animations: true, h24: true, locale: Locale::Zh, accent: None };
+        let look = smooth_platform::util::SystemLook { transparency: true, animations: true, h24: true, locale: Locale::Zh };
         let mut st = State::new(Default::default(), look);
         st.cpu.push_back(0.41);
         st.stats.cpu = 0.41;
@@ -609,12 +598,11 @@ mod tests {
             ("dark-gallery.png", Locale::Zh, true, true, Some(DisplayState { mode: 2, ..base_display })),
             ("en-dark-connected.png", Locale::En, true, true, Some(base_display)),
         ];
-        for (name, locale, dark, agent_present, disp) in cases {
-            let look = smooth_platform::util::SystemLook { dark, transparency: true, animations: true, h24: true, locale, accent: None };
+        for (name, locale, _dark, agent_present, disp) in cases {
+            let look = smooth_platform::util::SystemLook { transparency: true, animations: true, h24: true, locale };
             let mut st = State::new(Default::default(), look);
             smooth_core::i18n::set_locale(locale);
             st.agent_present = agent_present;
-            st.allow_display_sync = true;
             st.display = disp;
             st.scene = disp.map(|_| monolith_bridge::SceneInfo { hold: 30, profile: 1, night: true, pixel: true, ..Default::default() });
             st.cpu.push_back(0.28);

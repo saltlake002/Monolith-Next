@@ -271,7 +271,7 @@ impl<'a, 'p> Ui<'a, 'p> {
         self.out.edits.push((f, rect(a.x - shift, a.y, a.w + shift, a.h), size));
         self.p.clip(a.inset(-1.0, 0.0));
         if let Some((l, r)) = marked.filter(|_| on) {
-            self.p.fill(rect(a.x + l - shift, a.cy() - size * 0.75, r - l, size * 1.5), 4.0, self.c.accent.alpha(0.35));
+            self.p.fill(rect(a.x + l - shift, a.cy() - size * 0.75, r - l, size * 1.5), 4.0, self.c.accent.alpha(0.26));
         }
         if !shown.is_empty() {
             self.text(&shown, rect(a.x - shift, a.y, a.w + shift + 1000.0, a.h), size, 400, self.c.text);
@@ -293,7 +293,7 @@ impl<'a, 'p> Ui<'a, 'p> {
         }
         match i {
             IconRef::Glyph(gl) => self.p.icon(*gl, r, r.h * 0.56, self.c.text),
-            IconRef::App(k) | IconRef::File(k) => match self.st.icon(k) {
+            IconRef::App(k) | IconRef::File(k) | IconRef::Shot(k) => match self.st.icon(k) {
                 Some(b) => self.p.image_fit(&b, r, 1.0),
                 None => letter(self.p, &self.c, &self.st.app_name(k), r),
             },
@@ -327,11 +327,11 @@ pub fn letter(p: &Painter, c: &Palette, name: &str, r: Rect) {
     p.text(&l, r, Ui::style(r.h * 0.5, 600, c.dim, Align::Center));
 }
 
-/// The mark of the app: four drops around a point.
+/// The mark of the app: four crystal drops around a point.
 pub fn mark(ui: &Ui, r: Rect) {
     let c = ui.c;
     let (s, gap) = (r.w * 0.46, r.w * 0.08);
-    for (i, col) in [c.accent, c.accent.mix(c.text, 0.55), c.accent.mix(c.text, 0.55), c.accent].into_iter().enumerate() {
+    for (i, col) in [c.accent, c.dim, c.dim, c.accent].into_iter().enumerate() {
         ui.p.fill(rect(r.x + (i % 2) as f32 * (s + gap), r.y + (i / 2) as f32 * (s + gap), s, s), s * 0.38, col);
     }
 }

@@ -10,8 +10,8 @@ use crate::win::{self, Call, Ev};
 use monolith_session::{Desktop, Edge};
 use smooth_compose::{Bitmap, Gfx};
 use smooth_core::agents::{Agent, Phase};
-use smooth_core::color::{Color, Palette};
-use smooth_core::config::{Agents, Config, Glass, Hide, Island, Lang, MotionSpeed, MotionStyle, Seat, Theme};
+use smooth_core::color::Palette;
+use smooth_core::config::{Agents, Config, Glass, Hide, Island, Lang, MotionSpeed, MotionStyle, Seat};
 use smooth_core::edit::TextBox;
 use smooth_core::i18n::tr;
 use smooth_core::stash::StashKind;
@@ -67,6 +67,7 @@ pub enum Tick {
     Restyle,
     Display,
     Trim,
+    PinHud,
 }
 
 /// After this many failures the taskbar comes back while we keep trying.
@@ -117,7 +118,6 @@ pub struct Run {
 pub struct App {
     pub(crate) perf: Option<profile::Profile>,
     bar_lease: Option<monolith_bridge::BarLease>,
-    synced_display: Option<(u32, monolith_bridge::Choice)>,
     pub gfx: Rc<Gfx>,
     pub st: State,
     pub motion: Motion,
@@ -167,7 +167,7 @@ pub struct App {
     edge: Edge,
     control_requested: bool,
     pub game: bool,
-    visible: bool,
+    pub(crate) visible: bool,
     display_changing: bool,
     visibility: monolith_session::Visibility,
     capture_binding: win::CaptureBinding,
@@ -210,8 +210,8 @@ impl App {
         gfx.start_optics(move || optics_link.wake());
         gfx.shared.set_family(&cfg.look.font);
         let mut st = State::new(cfg, look);
-        st.allow_display_sync = !run.trial && !run.hands_off;
         st.stash = store::load(&file("stash.json"));
+        st.stash.repair();
         st.claude_ready = crate::install::claude_ready();
         st.autostart = crate::install::autostart();
         let media = st.cfg.home.media.then(|| media::start(link.post(Msg::Track)));
@@ -219,7 +219,6 @@ impl App {
         let to = Services { audio: audio::start(link.post(Msg::Sound)), media, notes: notify::start(link.post(Msg::Notes)), stats: None, clips, loader: Loader::new(&link) };
         let mut a = App {
             bar_lease: None,
-            synced_display: None,
             gfx,
             st,
             motion: Motion::default(),
@@ -344,7 +343,7 @@ impl App {
                 if !due {
                     let ms = next.map_or(60_000, |t| t.saturating_duration_since(Instant::now()).as_millis().min(60_000) as u32 + 1);
                     SetTimer(Some(util::hwnd(self.host)), 1, ms, None);
-                    if !GetMessageW(&mut m, None, 0, 0).as_bool() {
+                    if GetMessageW(&mut m, None, 0, 0).0 <= 0 {
                         self.quit = true;
                     }
                     // Without this the key that wakes us up types nothing.
@@ -646,7 +645,6 @@ impl App {
                 }
             }
             Tick::Look => {
-                self.sync_display();
                 if let Some(bar) = &self.bar_lease {
                     bar.publish(self.st.single_player());
                 }
@@ -711,6 +709,11 @@ impl App {
                     util::give_back();
                 }
             }
+            Tick::PinHud => {
+                if let Some(next) = self.capture.tick_pin_hud(Instant::now()) {
+                    self.at(Tick::PinHud, next);
+                }
+            }
         }
     }
 
@@ -721,6 +724,12 @@ impl App {
             Ev::Active(h, on) => {
                 if !self.screens.iter().any(|s| s.input == h) {
                     return;
+                }
+                if !on {
+                    let front = wins::foreground();
+                    if self.screens.iter().any(|s| s.input == front) {
+                        return;
+                    }
                 }
                 self.active = on;
                 // Clicking anywhere else closes what is open.
@@ -754,7 +763,8 @@ impl App {
                 }
             }
             Ev::Display => {
-                self.capture.reset();
+                self.capture.clamp_pins();
+                self.sync_pins_visible();
                 self.display_changing = true;
                 self.later(Tick::Display, 400);
             }
@@ -781,10 +791,11 @@ impl App {
                 }
                 self.visible = on;
                 if !on {
-                    self.capture.reset();
+                    self.capture.cancel(false);
                     self.drop_shot();
                     self.st.clear_notifications();
                 }
+                self.sync_pins_visible();
                 if on {
                     self.after(Tick::Look, 0);
                     if self.st.cfg.alerts.agents != Agents::Off {
@@ -884,8 +895,7 @@ impl App {
                 match new {
                     Some(p) => {
                         if !st.cover.as_ref().is_some_and(|c| std::sync::Arc::ptr_eq(&c.0, &p)) {
-                            let tint = smooth_core::color::accent(&p.rgba());
-                            st.cover = Some((p.clone(), Bitmap::new(p.w, p.h, p.bgra.clone()), tint));
+                            st.cover = Some((p.clone(), Bitmap::new(p.w, p.h, p.bgra.clone())));
                         }
                     }
                     None => st.cover = None,
@@ -997,6 +1007,7 @@ impl App {
                     st.results.retain(|h| !matches!(h.icon, IconRef::File(_)));
                     st.results.extend(v.iter().map(crate::search::file_hit));
                     crate::search::sort(&mut st.results);
+                    st.selected = st.selected.min(st.results.len().saturating_sub(1));
                     self.dirty |= topic::SEARCH;
                 }
             }
@@ -1019,41 +1030,21 @@ impl App {
                     self.agents(now);
                 }
             }
-            Msg::Wallpaper(accent, blurred) => {
+            Msg::Wallpaper(blurred) => {
                 self.walls = blurred.into_iter().map(|(id, p)| (id, Bitmap::new(p.w, p.h, p.bgra))).collect();
-                let accent = accent.unwrap_or(smooth_core::color::rgb(0x7aa2f7));
-                let glass = !self.walls.is_empty();
-                if accent != st.accent || glass {
-                    st.accent = accent;
-                    self.look();
+                if !self.walls.is_empty() {
                     self.restyle();
                 }
             }
             Msg::Picked(p) => self.picked(p),
+            Msg::SnapControls(gen, extra) => self.capture.merge_uia(gen, extra),
+            Msg::OcrResult { text, copy, path } => self.ocr_result(text, copy, path),
         }
     }
 
     // The desktop around.
 
-    /// Everything about how it looks: language, colours, motion.
-    /// A device-side override lasts until the next desktop theme change.
-    /// Never repeat a settings write on a periodic tick.
-    fn sync_display(&mut self) {
-        if !self.st.allow_display_sync || !self.st.cfg.look.sync_display {
-            self.synced_display = None;
-            return;
-        }
-        let Some((d, pid)) = monolith_bridge::DisplayState::with_publisher() else { return };
-        let desired = self.st.display_appearance();
-        if self.synced_display == Some((pid, desired)) {
-            return;
-        }
-        let current = monolith_bridge::Choice::Appearance { light: d.light, accent: d.accent };
-        if current == desired || desired.send() {
-            self.synced_display = Some((pid, desired));
-        }
-    }
-
+    /// Everything about how it looks: language, monochrome palette, motion.
     pub fn look(&mut self) {
         let (cfg, sys) = (&self.st.cfg, self.st.look);
         smooth_core::i18n::set_locale(match cfg.general.language {
@@ -1061,16 +1052,6 @@ impl App {
             Lang::En => smooth_core::i18n::Locale::En,
             Lang::Zh => smooth_core::i18n::Locale::Zh,
         });
-        let dark = match cfg.look.theme {
-            Theme::Dark => true,
-            Theme::Light => false,
-            Theme::Auto => sys.dark,
-        };
-        let accent = match cfg.look.accent.as_str() {
-            "windows" => sys.accent.map(|c| smooth_core::color::readable(smooth_core::color::rgb(c))),
-            c => Color::parse(c),
-        };
-        let accent = accent.unwrap_or(self.st.accent);
         self.motion = Motion {
             style: if cfg.look.style == MotionStyle::Calm { Style::Calm } else { Style::Springy },
             speed: match cfg.look.speed {
@@ -1080,7 +1061,7 @@ impl App {
             },
             reduced: !sys.animations,
         };
-        self.st.pal = Palette::new(dark, accent, cfg.look.tint);
+        self.st.pal = Palette::new(cfg.look.tint);
     }
     /// Without transparency in Windows there is nothing to blur.
     fn solid(&self) -> bool {
@@ -1099,9 +1080,11 @@ impl App {
         self.dirty = topic::ALL;
     }
     pub fn wallpaper(&self) {
-        let v = if self.wallpaper_glass() { self.screens.iter().map(|s| (s.m.id, s.m.x, s.m.y, s.m.w, s.m.h)).collect() } else { vec![] };
-        let main = self.screens.first().map_or((0, 0), |s| (s.m.x + s.m.w / 2, s.m.y + s.m.h / 2));
-        jobs::wallpaper(&self.link, main, v);
+        if !self.wallpaper_glass() {
+            return;
+        }
+        let v = self.screens.iter().map(|s| (s.m.id, s.m.x, s.m.y, s.m.w, s.m.h)).collect();
+        jobs::wallpaper(&self.link, v);
     }
 
     fn monitors(&self) -> Vec<util::Monitor> {
@@ -1148,13 +1131,18 @@ impl App {
         self.start_over();
     }
     pub fn start_over(&mut self) {
-        self.capture.cancel(false);
+        self.cancel_capture(false);
         (self.shown, self.hover, self.pointer, self.focus) = (Shown::default(), None, None, None);
         self.grab = crate::input::Grab::None;
         self.gfx.recover();
         if self.build().is_ok() {
             if self.failed >= GIVE_BACK {
                 self.take_over();
+            }
+            if self.game {
+                for s in &self.screens {
+                    s.vanish(true);
+                }
             }
             self.failed = 0;
         } else {
@@ -1197,7 +1185,7 @@ impl App {
         self.apps_again = vec![10_000, 4000];
         self.later(Tick::Apps, ms);
     }
-    fn refresh_search(&mut self) {
+    pub(crate) fn refresh_search(&mut self) {
         if self.panel() != Some(&What::Start) {
             return;
         }
@@ -1265,11 +1253,12 @@ impl App {
         if game != self.game {
             self.game = game;
             if game {
-                self.capture.reset();
+                self.capture.cancel(false);
                 self.close(false);
             } else {
                 self.take_over();
             }
+            self.sync_pins_visible();
             for s in &self.screens {
                 s.vanish(game);
             }
@@ -1486,6 +1475,7 @@ impl App {
         if self.game {
             self.game = false;
             self.take_over();
+            self.sync_pins_visible();
             for s in &self.screens {
                 s.vanish(false);
                 s.raise();
@@ -1616,13 +1606,17 @@ impl App {
         self.reset_edge(true);
         self.shown.tip = None;
         self.cancel(Tick::Tip);
+        self.cancel(Tick::Unhover);
         self.focus = None;
         self.shown.menu = Some(Panel { what, monitor, from: rect(x, y, 0.0, 0.0) });
         self.dirty |= topic::VIEW;
         if !self.run.hands_off {
             if let Some(h) = self.screen(monitor).map(|s| s.input) {
-                if wins::foreground() != h {
-                    self.before = wins::foreground();
+                let front = wins::foreground();
+                if front != h {
+                    if !self.screens.iter().any(|s| s.input == front) {
+                        self.before = front;
+                    }
                     win::focus(h);
                 }
             }
@@ -1781,7 +1775,6 @@ impl App {
                 self.gfx.shared.set_family(&now.look.font);
             }
             self.look();
-            self.sync_display();
             if was.look.glass != now.look.glass {
                 self.wallpaper();
             }
@@ -1812,7 +1805,9 @@ impl App {
             if now.home.media {
                 self.to.media.get_or_insert_with(|| media::start(self.link.post(Msg::Track)));
             } else {
-                self.to.media = None;
+                if let Some(tx) = self.to.media.take() {
+                    let _ = tx.send(media::Cmd::Stop);
+                }
                 (self.st.track, self.st.cover) = (None, None);
                 if let Some(bar) = &self.bar_lease {
                     bar.publish(None);
@@ -1853,7 +1848,9 @@ impl App {
         self.capture.reset();
         self.capture_binding.sync(self.host, false);
         self.save();
-        self.to.media = None;
+        if let Some(tx) = self.to.media.take() {
+            let _ = tx.send(media::Cmd::Stop);
+        }
         audio::stop_listening();
         self.screens.clear();
         if !self.run.trial {
@@ -1874,12 +1871,26 @@ impl App {
 
 /// Start the interface and stay in it until the end.
 pub fn start(run: Run) -> Result<()> {
+    struct RoGuard;
+    impl Drop for RoGuard {
+        fn drop(&mut self) {
+            unsafe { RoUninitialize() };
+        }
+    }
+    struct OleGuard;
+    impl Drop for OleGuard {
+        fn drop(&mut self) {
+            unsafe { windows::Win32::System::Ole::OleUninitialize() };
+        }
+    }
     unsafe { RoInitialize(RO_INIT_SINGLETHREADED)? };
+    let _ro = RoGuard;
     // Animations need it for as long as the thread runs.
     let _queue =
         unsafe { CreateDispatcherQueueController(DispatcherQueueOptions { dwSize: size_of::<DispatcherQueueOptions>() as u32, threadType: DQTYPE_THREAD_CURRENT, apartmentType: DQTAT_COM_STA })? };
     // For dragging things onto the bar.
     unsafe { windows::Win32::System::Ole::OleInitialize(None)? };
+    let _ole = OleGuard;
     App::new(run)?.main_loop();
     Ok(())
 }
@@ -1890,7 +1901,7 @@ mod start_tests {
 
     #[test]
     fn screenshot_and_volume_do_not_lose_or_retarget_agent_notices() {
-        let look = smooth_platform::util::SystemLook { dark: true, transparency: true, animations: true, h24: true, locale: smooth_core::i18n::Locale::En, accent: None };
+        let look = smooth_platform::util::SystemLook { transparency: true, animations: true, h24: true, locale: smooth_core::i18n::Locale::En };
         let mut st = State::new(Default::default(), look);
         let now = Instant::now();
         let until = now + Duration::from_secs(2);

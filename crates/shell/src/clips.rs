@@ -84,8 +84,12 @@ impl App {
                 self.forget_pictures(gone);
             }
         }
+        let source = c.source.clone();
         self.keep_as(c.kind, c.picture);
         let Some(id) = self.st.stash.items.first().map(|i| i.id) else { return };
+        if let Some(src) = source {
+            self.st.stash.set_source(id, src);
+        }
         if editing {
             self.sketch = Some(id);
         } else if let Some(p) = c.small.filter(|_| shot) {
@@ -152,6 +156,41 @@ impl App {
         self.st.now = util::local_now();
         self.sort_clips(Sort::All);
         self.set_field(Some(Field::Clips));
+    }
+    pub fn open_shots(&mut self, monitor: isize) {
+        self.open(What::Clips, Some(monitor), None);
+        self.sort_clips(Sort::Shots);
+        self.set_field(Some(Field::Clips));
+    }
+    pub fn ocr_result(&mut self, text: Option<String>, copy: bool, path: Option<String>) {
+        if let (Some(p), Some(t)) = (&path, &text) {
+            if self.st.stash.set_ocr(p, t.clone()) {
+                self.unsaved.stash = true;
+                self.after(crate::app::Tick::Save, 500);
+                if self.panel() == Some(&What::Clips) {
+                    self.list_clips();
+                } else if self.panel() == Some(&What::Start) {
+                    self.refresh_search();
+                }
+                self.dirty |= topic::LISTS | topic::VIEW;
+            }
+        }
+        if !copy {
+            return;
+        }
+        match text.map(|t| t.trim().to_string()).filter(|t| !t.is_empty()) {
+            Some(t) => {
+                if self.copy(&t) {
+                    if self.st.cfg.feeds.clipboard {
+                        self.keep(StashKind::Text(t.clone()));
+                    }
+                    let line = t.lines().next().unwrap_or(&t).trim();
+                    let preview: String = line.chars().take(60).collect();
+                    self.say(tr("Text copied"), &preview);
+                }
+            }
+            None => self.say("OCR", tr("No text recognized")),
+        }
     }
     pub fn sort_clips(&mut self, s: Sort) {
         self.st.sort = s;
@@ -296,10 +335,10 @@ impl App {
 
     // A screenshot on offer.
 
-    pub fn native_shot(&mut self, image: Arc<CommittedImage>) {
+    pub fn native_shot(&mut self, image: Arc<CommittedImage>, source: Option<String>) {
         if self.st.cfg.feeds.clipboard {
             let tx = self.to.clips.get_or_insert_with(|| crate::jobs::clips(&self.link));
-            if !tx.archive(&image) {
+            if !tx.archive(&image, source) {
                 self.say("截图已复制", "历史队列繁忙，此次未保存");
             }
         }
@@ -317,7 +356,13 @@ impl App {
         if !self.st.cfg.feeds.clipboard {
             return;
         }
+        let source = c.source.clone();
         self.keep_as(c.kind, c.picture);
+        if let Some(id) = self.st.stash.items.first().map(|i| i.id) {
+            if let Some(src) = source {
+                self.st.stash.set_source(id, src);
+            }
+        }
         let Some((current, b)) = &self.st.native else { return };
         if !image.ptr_eq(&Arc::downgrade(current)) {
             return;
@@ -452,7 +497,7 @@ impl App {
                 None => {
                     let mut ui = Ui::new(p, st, crate::ui::Ctx { monitor, w, h });
                     let c = ui.c;
-                    ui.p.fill(a, 13.0, if c.dark { smooth_core::color::rgb(0x26262b) } else { smooth_core::color::rgb(0xf6f6f8) });
+                    ui.p.fill(a, 13.0, smooth_core::color::rgb(0x26262b));
                     let mut r = a.inset(7.0, 7.0);
                     clips::tile(&ui, &item, r.cut_left(30.0), 9.0);
                     r.cut_left(9.0);

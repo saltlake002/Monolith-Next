@@ -80,6 +80,12 @@ unsafe fn copy(g: HGLOBAL) -> Option<Vec<u8>> {
 pub fn read(owner: isize) -> Option<Clip> {
     read_changed(owner, &mut 0)
 }
+pub fn read_text() -> Option<String> {
+    match read(0) {
+        Some(Clip::Text(t)) => Some(t),
+        _ => None,
+    }
+}
 
 /// Several notifications may refer to the same clipboard contents. Check while
 /// open, before copying or decoding a potentially large bitmap. Zero is unknown.
@@ -172,31 +178,47 @@ fn dib(b: &[u8]) -> Option<Pixels> {
         }
         let h = std::ptr::read_unaligned(b.as_ptr() as *const BITMAPINFOHEADER);
         let (w, rows) = (h.biWidth, h.biHeight.unsigned_abs());
-        if h.biSize < 40 || w <= 0 || rows == 0 || w > 20_000 || rows > 20_000 || !matches!(h.biBitCount, 8 | 16 | 24 | 32) {
+        if !matches!(h.biSize, 40 | 52 | 56 | 108 | 124)
+            || (h.biCompression != BI_RGB.0 && h.biCompression != BI_BITFIELDS.0)
+            || h.biClrUsed > 256
+            || w <= 0
+            || rows == 0
+            || w > 16_384
+            || rows > 16_384
+            || (w as u64).checked_mul(rows as u64).and_then(|n| n.checked_mul(4))? > 128 * 1024 * 1024
+            || !matches!(h.biBitCount, 8 | 16 | 24 | 32)
+        {
             return None;
         }
         let colors = if h.biBitCount <= 8 {
             if h.biClrUsed > 0 {
-                h.biClrUsed.min(256)
+                h.biClrUsed
             } else {
                 1 << h.biBitCount
             }
         } else {
-            h.biClrUsed.min(256)
+            h.biClrUsed
         };
         let masks = if h.biCompression == BI_BITFIELDS.0 && h.biSize == 40 { 12 } else { 0 };
-        let start = h.biSize as usize + masks + colors as usize * 4;
-        let stride = (w as usize * h.biBitCount as usize).div_ceil(32) * 4;
-        if b.len() < start + stride * rows as usize {
+        let start = (h.biSize as usize).checked_add(masks)?.checked_add(colors as usize * 4)?;
+        let stride = (w as usize).checked_mul(h.biBitCount as usize)?.div_ceil(32).checked_mul(4)?;
+        let need = start.checked_add(stride.checked_mul(rows as usize)?)?;
+        if b.len() < need {
             return None;
         }
+        // Pass the full validated header buffer (`b.as_ptr()`) rather than a 40-byte stack copy so
+        // BITMAPV4HEADER / BITMAPV5HEADER never cause GDI to over-read the stack.
         let dc = GetDC(None);
-        let bmp = CreateDIBitmap(dc, Some(&h), CBM_INIT as u32, Some(b.as_ptr().add(start) as _), Some(b.as_ptr() as *const BITMAPINFO), DIB_RGB_COLORS);
+        let bmp = CreateDIBitmap(dc, Some(b.as_ptr() as *const BITMAPINFOHEADER), CBM_INIT as u32, Some(b.as_ptr().add(start) as _), Some(b.as_ptr() as *const BITMAPINFO), DIB_RGB_COLORS);
         ReleaseDC(None, dc);
-        let mut p = crate::image::from_hbitmap(bmp)?;
+        if bmp.is_invalid() {
+            return None;
+        }
+        let mut p = crate::image::from_hbitmap(bmp);
         let _ = DeleteObject(bmp.into());
+        let p = p.as_mut()?;
         p.bgra.as_chunks_mut::<4>().0.iter_mut().for_each(|q| q[3] = 255);
-        Some(p)
+        Some(p.clone())
     }
 }
 
@@ -254,9 +276,18 @@ fn put(format: u32, data: &[u8]) -> bool {
     }
 }
 pub fn write(owner: isize, c: &Clip) -> bool {
+    // Decode/encode before acquiring or emptying the system clipboard so corrupt payloads never
+    // stall other apps or destroy previous clipboard contents.
+    let prepared_dib = match c {
+        Clip::Image(p) => Some(as_dib(p)),
+        Clip::Png(b) => crate::image::decode(b, 0).ok().map(|p| as_dib(&p)),
+        _ => None,
+    };
     unsafe {
         let Some(_open) = Open::new(owner) else { return false };
-        let _ = EmptyClipboard();
+        if EmptyClipboard().is_err() {
+            return false;
+        }
         match c {
             Clip::Text(t) => put(CF_UNICODETEXT.0 as u32, &t.encode_utf16().chain([0]).flat_map(u16::to_le_bytes).collect::<Vec<_>>()),
             Clip::Files(f) => {
@@ -267,10 +298,10 @@ pub fn write(owner: isize, c: &Clip) -> bool {
                 b.extend(f.iter().flat_map(|f| f.encode_utf16().chain([0])).chain([0]).flat_map(u16::to_le_bytes));
                 put(CF_HDROP.0 as u32, &b)
             }
-            Clip::Image(p) => put(CF_DIB.0 as u32, &as_dib(p)),
+            Clip::Image(_) => prepared_dib.as_deref().is_some_and(|d| put(CF_DIB.0 as u32, d)),
             // Both, because half of all programs know only one of them.
             Clip::Png(b) => {
-                let plain = crate::image::decode(b, 0).is_ok_and(|p| put(CF_DIB.0 as u32, &as_dib(&p)));
+                let plain = prepared_dib.as_deref().is_some_and(|d| put(CF_DIB.0 as u32, d));
                 put(RegisterClipboardFormatW(PNG), b) || plain
             }
         }

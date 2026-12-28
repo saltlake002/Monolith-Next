@@ -86,8 +86,9 @@ fn results(ui: &mut Ui, mut a: Rect) {
         }
         let s = ui.spot(q, &format!("{}. {}", h.title, h.kind), 13.0, Act::Result(i));
         s.role = Role::Radio(i == st.selected);
-        s.alt = match &h.icon {
-            IconRef::File(p) => Act::Open(What::Menu(Menu::File(p.clone()))),
+        s.alt = match (&h.icon, &h.act) {
+            (IconRef::Shot(_), Act::Paste(id)) => Act::Open(What::Menu(Menu::Stash(*id))),
+            (IconRef::File(p), _) => Act::Open(What::Menu(Menu::File(p.clone()))),
             _ => Act::None,
         };
         let mut r = q.inset(10.0, 0.0);
@@ -106,10 +107,10 @@ fn results(ui: &mut Ui, mut a: Rect) {
     let Some(h) = st.results.get(st.selected) else { return };
     ui.card(side);
     side = side.inset(14.0, 16.0);
-    let file = matches!(h.icon, IconRef::File(_));
+    let file = matches!(h.icon, IconRef::File(_) | IconRef::Shot(_));
     let pic = side.cut_top(if file { 76.0 } else { 62.0 });
     match &h.icon {
-        IconRef::File(p) => ui.picture(&IconRef::File(format!("preview:{p}")), pic.center(110.0, 72.0)),
+        IconRef::File(p) | IconRef::Shot(p) => ui.picture(&IconRef::File(format!("preview:{p}")), pic.center(110.0, 72.0)),
         i => ui.picture(i, pic.center(58.0, 58.0)),
     }
     side.cut_top(10.0);
@@ -140,7 +141,7 @@ mod tests {
     fn spotlight_idle_exposes_search_field_and_monolith_quick_actions() -> windows::core::Result<()> {
         let gfx = crate::test_gfx()?;
         let ctx = Ctx { monitor: 1, w: 1920., h: 1080. };
-        let look = smooth_platform::util::SystemLook { dark: true, transparency: true, animations: true, h24: true, locale: smooth_core::i18n::Locale::En, accent: None };
+        let look = smooth_platform::util::SystemLook { transparency: true, animations: true, h24: true, locale: smooth_core::i18n::Locale::En };
         let st = State::new(Default::default(), look);
         let (w, h) = size(&st, ctx);
         assert_eq!(w, 560.0);

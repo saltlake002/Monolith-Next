@@ -24,7 +24,10 @@ pub fn text(buf: &[u16]) -> String {
     String::from_utf16_lossy(&buf[..buf.iter().position(|c| *c == 0).unwrap_or(buf.len())])
 }
 /// Take over a string allocated by COM.
-pub fn take(p: PWSTR) -> String {
+///
+/// # Safety
+/// `p` must be null or a valid NUL-terminated UTF-16 buffer allocated by `CoTaskMemAlloc`.
+pub unsafe fn take(p: PWSTR) -> String {
     unsafe {
         if p.is_null() {
             return String::new();
@@ -138,13 +141,10 @@ pub fn short_path(p: &std::path::Path) -> String {
 /// Choices the user made in Windows that the shell follows.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct SystemLook {
-    pub dark: bool,
     pub transparency: bool,
     pub animations: bool,
     pub h24: bool,
     pub locale: smooth_core::i18n::Locale,
-    /// The accent colour of Windows as `0xrrggbb`. Programs with moving wallpapers can keep it in step with the picture.
-    pub accent: Option<u32>,
 }
 pub fn system_look() -> SystemLook {
     const P: &str = r"Software\Microsoft\Windows\CurrentVersion\Themes\Personalize";
@@ -157,15 +157,7 @@ pub fn system_look() -> SystemLook {
         let name = text(&lang).to_ascii_lowercase();
         let locale = if primary == 0x04 || name.starts_with("zh") { smooth_core::i18n::Locale::Zh } else { smooth_core::i18n::Locale::En };
         let h24 = reg_text(HKEY_CURRENT_USER, r"Control Panel\International", "sShortTime").is_none_or(|f| f.contains('H'));
-        SystemLook {
-            dark: reg_u32(HKEY_CURRENT_USER, P, "SystemUsesLightTheme") != Some(1),
-            transparency: reg_u32(HKEY_CURRENT_USER, P, "EnableTransparency") != Some(0),
-            animations: anim.as_bool(),
-            h24,
-            locale,
-            // Kept as 0xaabbggrr.
-            accent: reg_u32(HKEY_CURRENT_USER, r"Software\Microsoft\Windows\DWM", "AccentColor").map(|c| c.swap_bytes() >> 8),
-        }
+        SystemLook { transparency: reg_u32(HKEY_CURRENT_USER, P, "EnableTransparency") != Some(0), animations: anim.as_bool(), h24, locale }
     }
 }
 
@@ -258,14 +250,23 @@ pub fn earn_foreground() {
     }
 }
 
-pub fn thread(name: &str, f: impl FnOnce() + Send + 'static) {
-    let r = std::thread::Builder::new().name(name.into()).stack_size(512 * 1024).spawn(move || unsafe {
-        let _ = CoInitializeEx(None, COINIT_MULTITHREADED);
+pub fn thread(name: &str, f: impl FnOnce() + Send + 'static) -> bool {
+    struct ComGuard(bool);
+    impl Drop for ComGuard {
+        fn drop(&mut self) {
+            if self.0 {
+                unsafe { CoUninitialize() };
+            }
+        }
+    }
+    let r = std::thread::Builder::new().name(name.into()).stack_size(512 * 1024).spawn(move || {
+        let _com = ComGuard(unsafe { CoInitializeEx(None, COINIT_MULTITHREADED) }.is_ok());
         f();
     });
-    if let Err(e) = r {
+    if let Err(e) = &r {
         eprintln!("cannot start a thread: {e}");
     }
+    r.is_ok()
 }
 
 pub fn process_path(pid: u32) -> Option<String> {
@@ -306,9 +307,10 @@ pub mod session {
             let mut t = HANDLE::default();
             OpenProcessToken(GetCurrentProcess(), TOKEN_ADJUST_PRIVILEGES | TOKEN_QUERY, &mut t)?;
             let mut p = TOKEN_PRIVILEGES { PrivilegeCount: 1, ..Default::default() };
-            LookupPrivilegeValueW(None, SE_SHUTDOWN_NAME, &mut p.Privileges[0].Luid)?;
-            p.Privileges[0].Attributes = SE_PRIVILEGE_ENABLED;
-            let r = AdjustTokenPrivileges(t, false, Some(&p), 0, None, None);
+            let r = LookupPrivilegeValueW(None, SE_SHUTDOWN_NAME, &mut p.Privileges[0].Luid).and_then(|()| {
+                p.Privileges[0].Attributes = SE_PRIVILEGE_ENABLED;
+                AdjustTokenPrivileges(t, false, Some(&p), 0, None, None)
+            });
             let _ = CloseHandle(t);
             r
         }

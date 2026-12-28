@@ -88,7 +88,7 @@ impl App {
         }
         let first = &ed.layout.outputs[0];
         let mut screens = util::monitors();
-        let Some(index) = screens.iter().position(|m| m == first) else { return self.capture.cancel(false) };
+        let Some(index) = screens.iter().position(|m| m == first) else { return self.cancel_capture(false) };
         screens.swap(0, index);
         let allowed = screens.iter().all(|m| {
             self.desktop().available(m.id)
@@ -100,12 +100,13 @@ impl App {
         } else if let Some(layout) = Layout::new(screens) {
             let before = ed.before;
             let handle = ed.window.0;
+            let snap_targets = ed.snap_targets.clone();
             let frame = layout.extend(&ed.frame, window::freeze);
             if wins::foreground() != handle || !layout.matches(&util::monitors()) {
-                return self.capture.cancel(false);
+                return self.cancel_capture(false);
             }
             if let Ok(frame) = frame {
-                if self.capture.open(layout, frame, before, self.gfx.clone()).is_ok() {
+                if self.capture.open(layout, frame, before, self.gfx.clone(), snap_targets, &self.link).is_ok() {
                     return;
                 }
             }

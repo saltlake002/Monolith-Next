@@ -50,7 +50,13 @@ fn items(st: &State, m: &Menu) -> Vec<Option<Item>> {
                 }
                 StashKind::Text(_) if x.link().is_some() => v.extend(x.link().map(|l| i(g::GLOBE, tr("Open link"), Act::Url(l.into())))),
                 StashKind::Image(p) => {
-                    v.extend([i(g::WINDOW, tr("Open"), Act::Url(p.clone())), i(g::EDIT, tr("Draw on it"), Act::Edit(p.clone())), i(g::FOLDER, tr("Show in folder"), Act::Reveal(p.clone()))])
+                    let ocr_label = if x.ocr.is_some() { tr("Copy recognized text") } else { tr("Recognize text") };
+                    v.extend([
+                        i(g::WINDOW, tr("Pin to desktop"), Act::PinStash(*id)),
+                        i(g::TEXT, ocr_label, Act::OcrStash(*id)),
+                        i(g::EDIT, tr("Draw on it"), Act::Edit(p.clone())),
+                        i(g::FOLDER, tr("Show in folder"), Act::Reveal(p.clone())),
+                    ])
                 }
                 _ => {}
             }
@@ -95,7 +101,7 @@ mod tests {
 
     #[test]
     fn bar_menu_lists_monolith_direct_actions() {
-        let look = smooth_platform::util::SystemLook { dark: true, transparency: true, animations: true, h24: true, locale: smooth_core::i18n::Locale::En, accent: None };
+        let look = smooth_platform::util::SystemLook { transparency: true, animations: true, h24: true, locale: smooth_core::i18n::Locale::En };
         let st = State::new(Default::default(), look);
         let entries: Vec<Item> = items(&st, &Menu::Bar).into_iter().flatten().collect();
         assert_eq!(entries.len(), 7);

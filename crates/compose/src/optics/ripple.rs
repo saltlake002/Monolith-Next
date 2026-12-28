@@ -5,9 +5,9 @@
 //! liquid wave slope, finished with subtle achromatic Fresnel glass specular & caustic light.
 use super::{round_box_normal_2d, sdf_round_box_exact, smooth, OutputBounds};
 use crate::gfx::{Gfx, Layer};
-use smooth_shapes::color::Color;
 use smooth_shapes::{rect, Rect};
 use std::rc::Rc;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{mpsc, Arc, Mutex, Weak};
 use std::time::{Duration, Instant};
 use windows::core::Result;
@@ -60,10 +60,12 @@ struct Frame {
 }
 
 // Each animation owns exactly one buffer. A replacement gets a new mailbox,
-// so a late capture can never paint over a new ripple or a suspended display.
-type Mailbox = Mutex<Option<Frame>>;
+// and mode transitions bump `epoch`, so a late GPU/CPU frame never paints over a newer phase.
+type Mailbox = Mutex<Option<(u64, Frame)>>;
 struct Job {
     due: Instant,
+    epoch: u64,
+    current_epoch: Arc<AtomicU64>,
     frame: Frame,
     mode: Mode,
     ready: Weak<Mailbox>,
@@ -95,7 +97,8 @@ impl Worker {
                 } else {
                     break;
                 };
-                let Job { mut frame, mode, ready, due } = job;
+                let Job { mut frame, mode, ready, due, epoch, current_epoch } = job;
+                let still_current = || ready.strong_count() > 0 && current_epoch.load(Ordering::Acquire) == epoch;
                 // Pace only active animations. Win32 SetTimer has a 10 ms floor.
                 if ready.strong_count() == 0 {
                     continue;
@@ -112,24 +115,26 @@ impl Worker {
                 if ready.strong_count() == 0 {
                     continue;
                 }
-                if enabled && gpu.is_none() && !frame.software_only {
-                    gpu = super::gpu::Waves::new().ok();
-                    enabled = gpu.is_some();
-                }
-                let now = Instant::now();
-                if let Some(g) = gpu.as_ref().filter(|_| !frame.software_only) {
-                    if frame.draw_gpu(g, mode, now, || ready.strong_count() > 0).is_err() {
-                        gpu = None;
-                        enabled = false;
+                if still_current() {
+                    if enabled && gpu.is_none() && !frame.software_only {
+                        gpu = super::gpu::Waves::new().ok();
+                        enabled = gpu.is_some();
+                    }
+                    let now = Instant::now();
+                    if let Some(g) = gpu.as_ref().filter(|_| !frame.software_only) {
+                        if frame.draw_gpu(g, mode, now, still_current).is_err() {
+                            gpu = None;
+                            enabled = false;
+                        }
+                    }
+                    if gpu.is_none() || frame.software_only {
+                        frame.hardware = None;
+                        frame.out.resize((frame.buf_w * frame.buf_h * 4) as usize, 0);
+                        render_active(&mut frame, mode, now);
                     }
                 }
-                if gpu.is_none() || frame.software_only {
-                    frame.hardware = None;
-                    frame.out.resize((frame.buf_w * frame.buf_h * 4) as usize, 0);
-                    render_active(&mut frame, mode, now);
-                }
                 if let Some(slot) = ready.upgrade() {
-                    *slot.lock().unwrap() = Some(frame);
+                    *slot.lock().unwrap_or_else(|e| e.into_inner()) = Some((epoch, frame));
                     wake();
                 }
             }
@@ -140,6 +145,7 @@ impl Worker {
 
 struct Active {
     mode: Mode,
+    epoch: Arc<AtomicU64>,
     ready: Arc<Mailbox>,
     pending: bool,
     last_paint: Option<Instant>,
@@ -155,14 +161,12 @@ pub struct Ripple {
 }
 
 impl Ripple {
-    pub fn new(gfx: &Rc<Gfx>, parent: &ContainerVisual, _accent: Color) -> Result<Self> {
+    pub fn new(gfx: &Rc<Gfx>, parent: &ContainerVisual) -> Result<Self> {
         let layer = gfx.layer()?;
         layer.visual.SetIsVisible(false)?;
         parent.Children()?.InsertAtTop(&layer.visual)?;
         Ok(Self { drift: 0., layer, worker: gfx.ripples.get().cloned(), active: None })
     }
-
-    pub fn recolor(&mut self, _accent: Color) {}
 
     pub fn drift(&mut self, dx: f32) {
         self.drift = dx.clamp(-18., 18.);
@@ -208,6 +212,7 @@ impl Ripple {
                 let remaining = peak_p * (1. - t);
                 if w == pill_w && (old - center_x + patch.x).abs() < 24. {
                     active.mode = Mode::EdgeDwell { center_x: old + drift * t, pill_w, started: now - duration.mul_f32(remaining), duration };
+                    active.epoch.fetch_add(1, Ordering::AcqRel);
                     active.last_paint = None;
                     return;
                 }
@@ -226,6 +231,7 @@ impl Ripple {
         }
         let now = Instant::now();
         act.mode = Mode::DwellBurst { center_x, pill_w, started: now, duration };
+        act.epoch.fetch_add(1, Ordering::AcqRel);
         act.last_paint = None;
     }
 
@@ -245,6 +251,7 @@ impl Ripple {
             return;
         }
         act.mode = Mode::DwellRelax { drift: self.drift, center_x, pill_w, peak_p, started: now, duration };
+        act.epoch.fetch_add(1, Ordering::AcqRel);
         act.last_paint = None;
     }
 
@@ -272,7 +279,7 @@ impl Ripple {
             return;
         }
         let frame = Frame { hardware: None, software_only: false, source: screen.capture.then_some(screen.output), patch_dip, scale: screen.scale, buf_w, buf_h, bg: None, out: Vec::new() };
-        self.active = Some(Active { interval: cadence(screen.hz), mode, ready: Arc::new(Mutex::new(Some(frame))), pending: false, last_paint: None });
+        self.active = Some(Active { interval: cadence(screen.hz), mode, epoch: Arc::new(AtomicU64::new(0)), ready: Arc::new(Mutex::new(Some((0, frame)))), pending: false, last_paint: None });
     }
 
     pub fn tick(&mut self, now: Instant) -> Option<Instant> {
@@ -282,13 +289,14 @@ impl Ripple {
             self.clear();
             return None;
         }
+        let cur_epoch = act.epoch.load(Ordering::Acquire);
         if act.pending {
-            let frame = act.ready.lock().unwrap().take();
+            let slot = act.ready.lock().unwrap_or_else(|e| e.into_inner()).take();
             // Completion wakes the UI. Keep only the expiry alarm while busy.
-            let Some(mut frame) = frame else { return Some(end) };
+            let Some((frame_epoch, mut frame)) = slot else { return Some(end) };
             act.pending = false;
-            // A transition invalidates a pending frame but reuses its background.
-            if act.last_paint.is_some() && Self::upload(&self.layer, &mut frame).is_err() {
+            // A mode transition bumps epoch and invalidates any in-flight frame while reusing its background.
+            if frame_epoch == cur_epoch && act.last_paint.is_some() && Self::upload(&self.layer, &mut frame).is_err() {
                 if frame.hardware.take().is_none() {
                     self.clear();
                     return None;
@@ -300,7 +308,7 @@ impl Ripple {
             if frame.hardware.is_none() {
                 act.interval = act.interval.max(cadence(60));
             }
-            *act.ready.lock().unwrap() = Some(frame);
+            *act.ready.lock().unwrap_or_else(|e| e.into_inner()) = Some((cur_epoch, frame));
         }
         if let Some(last) = act.last_paint {
             if let Mode::EdgeDwell { started, duration, .. } = act.mode {
@@ -313,8 +321,8 @@ impl Ripple {
         if due >= end {
             return Some(end);
         }
-        let frame = act.ready.lock().unwrap().take().expect("idle ripple owns frame");
-        let job = Job { due, frame, mode: act.mode, ready: Arc::downgrade(&act.ready) };
+        let (_, frame) = act.ready.lock().unwrap_or_else(|e| e.into_inner()).take().expect("idle ripple owns frame");
+        let job = Job { due, epoch: cur_epoch, current_epoch: Arc::clone(&act.epoch), frame, mode: act.mode, ready: Arc::downgrade(&act.ready) };
         if self.worker.as_ref()?.0.try_send(job).is_err() {
             self.clear();
             return None;
@@ -358,15 +366,10 @@ pub struct RippleStage {
 }
 
 impl RippleStage {
-    pub fn new(gfx: &Rc<Gfx>, parent: &ContainerVisual, accent: Color) -> Result<Self> {
-        let edge = Ripple::new(gfx, parent, accent)?;
-        let land = Ripple::new(gfx, parent, accent)?;
+    pub fn new(gfx: &Rc<Gfx>, parent: &ContainerVisual) -> Result<Self> {
+        let edge = Ripple::new(gfx, parent)?;
+        let land = Ripple::new(gfx, parent)?;
         Ok(Self { edge, land })
-    }
-
-    pub fn recolor(&mut self, accent: Color) {
-        self.edge.recolor(accent);
-        self.land.recolor(accent);
     }
 
     pub fn clear(&mut self) {
@@ -444,6 +447,9 @@ fn bitblt_bgra(x: i32, y: i32, w: i32, h: i32) -> Option<Vec<u8>> {
         }
         let dc = CreateCompatibleDC(Some(src));
         if dc.is_invalid() || ptr.is_null() {
+            if !dc.is_invalid() {
+                let _ = DeleteDC(dc);
+            }
             ReleaseDC(None, src);
             let _ = DeleteObject(dib.into());
             return None;
@@ -527,10 +533,19 @@ fn sample_cauchy(bg: &BackdropPatch, fx: f32, fy: f32, dx: f32, dy: f32, spread:
     let (b2, g2, r2) = tap(bx, by);
     let (b3, g3, _) = tap(bx + hx, by + hy);
     let (b4, _, _) = tap(bx + cx, by + cy);
-    let r = r0 * 0.58 + r1 * 0.34 + r2 * 0.08;
-    let g = g1 * 0.20 + g2 * 0.60 + g3 * 0.20;
-    let b = b2 * 0.08 + b3 * 0.34 + b4 * 0.58;
+    let r = r0 * 0.66 + r1 * 0.28 + r2 * 0.06;
+    let g = g1 * 0.15 + g2 * 0.70 + g3 * 0.15;
+    let b = b2 * 0.06 + b3 * 0.28 + b4 * 0.66;
     [r * (1.0 / 255.0), g * (1.0 / 255.0), b * (1.0 / 255.0)]
+}
+
+/// Optical prism chroma clarity: amplifies ONLY real spectral separation already produced by
+/// Cauchy dispersion (mathematically zero effect on uniform/neutral pixels where r == g == b).
+#[inline]
+fn boost_prism(rgb: [f32; 3], amount: f32) -> [f32; 3] {
+    let lum = 0.2126 * rgb[0] + 0.7152 * rgb[1] + 0.0722 * rgb[2];
+    let sat = 1.0 + amount;
+    [(lum + (rgb[0] - lum) * sat).clamp(0.0, 1.0), (lum + (rgb[1] - lum) * sat).clamp(0.0, 1.0), (lum + (rgb[2] - lum) * sat).clamp(0.0, 1.0)]
 }
 
 #[inline]
@@ -634,7 +649,7 @@ pub fn render_edge_wave(out: &mut [u8], bg: Option<&BackdropPatch>, patch: Rect,
     let has_w2 = t > 0.15;
     let r2 = 0.04 + 0.80 * ease_out_cubic(t2);
     let sigma2 = 0.092;
-    let env2 = if has_w2 { smooth(t2 / 0.14) * (1.0 - smooth((t2 - 0.14) / 0.86)) * 0.34 * intensity } else { 0.0 };
+    let env2 = if has_w2 { smooth(t2 / 0.14) * (1.0 - smooth((t2 - 0.14) / 0.86)) * 0.42 * intensity } else { 0.0 };
 
     let dip_per_x = patch.w / bw.max(1) as f32;
     let dip_per_y = patch.h / bh.max(1) as f32;
@@ -708,9 +723,9 @@ pub fn render_edge_wave(out: &mut [u8], bg: Option<&BackdropPatch>, patch: Rect,
                 let activity = disp_mag * 3.6 + crest * 1.8 + filament * 2.0;
                 let alpha = smooth(activity / 0.28) * mask;
                 let warp_gate = smooth(activity / 0.34) * mask;
-                let shift_dip = slope * 14.5 * warp_gate;
-                let refr = sample_cauchy(b, x as f32, fy, nx * shift_dip * px_per_dip_x, ny * shift_dip * px_per_dip_y, 0.27);
-                let caustic = 1.0 + 0.11 * curvature.max(0.0) * warp_gate;
+                let shift_dip = slope * 16.0 * warp_gate;
+                let refr = boost_prism(sample_cauchy(b, x as f32, fy, nx * shift_dip * px_per_dip_x, ny * shift_dip * px_per_dip_y, 0.50), (disp_mag * warp_gate).min(1.0) * 0.40);
+                let caustic = 1.0 + 0.14 * curvature.max(0.0) * warp_gate;
                 let tone_mul = caustic * (1.0 - shade_lip);
                 let r = (refr[0] * tone_mul + spec_glint).min(1.0);
                 let g = (refr[1] * tone_mul + spec_glint).min(1.0);
@@ -781,8 +796,11 @@ pub fn render_edge_dwell(out: &mut [u8], bg: Option<&BackdropPatch>, patch: Rect
                 let activity = dome * 2.4 * e + rim * 1.8 * e + fil * 2.2;
                 let alpha = smooth(activity / 0.28) * mask;
                 let warp_gate = smooth(activity / 0.36) * mask;
-                let shift_dip = slope * 9.5 * warp_gate;
-                let refr = sample_cauchy(b, x as f32, fy, ux * inv_r * shift_dip * px_per_dip_x, (uy * inv_r * 0.70 + 0.30) * shift_dip * px_per_dip_y, 0.27);
+                let shift_dip = slope * 11.5 * warp_gate;
+                let refr = boost_prism(
+                    sample_cauchy(b, x as f32, fy, ux * inv_r * shift_dip * px_per_dip_x, (uy * inv_r * 0.70 + 0.30) * shift_dip * px_per_dip_y, 0.50),
+                    (slope * warp_gate * 1.4).min(1.0) * 0.40,
+                );
                 let caustic = 1.0 + 0.12 * dome * e * warp_gate;
                 let spec = ((fil + rim_spec) * mask).min(0.55);
                 let r = (refr[0] * caustic + spec).min(1.0);
@@ -882,9 +900,9 @@ pub fn render_pill_land(out: &mut [u8], bg: Option<&BackdropPatch>, patch: Rect,
                 let activity = disp_mag * 3.6 + crest * 1.8 + rim_flash * 2.0;
                 let alpha = smooth(activity / 0.28) * mask;
                 let warp_gate = smooth(activity / 0.34) * mask;
-                let shift_dip = slope * 12.5 * warp_gate;
-                let refr = sample_cauchy(b, x as f32, fy, nx * shift_dip * px_per_dip_x, ny * shift_dip * px_per_dip_y, 0.27);
-                let caustic = 1.0 + 0.11 * curvature.max(0.0) * warp_gate;
+                let shift_dip = slope * 14.5 * warp_gate;
+                let refr = boost_prism(sample_cauchy(b, x as f32, fy, nx * shift_dip * px_per_dip_x, ny * shift_dip * px_per_dip_y, 0.50), (disp_mag * warp_gate).min(1.0) * 0.40);
+                let caustic = 1.0 + 0.14 * curvature.max(0.0) * warp_gate;
                 let tone_mul = caustic * (1.0 - shade_lip);
                 let r = (refr[0] * tone_mul + spec_glint).min(1.0);
                 let g = (refr[1] * tone_mul + spec_glint).min(1.0);
@@ -944,16 +962,25 @@ mod tests {
             let _ = tx.send(());
         })
         .unwrap();
-        let enqueue = |ready| {
+        let epoch = Arc::new(AtomicU64::new(1));
+        let enqueue = |ready, job_epoch| {
             let frame = Frame { hardware: None, software_only: true, source: None, patch_dip: rect(0., 0., 100., 50.), scale: 1., buf_w: 100, buf_h: 50, bg: None, out: Vec::new() };
             let mode = Mode::EdgeDwell { center_x: 50., pill_w: 80., started: Instant::now() - Duration::from_millis(50), duration: Duration::from_millis(190) };
-            worker.0.try_send(Job { frame, mode, ready, due: Instant::now() }).unwrap();
+            worker.0.try_send(Job { frame, mode, ready, due: Instant::now(), epoch: job_epoch, current_epoch: epoch.clone() }).unwrap();
         };
-        enqueue(Weak::new());
+        enqueue(Weak::new(), 1);
         let live = Arc::new(Mutex::new(None));
-        enqueue(Arc::downgrade(&live));
+        // A stale-epoch job skips rendering but still hands the owned frame back so tick() can reuse it.
+        enqueue(Arc::downgrade(&live), 0);
         rx.recv_timeout(Duration::from_secs(3)).unwrap();
-        let frame = live.lock().unwrap().take().unwrap();
+        let (stale_epoch, stale_frame) = live.lock().unwrap().take().unwrap();
+        assert_eq!(stale_epoch, 0);
+        assert!(stale_frame.out.is_empty());
+
+        enqueue(Arc::downgrade(&live), 1);
+        rx.recv_timeout(Duration::from_secs(3)).unwrap();
+        let (got_epoch, frame) = live.lock().unwrap().take().unwrap();
+        assert_eq!(got_epoch, 1);
         assert!(frame.out.as_chunks::<4>().0.iter().any(|p| p[3] > 0));
         assert!(rx.try_recv().is_err());
     }

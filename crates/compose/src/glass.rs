@@ -254,19 +254,10 @@ impl Glass {
         let c = &self.gfx.compositor;
         let clear = crystal && !matches!(s.backdrop, Backdrop::Solid);
         let density = p.tint.0.a.clamp(0.30, 0.95);
-        let tone = crate::optics::Tone::new(p.dark, density);
+        let tone = crate::optics::Tone::new(true, density);
         let apply_backdrop = |source: &CompositionBrush| -> Result<CompositionBrush> {
             let src = CompositionEffectSourceParameter::Create(h!("behind"))?;
-            let sat = Effect::saturation(
-                src.cast::<IGraphicsEffectSource>()?,
-                if clear {
-                    tone.sat
-                } else if p.dark {
-                    1.55
-                } else {
-                    1.35
-                },
-            );
+            let sat = Effect::saturation(src.cast::<IGraphicsEffectSource>()?, if clear { tone.sat } else { 1.55 });
             if clear {
                 let toned = Effect::color_matrix(sat.cast::<IGraphicsEffectSource>()?, tone.scale, tone.bias);
                 if let Ok(factory) = c.CreateEffectFactory(&toned) {
@@ -430,11 +421,19 @@ impl Glass {
         // Compact capsules float closer to the desktop (~62% airy shadow opacity) than large expanded sheets.
         let _ = self.shadow.SetOpacity(if h <= 64.0 * scale { 0.62 } else { 1.0 });
         let min_half = (w.min(h) * 0.5 - 1.0).max(2.0);
-        if w < 2. || h < 2. || self.profile.get() == Some((w, h, r, tone.dark)) {
+        if w < 2. || h < 2. {
+            self.clear_refraction();
+            return Ok(());
+        }
+        if self.profile.get() == Some((w, h, r, tone.dark)) {
             return Ok(());
         }
         self.profile.set(Some((w, h, r, tone.dark)));
-        self.carry_refraction();
+        if w * h > 2_200_000.0 {
+            self.clear_refraction();
+        } else {
+            self.carry_refraction();
+        }
         crate::optics::prepare(&self.gfx, &self.lens, r, min_half, scale, tone.dark)
     }
 
@@ -525,6 +524,8 @@ impl Glass {
         }
         let r = shape.rect;
         if r.w < 4.0 || r.h < 4.0 || r.w * r.h > 2_200_000.0 {
+            // Never leave lens/tint/rim hidden when a HiDPI sheet exceeds the refraction pixel cap.
+            self.clear_refraction();
             return Ok(());
         }
         if self.rays.borrow().as_ref().is_some_and(|(target, rays)| *target != shape || rays.generation != self.gfx.generation()) {
@@ -555,7 +556,14 @@ impl Glass {
         let now = Instant::now();
         let was = self.target();
         if (s.rect.w, s.rect.h) != (was.rect.w, was.rect.h) {
-            self.shrinking.set(s.rect.w * s.rect.h < was.rect.w * was.rect.h);
+            let next_area = s.rect.w * s.rect.h;
+            let prev_area = was.rect.w * was.rect.h;
+            self.shrinking.set(next_area < prev_area);
+            if prev_area > 0.0 && (next_area > prev_area * 3.0 || prev_area > next_area * 3.0 || next_area > 2_200_000.0) {
+                // On extreme size jumps `follow_outline` fades the carried bitmap to 0;
+                // restore native tint/rim/lens immediately so raw unblurred backdrop never flashes.
+                self.clear_refraction();
+            }
         }
         self.rebuild_lens(s)?;
         let target = self.numbers(s);

@@ -66,7 +66,7 @@ pub fn colour(link: &Link) {
         let hooks = [SetWindowsHookExW(WH_MOUSE_LL, Some(mouse), None, 0), SetWindowsHookExW(WH_KEYBOARD_LL, Some(keys), None, 0)];
         if hooks.iter().all(|h| h.is_ok()) {
             let mut m = MSG::default();
-            while GetMessageW(&mut m, None, 0, 0).as_bool() {}
+            while GetMessageW(&mut m, None, 0, 0).0 > 0 {}
         } else {
             STATE.store(DROPPED, SeqCst);
         }

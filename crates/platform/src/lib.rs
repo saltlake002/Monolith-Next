@@ -11,6 +11,8 @@ pub mod image;
 pub mod keys;
 pub mod media;
 pub mod notify;
+pub mod ocr;
+pub mod snap;
 pub(crate) use monolith_ai::sqlite;
 pub mod stats;
 pub mod taskbar;

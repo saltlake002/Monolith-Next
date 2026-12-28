@@ -315,10 +315,16 @@ fn plan(ui: &mut Ui, r: Rect, p: &Plan) {
         if shown > 0.0 {
             ui.p.fill(rect(bar.x, bar.y, (bar.w * shown.min(1.0)).max(7.0), 7.0), 3.5, load_color(&c, v));
         }
-        // Where an even pace would be by now.
+        // Where an even pace would be by now — contrast against both the filled white bar and dark track.
         if let Some(g) = w.gone(now) {
-            let x = bar.x + bar.w * st.cfg.ai.shown(g);
-            ui.p.fill(rect(x.clamp(bar.x + 1.0, bar.right() - 3.0), bar.y - 2.0, 2.0, 11.0), 1.0, c.text.alpha(0.55));
+            let pace = st.cfg.ai.shown(g);
+            let x = (bar.x + bar.w * pace).clamp(bar.x + 1.0, bar.right() - 3.0);
+            let on_fill = pace <= shown && v <= 0.8;
+            if on_fill {
+                ui.p.fill(rect(x, bar.y - 2.0, 2.0, 11.0), 1.0, c.on_accent.alpha(0.88));
+            } else {
+                ui.p.fill(rect(x, bar.y - 2.0, 2.0, 11.0), 1.0, c.text.alpha(0.85));
+            }
         }
     }
     if let Some(t) = trouble(p, now) {
@@ -366,7 +372,7 @@ mod tests {
     use super::*;
 
     fn example() -> State {
-        State::new(Default::default(), smooth_platform::util::SystemLook { dark: true, transparency: true, animations: true, h24: true, locale: smooth_core::i18n::Locale::En, accent: None })
+        State::new(Default::default(), smooth_platform::util::SystemLook { transparency: true, animations: true, h24: true, locale: smooth_core::i18n::Locale::En })
     }
 
     #[test]

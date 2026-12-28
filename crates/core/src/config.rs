@@ -1,5 +1,4 @@
 //! Settings. One TOML file; anything missing or wrong falls back to its default.
-use crate::color::Color;
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
 use std::path::Path;
@@ -43,7 +42,6 @@ impl Seat {
     pub const ALL: &'static [Seat] = &[Seat::Panel, Seat::Hidden];
 }
 choice!(Glass { Live, Wallpaper, Solid });
-choice!(Theme { Dark, Light, Auto });
 choice!(MotionStyle { Springy, Calm });
 choice!(MotionSpeed { Normal, Relaxed, Snappy });
 choice!(Clock { Auto, H24, H12 });
@@ -126,18 +124,13 @@ pub struct General {
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct Look {
-    pub theme: Theme,
     pub glass: Glass,
-    pub sync_display: bool,
     /// 0.3 (clear) – 0.95 (nearly solid).
     pub tint: f32,
-    /// `#rrggbb`; empty follows the wallpaper.
-    pub accent: String,
     pub font: String,
     pub style: MotionStyle,
     pub speed: MotionSpeed,
     pub marquee: bool,
-    pub album_colour: bool,
 }
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
@@ -209,18 +202,7 @@ impl Default for General {
 }
 impl Default for Look {
     fn default() -> Self {
-        Self {
-            theme: Theme::Auto,
-            glass: Glass::Live,
-            sync_display: false,
-            tint: 0.62,
-            accent: String::new(),
-            font: String::new(),
-            style: MotionStyle::Springy,
-            speed: MotionSpeed::Normal,
-            marquee: true,
-            album_colour: true,
-        }
+        Self { glass: Glass::Live, tint: 0.62, font: String::new(), style: MotionStyle::Springy, speed: MotionSpeed::Normal, marquee: true }
     }
 }
 impl Default for Bar {
@@ -266,6 +248,7 @@ impl Ai {
 impl Config {
     /// One bad value must not throw away the whole file, so each section is read on its own.
     pub fn parse(text: &str) -> Config {
+        let text = text.strip_prefix('\u{feff}').unwrap_or(text);
         let Ok(t) = text.parse::<toml::Table>() else { return Config::default() };
         fn section<T: for<'a> Deserialize<'a> + Default + Serialize>(t: &toml::Table, k: &str) -> T {
             let Some(v) = t.get(k) else { return T::default() };
@@ -299,9 +282,6 @@ impl Config {
     }
     pub fn repair(&mut self) {
         self.look.tint = if self.look.tint.is_finite() { self.look.tint.clamp(0.3, 0.95) } else { 0.62 };
-        if !matches!(self.look.accent.as_str(), "" | "windows") && Color::parse(&self.look.accent).is_none() {
-            self.look.accent.clear();
-        }
         self.alerts.seconds = self.alerts.seconds.clamp(2, 60);
         self.home.focus_minutes = self.home.focus_minutes.clamp(1, 240);
     }
@@ -314,10 +294,14 @@ impl Config {
         Config::parse(&t)
     }
     pub fn save(&self, path: &Path) -> std::io::Result<()> {
-        // Preserve retired sections and keys if another build shares this file.
+        // Preserve retired sections and keys if another build shares this file,
+        // including UTF-8 BOM or UTF-16 files written by Windows editors.
         // Replace owned values as a whole so deleted accounts cannot reappear.
-        let mut merged = match std::fs::read_to_string(path) {
-            Ok(text) => text.parse::<toml::Table>().unwrap_or_default(),
+        let mut merged = match std::fs::read(path) {
+            Ok(bytes) => {
+                let (text, _) = crate::store::decode_text(&bytes);
+                text.parse::<toml::Table>().unwrap_or_default()
+            }
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => toml::Table::new(),
             Err(e) => return Err(e),
         };
@@ -452,9 +436,27 @@ y = "hidden"
         let _ = (std::fs::remove_file(p), std::fs::remove_file(copy));
     }
     #[test]
-    fn values_are_clamped() {
-        let c = Config::parse("[look]\ntint = 9.0\naccent = \"red\"\n[alerts]\nseconds = 0\n");
-        assert_eq!((c.look.tint, c.look.accent.as_str(), c.alerts.seconds), (0.95, "", 2));
-        assert_eq!(Config::parse("[look]\naccent = \"windows\"\n").look.accent, "windows");
+    fn save_handles_utf8_bom_and_utf16_files_without_losing_retired_keys() {
+        let path = std::env::temp_dir().join(format!("monolith-bom-{}-{}.toml", std::process::id(), std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_nanos()));
+        let src = "[old]\nkeep = 42\n[home]\nfocus_minutes = 30\n";
+        let mut utf16 = vec![0xffu8, 0xfe];
+        utf16.extend(src.encode_utf16().flat_map(u16::to_le_bytes));
+        std::fs::write(&path, &utf16).unwrap();
+        let mut cfg = Config::load(&path);
+        assert_eq!(cfg.home.focus_minutes, 30);
+        cfg.home.focus_minutes = 50;
+        cfg.save(&path).unwrap();
+        let stored = std::fs::read_to_string(&path).unwrap();
+        let _ = std::fs::remove_file(&path);
+        let tree = stored.parse::<toml::Table>().unwrap();
+        assert_eq!(tree["old"]["keep"].as_integer(), Some(42));
+        assert_eq!(Config::parse(&stored).home.focus_minutes, 50);
+    }
+
+    #[test]
+    fn values_are_clamped_and_retired_look_keys_are_ignored() {
+        let c = Config::parse("[look]\ntint = 9.0\ntheme = \"light\"\naccent = \"#ff00aa\"\nalbum_colour = false\nsync_display = true\n[alerts]\nseconds = 0\n");
+        assert_eq!((c.look.tint, c.alerts.seconds), (0.95, 2));
+        assert_eq!(c.look.glass, Glass::Live);
     }
 }

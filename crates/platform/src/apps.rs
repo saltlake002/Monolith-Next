@@ -26,7 +26,7 @@ pub struct App {
 }
 
 fn prop(i: &IShellItem2, k: &PROPERTYKEY) -> String {
-    unsafe { i.GetString(k).map(take).unwrap_or_default() }
+    unsafe { i.GetString(k).map(|p| take(p)).unwrap_or_default() }
 }
 
 /// Known to Windows by these names, but not to the bindings.
@@ -208,7 +208,9 @@ pub fn draw_on(path: &str) -> bool {
 pub fn sender_name(id: &str) -> String {
     let key = format!(r"Software\Classes\AppUserModelId\{id}");
     let own = [HKEY_CURRENT_USER, HKEY_LOCAL_MACHINE].into_iter().find_map(|root| reg_text(root, &key, "DisplayName"));
-    own.filter(|n| !n.is_empty() && !n.starts_with("ms-resource:") && !n.starts_with('@')).or_else(|| unsafe { item(id).ok()?.GetDisplayName(SIGDN_NORMALDISPLAY).ok().map(take) }).unwrap_or_default()
+    own.filter(|n| !n.is_empty() && !n.starts_with("ms-resource:") && !n.starts_with('@'))
+        .or_else(|| unsafe { item(id).ok()?.GetDisplayName(SIGDN_NORMALDISPLAY).ok().map(|p| take(p)) })
+        .unwrap_or_default()
 }
 /// The picture a program registered for its notifications, when it is no app Windows knows.
 pub fn sender_icon(id: &str) -> Option<Pixels> {
@@ -309,7 +311,7 @@ impl Drop for Source {
 }
 
 fn known_dir(id: &GUID) -> Option<PathBuf> {
-    unsafe { SHGetKnownFolderPath(id, KF_FLAG_DEFAULT, None).ok().map(take).filter(|p| !p.is_empty()).map(PathBuf::from) }
+    unsafe { SHGetKnownFolderPath(id, KF_FLAG_DEFAULT, None).ok().map(|p| take(p)).filter(|p| !p.is_empty()).map(PathBuf::from) }
 }
 fn steam_dirs() -> Vec<PathBuf> {
     steam_libs().into_iter().map(|l| l.join("steamapps")).filter(|d| d.is_dir()).take(8).collect()

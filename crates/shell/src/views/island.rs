@@ -430,6 +430,17 @@ fn media_and_sound(ui: &mut Ui, r: Rect) {
         top.cut_right(8.0);
         ltext(ui, &t.title, top.cut_top(21.0), 13.5, 600, INK_PRIMARY);
         ltext(ui, &t.artist, top, 12.0, 500, dim_txt);
+    } else if !st.cfg.home.media {
+        let enable_lbl = tr("Enable");
+        let w = (ui.p.measure(enable_lbl, 12.0, 600) + 24.0).clamp(56.0, 96.0).ceil();
+        let btn = top.cut_right(w).center(w, 30.0);
+        let white = Color::WHITE;
+        ui.p.fill_gradient(btn, 15.0, &[(0.0, white.alpha(0.20)), (1.0, white.alpha(0.09))], false);
+        ui.p.stroke_gradient(btn, 15.0, 0.9, &[(0.0, white.alpha(0.36)), (1.0, white.alpha(0.14))], true);
+        lcenter(ui, enable_lbl, btn, 12.0, 600, INK_PRIMARY);
+        ui.spot(btn, enable_lbl, 15.0, Act::Set(std::rc::Rc::new(|c| c.home.media = true)));
+        top.cut_right(8.0);
+        ltext(ui, tr("Music is turned off"), top, 13.0, 500, dim_txt);
     } else {
         let btn = top.cut_right(32.0).center(32.0, 32.0);
         glass_circle_btn(ui, btn, g::STASH, 14.0, tr("Clipboard"), false, Act::Open(What::Clips));
@@ -583,7 +594,7 @@ mod tests {
     }
 
     fn base_state() -> State {
-        let look = smooth_platform::util::SystemLook { dark: true, transparency: true, animations: true, h24: true, locale: Locale::En, accent: None };
+        let look = smooth_platform::util::SystemLook { transparency: true, animations: true, h24: true, locale: Locale::En };
         let mut st = State::new(Default::default(), look);
         st.now = 15 * 3600;
         st
@@ -741,50 +752,48 @@ mod tests {
 
         for locale in [Locale::Zh, Locale::En] {
             set_locale(locale);
-            for dark in [true, false] {
-                for scale in [1.0_f32, 1.5, 2.0] {
-                    let look = smooth_platform::util::SystemLook { dark, transparency: true, animations: true, h24: true, locale, accent: None };
-                    let mut st = State::new(Default::default(), look);
-                    st.now = 19 * 3600 + 55 * 60;
-                    for i in 0..24 {
-                        let t = i as f32 / 23.0;
-                        st.cpu.push_back(0.18 + 0.28 * (t * 4.2).sin().abs());
-                        st.gpu.push_back(0.14 + 0.34 * (t * 3.1 + 0.7).cos().abs());
-                    }
-                    st.stats.cpu = 0.28;
-                    st.stats.hardware = Some(monolith_bridge::Hardware {
-                        cpu: Some(28.0),
-                        cpu_temp: Some(48.0),
-                        cpu_watts: Some(54.0),
-                        gpu: Some(36.0),
-                        gpu_temp: Some(51.0),
-                        gpu_watts: Some(92.0),
-                        ..Default::default()
-                    });
-                    st.stats.activity = Some(monolith_bridge::Activity { active: 1, seconds: 206, attention: false, tokens: Some(48_200) });
-                    st.stats.tasks = Some(monolith_bridge::Tasks { phase: monolith_bridge::TaskPhase::Thinking, codex: 1, ..Default::default() });
-                    st.sound.volume = 0.68;
-                    st.track = Some(mock_track());
-                    st.display = Some(mock_display());
-
-                    let (pw, ph) = size(&st, &gfx.shared);
-                    assert_eq!(ph, 38.0);
-                    let _ = gfx.offscreen((pw * scale) as u32, (ph * scale) as u32, scale, |p| {
-                        let mut ui = Ui::new(p, &st, ctx);
-                        pill(&mut ui);
-                        assert_eq!(ui.out.spots.len(), 1);
-                    })?;
-
-                    let (cw, ch) = (420.0_f32, 428.0_f32);
-                    assert_eq!(sub_lenses(rect(0.0, 0.0, cw, ch)).len(), 8);
-                    let _ = gfx.offscreen((cw * scale) as u32, (ch * scale) as u32, scale, |p| {
-                        let mut ui = Ui::new(p, &st, ctx);
-                        draw(&mut ui);
-                        for s in &ui.out.spots {
-                            assert!(s.r.x >= 15.5 && s.r.y >= 15.5 && s.r.right() <= cw - 15.5 && s.r.bottom() <= ch - 15.5, "spot {} {:?} violates concentric 16px inset", s.label, s.r);
-                        }
-                    })?;
+            for scale in [1.0_f32, 1.5, 2.0] {
+                let look = smooth_platform::util::SystemLook { transparency: true, animations: true, h24: true, locale };
+                let mut st = State::new(Default::default(), look);
+                st.now = 19 * 3600 + 55 * 60;
+                for i in 0..24 {
+                    let t = i as f32 / 23.0;
+                    st.cpu.push_back(0.18 + 0.28 * (t * 4.2).sin().abs());
+                    st.gpu.push_back(0.14 + 0.34 * (t * 3.1 + 0.7).cos().abs());
                 }
+                st.stats.cpu = 0.28;
+                st.stats.hardware = Some(monolith_bridge::Hardware {
+                    cpu: Some(28.0),
+                    cpu_temp: Some(48.0),
+                    cpu_watts: Some(54.0),
+                    gpu: Some(36.0),
+                    gpu_temp: Some(51.0),
+                    gpu_watts: Some(92.0),
+                    ..Default::default()
+                });
+                st.stats.activity = Some(monolith_bridge::Activity { active: 1, seconds: 206, attention: false, tokens: Some(48_200) });
+                st.stats.tasks = Some(monolith_bridge::Tasks { phase: monolith_bridge::TaskPhase::Thinking, codex: 1, ..Default::default() });
+                st.sound.volume = 0.68;
+                st.track = Some(mock_track());
+                st.display = Some(mock_display());
+
+                let (pw, ph) = size(&st, &gfx.shared);
+                assert_eq!(ph, 38.0);
+                let _ = gfx.offscreen((pw * scale) as u32, (ph * scale) as u32, scale, |p| {
+                    let mut ui = Ui::new(p, &st, ctx);
+                    pill(&mut ui);
+                    assert_eq!(ui.out.spots.len(), 1);
+                })?;
+
+                let (cw, ch) = (420.0_f32, 428.0_f32);
+                assert_eq!(sub_lenses(rect(0.0, 0.0, cw, ch)).len(), 8);
+                let _ = gfx.offscreen((cw * scale) as u32, (ch * scale) as u32, scale, |p| {
+                    let mut ui = Ui::new(p, &st, ctx);
+                    draw(&mut ui);
+                    for s in &ui.out.spots {
+                        assert!(s.r.x >= 15.5 && s.r.y >= 15.5 && s.r.right() <= cw - 15.5 && s.r.bottom() <= ch - 15.5, "spot {} {:?} violates concentric 16px inset", s.label, s.r);
+                    }
+                })?;
             }
         }
 
@@ -797,7 +806,7 @@ mod tests {
 
             for (fname, mode) in [("ios27-reference-match.png", 0_u8), ("dark-liquid-glass.png", 1_u8), ("light-liquid-glass.png", 2_u8)] {
                 let dark = mode == 1;
-                let look = smooth_platform::util::SystemLook { dark, transparency: true, animations: true, h24: true, locale: Locale::Zh, accent: None };
+                let look = smooth_platform::util::SystemLook { transparency: true, animations: true, h24: true, locale: Locale::Zh };
                 let mut st = State::new(Default::default(), look);
                 st.now = 19 * 3600 + 55 * 60;
                 for i in 0..24 {
@@ -959,7 +968,7 @@ mod tests {
                     }
                 }
                 let raw_cover = std::sync::Arc::new(smooth_platform::image::Pixels { w: 48, h: 48, bgra: cover_px.clone() });
-                st.cover = Some((raw_cover, smooth_compose::Bitmap::new(48, 48, cover_px), Some(rgb(0x8b5cf6))));
+                st.cover = Some((raw_cover, smooth_compose::Bitmap::new(48, 48, cover_px)));
                 st.track = Some(mock_track());
 
                 {

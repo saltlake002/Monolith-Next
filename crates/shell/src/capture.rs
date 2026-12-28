@@ -4,19 +4,28 @@ mod edit;
 mod ink;
 mod pin;
 use desktop::Layout;
-use edit::{Action, Mark};
+use edit::{Action, Mark, TextDraft};
 use ink::Tool;
-use pin::PinState;
+use pin::{PinGrab, PinState};
 mod window;
-use crate::{app::App, win};
+use crate::{app::App, jobs, win};
 use smooth_compose::Gfx;
+use smooth_core::i18n::tr;
 use smooth_platform::{
     clipboard,
     image::Pixels,
+    snap,
     util::{self, Monitor},
     wins,
 };
-use std::{rc::Rc, sync::Arc};
+use std::{
+    rc::Rc,
+    sync::{
+        atomic::{AtomicBool, AtomicU64, Ordering::Relaxed},
+        Arc,
+    },
+    time::Instant,
+};
 use window::Window;
 use windows::Win32::UI::Input::KeyboardAndMouse::*;
 
@@ -42,13 +51,16 @@ impl Area {
         self.w > 1 && self.h > 1
     }
     fn shifted(self, dx: i32, dy: i32, w: i32, h: i32) -> Self {
-        Self { x: (self.x + dx).clamp(0, w - self.w), y: (self.y + dy).clamp(0, h - self.h), ..self }
+        Self { x: (self.x + dx).clamp(0, (w - self.w).max(0)), y: (self.y + dy).clamp(0, (h - self.h).max(0)), ..self }
     }
 }
 
 struct FrozenFrame(Pixels);
 pub struct CommittedImage(Pixels);
 impl CommittedImage {
+    pub fn from_pixels(p: Pixels) -> Self {
+        Self(p)
+    }
     pub fn pixels(&self) -> &Pixels {
         &self.0
     }
@@ -75,26 +87,32 @@ impl FrozenFrame {
     }
 }
 
-#[derive(Debug, Clone, Copy, PartialEq)]
+#[derive(Debug, Clone, PartialEq)]
 pub enum Input {
     Paint,
     Down(Point),
     Double(Point),
+    Middle(Point),
     Move(Point),
     Up(Point),
     Lost,
     Interrupted,
     Cancel,
     Key(u16, bool),
+    ShiftKey(u16, bool),
+    Char(char),
+    Ime(crate::win::Ime),
     Wheel(i16, Point, bool),
 }
-#[derive(Clone, Copy)]
+
 enum Drag {
+    SnapOrSelect(Point, Area),
     Select(Point),
     Move(Point, Area),
     Resize(Area, i32, i32),
     Stroke(Mark),
 }
+
 struct Editor {
     gfx: Rc<Gfx>,
     window: Window,
@@ -112,6 +130,23 @@ struct Editor {
     hover: Option<Action>,
     glass: std::cell::RefCell<Option<window::Glass>>,
     error: Option<&'static str>,
+    brush_width: f32,
+    mosaic_block: i32,
+    text_size: f32,
+    hint: Option<String>,
+    typing: Option<TextDraft>,
+    snap_targets: Vec<snap::WindowTarget>,
+    snap_gen: u64,
+    snap_cancel: Arc<AtomicBool>,
+    snap_cursor: Option<Point>,
+    snap_depth: usize,
+    snap_hover: Option<Area>,
+    snap_levels: usize,
+}
+impl Drop for Editor {
+    fn drop(&mut self) {
+        self.snap_cancel.store(true, Relaxed);
+    }
 }
 
 struct Pin {
@@ -131,7 +166,10 @@ impl Drop for Pin {
         window::release(self.window.0);
     }
 }
+
 const MAX_BYTES: usize = 128 * 1024 * 1024;
+static SNAP_GEN: AtomicU64 = AtomicU64::new(1);
+
 #[derive(Default)]
 pub struct Capture {
     editor: Option<Editor>,
@@ -141,10 +179,36 @@ impl Capture {
     pub fn editing(&self) -> bool {
         self.editor.is_some()
     }
-    fn set_pins_visible(&self, on: bool) {
+    pub fn set_pins_visible(&self, on: bool) {
         for p in &self.pins {
             win::visible(p.window.0, on);
         }
+    }
+    pub fn merge_uia(&mut self, gen: u64, extra: Vec<(isize, Vec<snap::SnapRect>)>) {
+        if let Some(ed) = self.editor.as_mut() {
+            ed.merge_uia(gen, extra);
+        }
+    }
+    pub fn clamp_pins(&mut self) {
+        self.cancel(false);
+        let monitors = util::monitors();
+        for p in &mut self.pins {
+            if p.state.clamp_to_monitors(&monitors) {
+                p.window.place(p.state.rect);
+                p.paint();
+            }
+        }
+    }
+    pub fn tick_pin_hud(&mut self, now: Instant) -> Option<Instant> {
+        let mut next: Option<Instant> = None;
+        for p in &mut self.pins {
+            if p.state.clear_expired_hud(now) {
+                p.paint();
+            } else if let Some((_, until)) = &p.state.hud {
+                next = Some(next.map_or(*until, |n| n.min(*until)));
+            }
+        }
+        next
     }
     pub fn cancel(&mut self, restore: bool) {
         let Some(editor) = self.editor.take() else { return };
@@ -153,36 +217,60 @@ impl Capture {
             window::restore(editor.before);
         }
         drop(editor);
-        self.set_pins_visible(true);
     }
     pub fn reset(&mut self) {
         self.cancel(false);
         self.pins.clear();
     }
-    fn start(&mut self, monitor: Monitor, before: isize, gfx: Rc<Gfx>) -> windows::core::Result<()> {
+    fn start(&mut self, monitor: Monitor, before: isize, gfx: Rc<Gfx>, snap_targets: Vec<snap::WindowTarget>, link: &jobs::Link) -> windows::core::Result<()> {
         let layout = Layout::new(vec![monitor]).ok_or_else(windows::core::Error::empty)?;
         let frame = window::freeze(&layout.outputs[0])?;
-        self.open(layout, frame, before, gfx)
+        self.open(layout, frame, before, gfx, snap_targets, link)
     }
-    fn open(&mut self, layout: Layout, frame: FrozenFrame, before: isize, gfx: Rc<Gfx>) -> windows::core::Result<()> {
-        let window = Window::new(layout.bounds, false)?;
-        let editor = Editor::new(window, layout, frame, before, gfx)?;
+    fn open(&mut self, layout: Layout, frame: FrozenFrame, before: isize, gfx: Rc<Gfx>, snap_targets: Vec<snap::WindowTarget>, link: &jobs::Link) -> windows::core::Result<()> {
+        let fallback_focus = self.editor.as_ref().map(|ed| ed.window.0).unwrap_or(before);
+        let bounds = layout.bounds;
+        let window = Window::new(bounds, false)?;
+        let mut editor = Editor::new(window, layout, frame, before, gfx)?;
+        let gen = SNAP_GEN.fetch_add(1, Relaxed);
+        editor.snap_gen = gen;
+        // Filter UIA seed targets to windows intersecting the captured virtual desktop bounds.
+        let uia_seed: Vec<(isize, snap::SnapRect)> = snap_targets
+            .iter()
+            .filter(|t| {
+                let a = Area { x: t.frame.x, y: t.frame.y, w: t.frame.w, h: t.frame.h };
+                a.overlap(bounds) > 0
+            })
+            .map(|t| (t.hwnd, t.frame))
+            .collect();
+        editor.snap_targets = snap_targets;
+        let (cx, cy) = util::cursor();
+        let local_cur = (cx - editor.layout.bounds.x, cy - editor.layout.bounds.y);
+        if editor.layout.bounds.w > 0 && local_cur.0 >= 0 && local_cur.1 >= 0 && local_cur.0 < editor.layout.bounds.w && local_cur.1 < editor.layout.bounds.h {
+            editor.snap_cursor = Some(local_cur);
+            editor.update_snap(local_cur);
+        }
         if let Err(err) = editor.window.show(true) {
-            if wins::foreground() == editor.window.0 && wins::exists(before) {
-                window::restore(before);
+            if wins::foreground() == editor.window.0 && wins::exists(fallback_focus) {
+                window::restore(fallback_focus);
             }
             return Err(err);
         }
         editor.first_frame();
+        if !uia_seed.is_empty() {
+            jobs::snap_uia(link, gen, uia_seed, editor.snap_cancel.clone());
+        }
         self.editor = Some(editor);
         Ok(())
     }
-    fn pin(&mut self, image: Arc<CommittedImage>, at: Point) -> bool {
-        let size = self.pins.iter().map(|p| p.image.0.bgra.len()).sum::<usize>() + image.0.bgra.len();
+    fn pin_rect(&mut self, image: Arc<CommittedImage>, rect: Area) -> bool {
+        if image.0.w == 0 || image.0.h == 0 || image.0.bgra.is_empty() {
+            return false;
+        }
+        let size = self.pins.iter().fold(0usize, |acc, p| acc.saturating_add(p.image.0.bgra.len())).saturating_add(image.0.bgra.len());
         if self.pins.len() >= 8 || size > MAX_BYTES {
             return false;
         }
-        let rect = Area { x: at.0, y: at.1, w: image.0.w as i32, h: image.0.h as i32 };
         let Ok(window) = Window::new(rect, true) else { return false };
         if window.show(false).is_err() {
             return false;
@@ -192,13 +280,26 @@ impl Capture {
         self.pins.push(pin);
         true
     }
-    fn pin_event(&mut self, h: isize, e: Input) {
-        let Some(i) = self.pins.iter().position(|p| p.window.0 == h) else { return };
+    fn pin(&mut self, image: Arc<CommittedImage>, at: Point) -> bool {
+        let rect = Area { x: at.0, y: at.1, w: image.0.w as i32, h: image.0.h as i32 };
+        self.pin_rect(image, rect)
+    }
+    pub fn pin_centered(&mut self, image: Arc<CommittedImage>) -> bool {
+        let (x, y) = util::cursor();
+        let rect =
+            util::monitors().into_iter().find(|m| m.id == util::monitor_at(x, y)).map_or(Area { x, y, w: image.0.w as i32, h: image.0.h as i32 }, |m| pin::fit_on_monitor(image.0.w, image.0.h, &m));
+        self.pin_rect(image, rect)
+    }
+    fn pin_event(&mut self, h: isize, e: Input) -> PinEffect {
+        let Some(i) = self.pins.iter().position(|p| p.window.0 == h) else { return PinEffect::None };
+        let peers: Vec<Area> = self.pins.iter().enumerate().filter(|(idx, _)| *idx != i).map(|(_, p)| p.state.rect).collect();
         let pin = &mut self.pins[i];
         match e {
             Input::Cancel => {
                 self.pins.remove(i);
+                PinEffect::None
             }
+            Input::Middle(_) => PinEffect::Copy(pin.image.clone()),
             Input::Double(p) => {
                 if pin.state.end_drag() {
                     window::release(h);
@@ -206,57 +307,157 @@ impl Capture {
                 if pin.state.reset_zoom(p) {
                     pin.window.place(pin.state.rect);
                     pin.paint();
+                    return PinEffect::Hud;
                 }
+                PinEffect::None
             }
             Input::Down(p) => {
-                pin.state.begin_drag(p, util::monitors());
+                pin.state.begin_drag_with_peers(p, util::monitors(), peers);
                 win::capture(Some(h));
+                PinEffect::None
             }
             Input::Lost => {
-                pin.state.end_drag();
+                let was_resize = matches!(pin.state.grab, Some(PinGrab::Resize { .. }));
+                if pin.state.end_drag() && pin.state.clamp_to_monitors(&util::monitors()) {
+                    pin.window.place(pin.state.rect);
+                    pin.paint();
+                }
+                if was_resize || pin.state.hud.is_some() {
+                    PinEffect::Hud
+                } else {
+                    PinEffect::None
+                }
             }
             Input::Interrupted => {
-                pin.state.end_drag();
-                window::release(h);
-            }
-            Input::Up(_) => {
+                let was_resize = matches!(pin.state.grab, Some(PinGrab::Resize { .. }));
                 if pin.state.end_drag() {
                     window::release(h);
+                    if pin.state.clamp_to_monitors(&util::monitors()) {
+                        pin.window.place(pin.state.rect);
+                        pin.paint();
+                    }
+                } else {
+                    window::release(h);
+                }
+                if was_resize || pin.state.hud.is_some() {
+                    PinEffect::Hud
+                } else {
+                    PinEffect::None
+                }
+            }
+            Input::Up(_) => {
+                let was_resize = matches!(pin.state.grab, Some(PinGrab::Resize { .. }));
+                if pin.state.end_drag() {
+                    window::release(h);
+                    if pin.state.clamp_to_monitors(&util::monitors()) {
+                        pin.window.place(pin.state.rect);
+                        pin.paint();
+                    }
+                }
+                if was_resize {
+                    PinEffect::Hud
+                } else {
+                    PinEffect::None
                 }
             }
             Input::Move(_) if pin.state.grab.is_some() => {
+                let resizing = matches!(pin.state.grab, Some(PinGrab::Resize { .. }));
                 if pin.state.drag_to(util::cursor()) {
                     pin.window.place(pin.state.rect);
+                    if resizing {
+                        pin.paint();
+                        return PinEffect::Hud;
+                    }
                 }
+                PinEffect::None
             }
-            Input::Move(_) => {}
+            Input::Move(p) => {
+                window::set_pin_cursor(pin.state.corner_at(p));
+                PinEffect::None
+            }
             Input::Wheel(d, _, true) => {
                 if let Some(alpha) = pin.state.adjust_opacity(d) {
                     pin.window.set_opacity(alpha);
+                    pin.paint();
+                    return PinEffect::Hud;
                 }
+                PinEffect::None
             }
             Input::Wheel(d, at, false) => {
                 if pin.state.zoom(d, at) {
                     pin.window.place(pin.state.rect);
                     pin.paint();
+                    return PinEffect::Hud;
                 }
+                PinEffect::None
             }
-            Input::Paint => pin.paint(),
-            Input::Key(_, _) => {}
+            Input::Paint => {
+                pin.paint();
+                PinEffect::None
+            }
+            Input::Key(_, _) | Input::ShiftKey(_, _) | Input::Char(_) | Input::Ime(_) => PinEffect::None,
         }
     }
 }
 
+enum PinEffect {
+    None,
+    Hud,
+    Copy(Arc<CommittedImage>),
+}
+
 impl App {
+    pub fn sync_pins_visible(&self) {
+        self.capture.set_pins_visible(self.visible && !self.game && !self.capture.editing());
+    }
+    pub fn cancel_capture(&mut self, restore: bool) {
+        self.capture.cancel(restore);
+        self.sync_pins_visible();
+    }
     pub fn pin_capture(&mut self) {
         let Some((p, _)) = &self.st.native else { return };
-        let (x, y) = util::cursor();
-        let at = util::monitors().into_iter().find(|m| m.id == util::monitor_at(x, y)).map_or((x, y), |m| (m.x + (m.w - p.0.w as i32) / 2, m.y + (m.h - p.0.h as i32) / 2));
-        if self.capture.pin(p.clone(), at) {
+        if self.capture.pin_centered(p.clone()) {
+            self.sync_pins_visible();
             self.drop_shot()
         } else {
             self.say("贴图未创建", "请先关闭部分贴图");
         }
+    }
+    pub fn pin_stash(&mut self, id: u64) {
+        let Some(path) = self.st.stash.get(id).and_then(|i| i.face()).map(str::to_string) else { return };
+        let Ok(pixels) = smooth_platform::image::load(&path, 4096) else {
+            self.say(tr("It is no longer there"), tr("The file was moved or deleted"));
+            return;
+        };
+        let image = Arc::new(CommittedImage::from_pixels(pixels));
+        if self.capture.pin_centered(image) {
+            self.sync_pins_visible();
+            self.close(false);
+        } else {
+            self.say("贴图未创建", "请先关闭部分贴图");
+        }
+    }
+    pub fn ocr_capture(&mut self) {
+        let Some((p, _)) = &self.st.native else { return };
+        let img = p.clone();
+        self.drop_shot();
+        jobs::ocr_capture(&self.link, img);
+    }
+    pub fn ocr_stash(&mut self, id: u64) {
+        let Some(item) = self.st.stash.get(id) else { return };
+        let existing = item.ocr.clone().filter(|t| !t.trim().is_empty());
+        let excerpt = item.ocr_line();
+        let path = item.face().map(str::to_string);
+        if let Some(text) = existing {
+            if self.copy(&text) {
+                self.close(true);
+                self.say(tr("Text copied"), &excerpt);
+            }
+            return;
+        }
+        let Some(path) = path else { return };
+        self.close(true);
+        jobs::ocr_file(&self.link, path, true);
     }
     pub fn start_capture(&mut self, monitor: Monitor) {
         if self.capture.editing() || win::captured() || self.taking.is_some() {
@@ -268,6 +469,8 @@ impl App {
         self.cancel(crate::app::Tick::Tip);
         self.hover = None;
         self.pointer = None;
+        // Tier 1 (< 2 ms): snapshot visible Z-ordered window + Win32 child rects before showing capture overlay.
+        let snap_targets = snap::snapshot_windows();
         for s in &mut self.screens {
             s.capture_hidden(true, self.game);
         }
@@ -279,8 +482,11 @@ impl App {
                 let _ = windows::Win32::Graphics::Dwm::DwmFlush();
             }
         }
-        if self.capture.start(monitor, wins::foreground(), self.gfx.clone()).is_err() {
-            self.capture.set_pins_visible(true);
+        if self.capture.start(monitor, wins::foreground(), self.gfx.clone(), snap_targets, &self.link).is_err() {
+            for s in &mut self.screens {
+                s.capture_hidden(false, self.game);
+            }
+            self.sync_pins_visible();
             self.say("截图未启动", "无法冻结当前屏幕或取得焦点");
         } else if let Some(perf) = &mut self.perf {
             perf.capture_us = began.elapsed().as_micros();
@@ -293,40 +499,65 @@ impl App {
             return;
         }
         if self.capture.editor.as_ref().is_none_or(|ed| ed.window.0 != h) {
-            return self.capture.pin_event(h, e);
+            match self.capture.pin_event(h, e) {
+                PinEffect::None => {}
+                PinEffect::Hud => self.later(crate::app::Tick::PinHud, 780),
+                PinEffect::Copy(img) => {
+                    if !self.run.hands_off && clipboard::write_image(self.link_host(), img.pixels()) {
+                        self.say(tr("Pinned image copied"), "");
+                    }
+                }
+            }
+            return;
         }
-        if e == Input::Key(VK_TAB.0, false) {
+        if e == Input::Key(VK_TAB.0, false) && self.capture.editor.as_ref().is_some_and(|ed| ed.typing.is_none()) {
             self.extend_capture();
             return;
         }
         let ed = self.capture.editor.as_mut().unwrap();
         let action = ed.input(e);
-        let pin = match action {
+        match action {
             Action::None => return,
             Action::Pick(_) | Action::Undo | Action::Redo | Action::All => unreachable!(),
-            Action::Close(restore) => return self.capture.cancel(restore),
-            Action::Copy => false,
-            Action::Pin => true,
-        };
+            Action::Close(restore) => return self.cancel_capture(restore),
+            Action::Copy | Action::Pin | Action::Ocr => {}
+        }
         if ed.drag.is_some() || !ed.selection.valid() {
             return;
         }
         if wins::foreground() != h || !ed.layout.matches(&util::monitors()) {
-            return self.capture.cancel(false);
+            return self.cancel_capture(false);
         }
+        let source = ed.source_label();
         let Some(image) = ed.finish().map(Arc::new) else { return };
         let at = (ed.layout.bounds.x + ed.selection.x, ed.layout.bounds.y + ed.selection.y);
-        let ok = if pin { self.capture.pin(image.clone(), at) } else { clipboard::write_image(self.link_host(), image.pixels()) };
-        if !ok {
-            if let Some(ed) = self.capture.editor.as_mut() {
-                ed.error = Some(if pin { "贴图已达上限或不可用" } else { "剪贴板繁忙，请重试" });
-                ed.paint();
+        match action {
+            Action::Ocr => {
+                self.cancel_capture(true);
+                jobs::ocr_capture(&self.link, image);
             }
-            return;
-        }
-        self.capture.cancel(true);
-        if !pin {
-            self.native_shot(image);
+            Action::Pin => {
+                if !self.capture.pin(image, at) {
+                    if let Some(ed) = self.capture.editor.as_mut() {
+                        ed.error = Some("贴图已达上限或不可用");
+                        ed.paint();
+                    }
+                    return;
+                }
+                self.cancel_capture(true);
+            }
+            Action::Copy => {
+                if !clipboard::write_image(self.link_host(), image.pixels()) {
+                    if let Some(ed) = self.capture.editor.as_mut() {
+                        ed.error = Some("剪贴板繁忙，请重试");
+                        ed.paint();
+                    }
+                    return;
+                }
+                self.cancel_capture(true);
+                self.native_shot(image, source);
+            }
+            _ => {}
         }
     }
 }

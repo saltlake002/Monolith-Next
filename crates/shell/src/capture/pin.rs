@@ -1,5 +1,7 @@
-//! Pin geometry, cursor-anchored zoom, 1:1 reset, opacity, and soft multi-monitor edge snapping.
+//! Pin geometry, cursor-anchored zoom, aspect-locked corner resize, 1:1 reset, opacity,
+//! soft multi-monitor + peer-pin edge snapping, and gap-escape clamping.
 use super::*;
+use std::time::{Duration, Instant};
 
 const MIN_SCALE: f32 = 0.15;
 const MAX_SCALE: f32 = 4.0;
@@ -12,11 +14,13 @@ const MIN_DIM: i32 = 2;
 const MAX_DIM: i32 = 16384;
 const MAX_PIXELS: i64 = 32_000_000;
 const WHEEL_UNIT: f32 = 120.0;
+const CORNER_HIT: i32 = 12;
+const HUD_TTL: Duration = Duration::from_millis(750);
 
 #[derive(Clone, Debug, PartialEq)]
-pub(super) struct PinGrab {
-    pub(super) offset: Point,
-    pub(super) monitors: Vec<Monitor>,
+pub(super) enum PinGrab {
+    Move { offset: Point, monitors: Vec<Monitor>, peers: Vec<Area> },
+    Resize { corner: (i32, i32), anchor: Point, offset: Point },
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -26,19 +30,58 @@ pub(super) struct PinState {
     pub(super) scale: f32,
     pub(super) opacity: f32,
     pub(super) grab: Option<PinGrab>,
+    pub(super) hud: Option<(String, Instant)>,
 }
 
 impl PinState {
     pub(super) fn new(rect: Area, orig_w: u32, orig_h: u32) -> Self {
-        Self { rect, orig: (orig_w.max(MIN_DIM as u32) as i32, orig_h.max(MIN_DIM as u32) as i32), scale: 1.0, opacity: 1.0, grab: None }
+        let orig = (orig_w.max(MIN_DIM as u32) as i32, orig_h.max(MIN_DIM as u32) as i32);
+        let scale = (rect.w as f32 / orig.0 as f32).clamp(MIN_SCALE, max_scale_for(orig.0, orig.1));
+        Self { rect, orig, scale, opacity: 1.0, grab: None, hud: None }
     }
 
     pub(super) fn alpha(&self) -> u8 {
         (self.opacity * 255.0).round().clamp(1.0, 255.0) as u8
     }
 
+    /// Detects whether a client-relative point lies in one of the 4 aspect-locked corner resize handles.
+    pub(super) fn corner_at(&self, client_pt: Point) -> Option<(i32, i32)> {
+        let hit_x = CORNER_HIT.min(self.rect.w / 4);
+        let hit_y = CORNER_HIT.min(self.rect.h / 4);
+        if hit_x < 4 || hit_y < 4 {
+            return None;
+        }
+        let cx = if client_pt.0 <= hit_x {
+            -1
+        } else if client_pt.0 >= self.rect.w - hit_x {
+            1
+        } else {
+            return None;
+        };
+        let cy = if client_pt.1 <= hit_y {
+            -1
+        } else if client_pt.1 >= self.rect.h - hit_y {
+            1
+        } else {
+            return None;
+        };
+        Some((cx, cy))
+    }
+
+    #[cfg(test)]
     pub(super) fn begin_drag(&mut self, client_pt: Point, monitors: Vec<Monitor>) {
-        self.grab = Some(PinGrab { offset: client_pt, monitors });
+        self.grab = Some(PinGrab::Move { offset: client_pt, monitors, peers: vec![] });
+    }
+
+    pub(super) fn begin_drag_with_peers(&mut self, client_pt: Point, monitors: Vec<Monitor>, peers: Vec<Area>) {
+        if let Some((cx, cy)) = self.corner_at(client_pt) {
+            let anchor = (if cx > 0 { self.rect.x } else { self.rect.x + self.rect.w }, if cy > 0 { self.rect.y } else { self.rect.y + self.rect.h });
+            // Preserve click offset from the true corner edge so resizing begins with zero jump.
+            let offset = (if cx > 0 { self.rect.w - client_pt.0 } else { -client_pt.0 }, if cy > 0 { self.rect.h - client_pt.1 } else { -client_pt.1 });
+            self.grab = Some(PinGrab::Resize { corner: (cx, cy), anchor, offset });
+        } else {
+            self.grab = Some(PinGrab::Move { offset: client_pt, monitors, peers });
+        }
     }
 
     pub(super) fn end_drag(&mut self) -> bool {
@@ -46,14 +89,47 @@ impl PinState {
     }
 
     pub(super) fn drag_to(&mut self, cursor: Point) -> bool {
-        let Some(grab) = &self.grab else { return false };
-        let raw = Area { x: cursor.0 - grab.offset.0, y: cursor.1 - grab.offset.1, w: self.rect.w, h: self.rect.h };
-        let next = snap_rect(raw, &grab.monitors);
-        if next == self.rect {
-            return false;
+        let Some(grab) = self.grab.clone() else { return false };
+        match grab {
+            PinGrab::Move { offset, monitors, peers } => {
+                let raw = Area { x: cursor.0 - offset.0, y: cursor.1 - offset.1, w: self.rect.w, h: self.rect.h };
+                let next = snap_rect_with_peers(raw, &monitors, &peers);
+                if next == self.rect {
+                    return false;
+                }
+                self.rect = next;
+                true
+            }
+            PinGrab::Resize { corner: (cx, cy), anchor, offset } => {
+                let edge_x = cursor.0 + offset.0;
+                let edge_y = cursor.1 + offset.1;
+                let dx = ((edge_x - anchor.0) * cx).max(MIN_DIM) as f64;
+                let dy = ((edge_y - anchor.1) * cy).max(MIN_DIM) as f64;
+                let sx = dx / self.orig.0 as f64;
+                let sy = dy / self.orig.1 as f64;
+                let max_scale = max_scale_for(self.orig.0, self.orig.1);
+                let next_scale = (sx.max(sy) as f32).clamp(MIN_SCALE, max_scale);
+                let (mut w, mut h) =
+                    (((self.orig.0 as f64 * next_scale as f64).round() as i32).clamp(MIN_DIM, MAX_DIM), ((self.orig.1 as f64 * next_scale as f64).round() as i32).clamp(MIN_DIM, MAX_DIM));
+                if w as i64 * h as i64 > MAX_PIXELS {
+                    w = ((self.orig.0 as f64 * next_scale as f64).floor() as i32).clamp(MIN_DIM, MAX_DIM);
+                    h = ((self.orig.1 as f64 * next_scale as f64).floor() as i32).clamp(MIN_DIM, MAX_DIM);
+                }
+                if w as i64 * h as i64 > MAX_PIXELS {
+                    return false;
+                }
+                let x = if cx > 0 { anchor.0 } else { anchor.0 - w };
+                let y = if cy > 0 { anchor.1 } else { anchor.1 - h };
+                let next_rect = Area { x, y, w, h };
+                if next_rect == self.rect {
+                    return false;
+                }
+                self.scale = next_scale;
+                self.rect = next_rect;
+                self.show_hud(format!("{}%", (next_scale * 100.0).round() as i32));
+                true
+            }
         }
-        self.rect = next;
-        true
     }
 
     pub(super) fn zoom(&mut self, delta: i16, at: Point) -> bool {
@@ -72,13 +148,14 @@ impl PinState {
             return false;
         }
         let next_rect = anchor_rect(self.rect, w, h, at);
-        self.scale = next_scale;
         if next_rect == self.rect {
             return false;
         }
+        self.scale = next_scale;
         self.rect = next_rect;
-        if let Some(grab) = &mut self.grab {
-            grab.offset = (at.0 - next_rect.x, at.1 - next_rect.y);
+        self.show_hud(format!("{}%", (next_scale * 100.0).round() as i32));
+        if let Some(PinGrab::Move { offset, .. }) = &mut self.grab {
+            *offset = (at.0 - next_rect.x, at.1 - next_rect.y);
         }
         true
     }
@@ -90,6 +167,9 @@ impl PinState {
         let changed = next_rect != self.rect;
         self.scale = 1.0;
         self.rect = next_rect;
+        if changed {
+            self.show_hud("100%".into());
+        }
         changed
     }
 
@@ -101,8 +181,78 @@ impl PinState {
         let steps = (delta as f32 / WHEEL_UNIT).clamp(-64.0, 64.0);
         self.opacity = (self.opacity + steps * OPACITY_STEP).clamp(MIN_OPACITY, 1.0);
         let next = self.alpha();
-        (next != old).then_some(next)
+        if next != old {
+            self.show_hud(format!("α {}%", (self.opacity * 100.0).round() as i32));
+            Some(next)
+        } else {
+            None
+        }
     }
+
+    /// Ensures the pin retains a grabbable overlap with at least one monitor (never lost in a staggered gap or unplugged monitor).
+    pub(super) fn clamp_to_monitors(&mut self, monitors: &[Monitor]) -> bool {
+        if monitors.is_empty() {
+            return false;
+        }
+        let min_vis_w = self.rect.w.min(48);
+        let min_vis_h = self.rect.h.min(48);
+        let visible = monitors.iter().any(|m| {
+            let ox = (self.rect.x + self.rect.w).min(m.x + m.w) - self.rect.x.max(m.x);
+            let oy = (self.rect.y + self.rect.h).min(m.y + m.h) - self.rect.y.max(m.y);
+            ox >= min_vis_w && oy >= min_vis_h
+        });
+        if visible {
+            return false;
+        }
+        let cx = self.rect.x as i64 + self.rect.w as i64 / 2;
+        let cy = self.rect.y as i64 + self.rect.h as i64 / 2;
+        let target = monitors
+            .iter()
+            .min_by_key(|m| {
+                let nx = cx.clamp(m.x as i64, (m.x + m.w) as i64);
+                let ny = cy.clamp(m.y as i64, (m.y + m.h) as i64);
+                (cx - nx).pow(2) + (cy - ny).pow(2)
+            })
+            .unwrap();
+        let max_x = target.x + target.w - min_vis_w;
+        let min_x = target.x - self.rect.w + min_vis_w;
+        let max_y = target.y + target.h - min_vis_h;
+        let min_y = target.y - self.rect.h + min_vis_h;
+        let next = Area { x: self.rect.x.clamp(min_x.min(max_x), max_x), y: self.rect.y.clamp(min_y.min(max_y), max_y), ..self.rect };
+        if next == self.rect {
+            return false;
+        }
+        self.rect = next;
+        true
+    }
+
+    pub(super) fn show_hud(&mut self, label: String) {
+        self.hud = Some((label, Instant::now() + HUD_TTL));
+    }
+
+    pub(super) fn hud_label(&self, now: Instant) -> Option<&str> {
+        self.hud.as_ref().filter(|(_, until)| *until > now).map(|(s, _)| s.as_str())
+    }
+
+    pub(super) fn clear_expired_hud(&mut self, now: Instant) -> bool {
+        if self.hud.as_ref().is_some_and(|(_, until)| *until <= now) {
+            self.hud = None;
+            true
+        } else {
+            false
+        }
+    }
+}
+
+/// Centers a newly pinned image on `m`, auto-fitting to 85% of the monitor if oversized.
+pub(super) fn fit_on_monitor(orig_w: u32, orig_h: u32, m: &Monitor) -> Area {
+    let (ow, oh) = (orig_w.max(MIN_DIM as u32) as f64, orig_h.max(MIN_DIM as u32) as f64);
+    let max_w = (m.w as f64 * 0.85).max(MIN_DIM as f64);
+    let max_h = (m.h as f64 * 0.85).max(MIN_DIM as f64);
+    let k = (max_w / ow).min(max_h / oh).min(1.0);
+    let w = (ow * k).round().max(MIN_DIM as f64) as i32;
+    let h = (oh * k).round().max(MIN_DIM as f64) as i32;
+    Area { x: m.x + (m.w - w) / 2, y: m.y + (m.h - h) / 2, w, h }
 }
 
 fn max_scale_for(orig_w: i32, orig_h: i32) -> f32 {
@@ -110,7 +260,7 @@ fn max_scale_for(orig_w: i32, orig_h: i32) -> f32 {
     let by_w = MAX_DIM as f64 / w;
     let by_h = MAX_DIM as f64 / h;
     let by_area = (MAX_PIXELS as f64 / (w * h)).sqrt();
-    (by_w.min(by_h).min(by_area) as f32).clamp(1.0, MAX_SCALE)
+    (by_w.min(by_h).min(by_area) as f32).clamp(MIN_SCALE, MAX_SCALE)
 }
 
 fn anchor_rect(rect: Area, w: i32, h: i32, at: Point) -> Area {
@@ -140,7 +290,12 @@ fn soft_offset(dist: i64, lock: i64, range: i64) -> i64 {
     }
 }
 
+#[cfg(test)]
 pub(super) fn snap_rect(raw: Area, monitors: &[Monitor]) -> Area {
+    snap_rect_with_peers(raw, monitors, &[])
+}
+
+pub(super) fn snap_rect_with_peers(raw: Area, monitors: &[Monitor], peers: &[Area]) -> Area {
     let (rx0, ry0) = (raw.x as i64, raw.y as i64);
     let (rx1, ry1) = (rx0 + raw.w as i64, ry0 + raw.h as i64);
     let mut best_x: Option<(i64, i64, i64, i64)> = None;
@@ -151,6 +306,7 @@ pub(super) fn snap_rect(raw: Area, monitors: &[Monitor]) -> Area {
             *best = Some((ad, dist, lock, range));
         }
     };
+    let mut peer_scale = 1.0_f32;
     for m in monitors {
         if m.w <= 0 || m.h <= 0 {
             continue;
@@ -160,6 +316,9 @@ pub(super) fn snap_rect(raw: Area, monitors: &[Monitor]) -> Area {
         let range = ((SNAP_RANGE * s).round() as i64).max(lock + 1);
         let (mx0, my0) = (m.x as i64, m.y as i64);
         let (mx1, my1) = (mx0 + m.w as i64, my0 + m.h as i64);
+        if rx0 + raw.w as i64 / 2 >= mx0 && rx0 + raw.w as i64 / 2 < mx1 && ry0 + raw.h as i64 / 2 >= my0 && ry0 + raw.h as i64 / 2 < my1 {
+            peer_scale = s;
+        }
         if ry0 < my1 + range && ry1 > my0 - range {
             consider(&mut best_x, rx0 - mx0, lock, range);
             consider(&mut best_x, rx1 - mx1, lock, range);
@@ -167,6 +326,24 @@ pub(super) fn snap_rect(raw: Area, monitors: &[Monitor]) -> Area {
         if rx0 < mx1 + range && rx1 > mx0 - range {
             consider(&mut best_y, ry0 - my0, lock, range);
             consider(&mut best_y, ry1 - my1, lock, range);
+        }
+    }
+    let p_lock = (SNAP_LOCK * 0.75 * peer_scale).round().max(1.0) as i64;
+    let p_range = ((SNAP_RANGE * 0.75 * peer_scale).round() as i64).max(p_lock + 1);
+    for peer in peers {
+        let (px0, py0) = (peer.x as i64, peer.y as i64);
+        let (px1, py1) = (px0 + peer.w as i64, py0 + peer.h as i64);
+        if ry0 < py1 + p_range && ry1 > py0 - p_range {
+            consider(&mut best_x, rx0 - px1, p_lock, p_range);
+            consider(&mut best_x, rx1 - px0, p_lock, p_range);
+            consider(&mut best_x, rx0 - px0, p_lock, p_range);
+            consider(&mut best_x, rx1 - px1, p_lock, p_range);
+        }
+        if rx0 < px1 + p_range && rx1 > px0 - p_range {
+            consider(&mut best_y, ry0 - py1, p_lock, p_range);
+            consider(&mut best_y, ry1 - py0, p_lock, p_range);
+            consider(&mut best_y, ry0 - py0, p_lock, p_range);
+            consider(&mut best_y, ry1 - py1, p_lock, p_range);
         }
     }
     let x = match best_x {
@@ -355,5 +532,32 @@ mod tests {
         // Pull past seam onto right monitor (raw.x = 40 -> completely free at x = 40).
         assert!(pin.drag_to((90, 220)));
         assert_eq!(pin.rect.x, 40);
+    }
+
+    #[test]
+    fn corner_resize_preserves_aspect_ratio_and_peer_snap_and_gap_clamp() {
+        let monitors = dual_monitors();
+        let mut pin = PinState::new(Area { x: 100, y: 100, w: 200, h: 100 }, 200, 100);
+        assert_eq!(pin.corner_at((4, 4)), Some((-1, -1)));
+        assert_eq!(pin.corner_at((196, 96)), Some((1, 1)));
+        assert_eq!(pin.corner_at((100, 50)), None);
+
+        // Dragging bottom-right corner scales 2:1 while pinning top-left at (100, 100), with zero initial jump.
+        pin.begin_drag_with_peers((196, 96), monitors.clone(), vec![]);
+        assert!(!pin.drag_to((296, 196)), "initial press position must not jump the corner");
+        assert!(pin.drag_to((396, 196)));
+        assert_eq!(pin.rect, Area { x: 100, y: 100, w: 300, h: 150 });
+        assert_eq!(pin.hud_label(Instant::now()), Some("150%"));
+        pin.end_drag();
+
+        // Peer snapping aligns cleanly edge-to-edge with another pin.
+        let peer = Area { x: 400, y: 200, w: 200, h: 100 };
+        let snapped = snap_rect_with_peers(Area { x: 604, y: 202, w: 180, h: 90 }, &monitors, &[peer]);
+        assert_eq!((snapped.x, snapped.y), (600, 200));
+
+        // Stranded off-screen pin clamps back onto nearest monitor cleanly.
+        let mut stranded = PinState::new(Area { x: -4000, y: 3000, w: 200, h: 100 }, 200, 100);
+        assert!(stranded.clamp_to_monitors(&monitors));
+        assert!(stranded.rect.x + stranded.rect.w > -1920 && stranded.rect.y < 880);
     }
 }

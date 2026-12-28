@@ -1,12 +1,41 @@
 //! Win32 resources stay on the owning UI thread. The procedure only queues input.
 use super::*;
 use smooth_platform::util::{hwnd, id};
+use std::cell::Cell;
+use std::time::Instant;
 use windows::{
     core::{w, Error, Result, PCWSTR},
-    Win32::{Foundation::*, Graphics::Gdi::*, System::LibraryLoader::GetModuleHandleW, System::SystemServices::MK_CONTROL, UI::WindowsAndMessaging::*},
+    Win32::{Foundation::*, Graphics::Gdi::*, System::LibraryLoader::GetModuleHandleW, System::SystemServices::MK_CONTROL, UI::Input::Ime::*, UI::WindowsAndMessaging::*},
 };
 
 const CLASS: PCWSTR = w!("MonolithSnip");
+
+thread_local! {
+    static HIGH_SURROGATE: Cell<u16> = const { Cell::new(0) };
+    // 0: move (IDC_SIZEALL), 1: NWSE diagonal, 2: NESW diagonal
+    static PIN_CURSOR: Cell<u8> = const { Cell::new(0) };
+}
+
+pub(super) fn set_pin_cursor(corner: Option<(i32, i32)>) {
+    let mode = match corner {
+        Some((-1, -1)) | Some((1, 1)) => 1,
+        Some((1, -1)) | Some((-1, 1)) => 2,
+        _ => 0,
+    };
+    if PIN_CURSOR.replace(mode) != mode {
+        let id = match mode {
+            1 => IDC_SIZENWSE,
+            2 => IDC_SIZENESW,
+            _ => IDC_SIZEALL,
+        };
+        unsafe {
+            if let Ok(c) = LoadCursorW(None, id) {
+                SetCursor(Some(c));
+            }
+        }
+    }
+}
+
 fn register() -> Result<()> {
     unsafe {
         let wc =
@@ -20,6 +49,42 @@ fn register() -> Result<()> {
 unsafe fn is_pin(h: HWND) -> bool {
     unsafe { GetWindowLongW(h, GWL_EXSTYLE) as u32 & WS_EX_NOACTIVATE.0 != 0 }
 }
+
+unsafe fn ime_string(c: HIMC, kind: IME_COMPOSITION_STRING) -> Option<String> {
+    unsafe {
+        let bytes = ImmGetCompositionStringW(c, kind, None, 0);
+        if bytes < 0 {
+            return None;
+        }
+        if bytes == 0 {
+            return Some(String::new());
+        }
+        let mut buf = vec![0u16; bytes as usize / 2];
+        let got = ImmGetCompositionStringW(c, kind, Some(buf.as_mut_ptr() as *mut _), bytes as u32);
+        if got < 0 {
+            return None;
+        }
+        buf.truncate(got as usize / 2);
+        Some(String::from_utf16_lossy(&buf))
+    }
+}
+
+unsafe fn ime_cursor(c: HIMC, text: &str) -> usize {
+    let pos = unsafe { ImmGetCompositionStringW(c, GCS_CURSORPOS, None, 0) };
+    if pos <= 0 {
+        return 0;
+    }
+    let utf16_pos = pos as usize;
+    let mut units = 0;
+    for (i, ch) in text.chars().enumerate() {
+        if units >= utf16_pos {
+            return i;
+        }
+        units += ch.len_utf16();
+    }
+    text.chars().count()
+}
+
 unsafe extern "system" fn proc(h: HWND, m: u32, w: WPARAM, l: LPARAM) -> LRESULT {
     unsafe {
         let p = (l.0 as i16 as i32, (l.0 >> 16) as i16 as i32);
@@ -32,6 +97,7 @@ unsafe extern "system" fn proc(h: HWND, m: u32, w: WPARAM, l: LPARAM) -> LRESULT
             WM_MOUSEACTIVATE if is_pin(h) => return LRESULT(MA_NOACTIVATE as isize),
             WM_LBUTTONDOWN => Input::Down(p),
             WM_LBUTTONDBLCLK => Input::Double(p),
+            WM_MBUTTONDOWN => Input::Middle(p),
             WM_LBUTTONUP => Input::Up(p),
             WM_MOUSEMOVE => Input::Move(p),
             WM_MOUSEWHEEL => {
@@ -39,10 +105,64 @@ unsafe extern "system" fn proc(h: HWND, m: u32, w: WPARAM, l: LPARAM) -> LRESULT
                 let ctrl = (w.0 as u32 & MK_CONTROL.0) != 0 || win::held(VK_CONTROL);
                 Input::Wheel(delta, p, ctrl)
             }
-            WM_KEYDOWN if !win::held(VK_MENU) && !win::held(VK_SHIFT) && (l.0 & (1 << 30) == 0 || matches!(VIRTUAL_KEY(w.0 as u16), VK_LEFT | VK_RIGHT | VK_UP | VK_DOWN)) => {
-                Input::Key(w.0 as u16, win::held(VK_CONTROL))
+            WM_KEYDOWN => {
+                let vk = w.0 as u16;
+                if vk == VK_PROCESSKEY.0 || win::held(VK_MENU) {
+                    return LRESULT(0);
+                }
+                let repeat = (l.0 & (1 << 30)) != 0;
+                let allow_repeat = matches!(VIRTUAL_KEY(vk), VK_LEFT | VK_RIGHT | VK_UP | VK_DOWN | VK_BACK | VK_DELETE);
+                if repeat && !allow_repeat {
+                    return LRESULT(0);
+                }
+                let ctrl = win::held(VK_CONTROL);
+                if win::held(VK_SHIFT) {
+                    Input::ShiftKey(vk, ctrl)
+                } else {
+                    Input::Key(vk, ctrl)
+                }
             }
-            WM_KEYDOWN => return LRESULT(0),
+            WM_IME_SETCONTEXT if !is_pin(h) => {
+                let flags = l.0 & !(ISC_SHOWUICOMPOSITIONWINDOW as isize);
+                return DefWindowProcW(h, m, w, LPARAM(flags));
+            }
+            WM_IME_STARTCOMPOSITION if !is_pin(h) => return LRESULT(0),
+            WM_IME_COMPOSITION if !is_pin(h) => {
+                let flags = l.0 as u32;
+                let c = ImmGetContext(h);
+                if !c.is_invalid() {
+                    if flags & GCS_RESULTSTR.0 != 0 {
+                        if let Some(s) = ime_string(c, GCS_RESULTSTR) {
+                            win::push(win::Ev::Snip(id(h), Input::Ime(win::Ime::Commit(s))));
+                        }
+                    }
+                    if flags & GCS_COMPSTR.0 != 0 {
+                        if let Some(s) = ime_string(c, GCS_COMPSTR) {
+                            let cur = ime_cursor(c, &s);
+                            win::push(win::Ev::Snip(id(h), Input::Ime(win::Ime::Preedit(s, cur))));
+                        }
+                    } else if flags == 0 {
+                        win::push(win::Ev::Snip(id(h), Input::Ime(win::Ime::Preedit(String::new(), 0))));
+                    }
+                    let _ = ImmReleaseContext(h, c);
+                }
+                return LRESULT(0);
+            }
+            WM_IME_ENDCOMPOSITION if !is_pin(h) => Input::Ime(win::Ime::End),
+            WM_CHAR if !is_pin(h) => {
+                let u = w.0 as u16;
+                if (0xD800..0xDC00).contains(&u) {
+                    HIGH_SURROGATE.set(u);
+                    return LRESULT(0);
+                }
+                let pair = [HIGH_SURROGATE.take(), u];
+                let slice = if (0xDC00..0xE000).contains(&u) { &pair[..] } else { &pair[1..] };
+                if let Some(Ok(ch)) = char::decode_utf16(slice.iter().copied()).next() {
+                    Input::Char(ch)
+                } else {
+                    return LRESULT(0);
+                }
+            }
             WM_CAPTURECHANGED => Input::Lost,
             WM_KILLFOCUS | WM_CANCELMODE => Input::Interrupted,
             WM_CLOSE | WM_RBUTTONDOWN => Input::Cancel,
@@ -57,7 +177,12 @@ unsafe extern "system" fn proc(h: HWND, m: u32, w: WPARAM, l: LPARAM) -> LRESULT
                 Input::Cancel
             }
             WM_SETCURSOR if is_pin(h) => {
-                if let Ok(c) = LoadCursorW(None, IDC_SIZEALL) {
+                let cid = match PIN_CURSOR.get() {
+                    1 => IDC_SIZENWSE,
+                    2 => IDC_SIZENESW,
+                    _ => IDC_SIZEALL,
+                };
+                if let Ok(c) = LoadCursorW(None, cid) {
                     SetCursor(Some(c));
                 }
                 return LRESULT(1);
@@ -89,8 +214,16 @@ impl Window {
             let window = Self(id(h));
             if pin {
                 SetLayeredWindowAttributes(h, COLORREF(0), 255, LWA_ALPHA)?;
+            } else {
+                // Keep IME off by default so Chinese IME never hijacks single-letter tool shortcuts.
+                let _ = ImmAssociateContextEx(h, HIMC::default(), 0);
             }
             Ok(window)
+        }
+    }
+    pub(super) fn set_ime(&self, on: bool) {
+        unsafe {
+            let _ = ImmAssociateContextEx(hwnd(self.0), HIMC::default(), if on { IACE_DEFAULT } else { 0 });
         }
     }
     pub(super) fn canvas(&self, w: i32, h: i32) -> Result<Buffer> {
@@ -247,6 +380,7 @@ fn text(dc: HDC, a: Area, s: &str, c: u32) {
 pub(super) struct Glass {
     region: Area,
     pixels: Pixels,
+    badge: Option<(Area, Area, Pixels)>,
 }
 
 fn pill(dc: HDC, a: Area, c: u32) {
@@ -260,43 +394,171 @@ fn pill(dc: HDC, a: Area, c: u32) {
     }
 }
 
+fn blend_over(dst: &mut Pixels, dst_origin: (i32, i32), src_area: Area, src_pm: &[u8]) {
+    if src_area.w <= 0 || src_area.h <= 0 || dst.w == 0 || dst.h == 0 {
+        return;
+    }
+    let sw = src_area.w as usize;
+    let dw = dst.w as i32;
+    let dh = dst.h as i32;
+    let dst_stride = dst.w as usize * 4;
+    for (sy, row) in src_pm.chunks_exact(sw * 4).take(src_area.h as usize).enumerate() {
+        let dy = src_area.y - dst_origin.1 + sy as i32;
+        if dy < 0 || dy >= dh {
+            continue;
+        }
+        let drow = &mut dst.bgra[dy as usize * dst_stride..(dy as usize + 1) * dst_stride];
+        for (sx, src) in row.as_chunks::<4>().0.iter().enumerate() {
+            let dx = src_area.x - dst_origin.0 + sx as i32;
+            if dx < 0 || dx >= dw {
+                continue;
+            }
+            let inv = 255 - src[3] as u16;
+            let dst_px = &mut drow[dx as usize * 4..dx as usize * 4 + 4];
+            for c in 0..3 {
+                dst_px[c] = src[c].saturating_add(((dst_px[c] as u16 * inv + 127) / 255) as u8);
+            }
+            dst_px[3] = 255;
+        }
+    }
+}
+
+/// Optical floating text & icon helpers aligned 1:1 with `views::island` (micro-elevation shadow for crisp readability
+/// across both the top OLED obsidian crown and clear lower Liquid Glass).
+fn gtext(p: &smooth_compose::Painter, s: &str, r: smooth_core::Rect, size: f32, weight: u16, align: smooth_compose::Align, col: smooth_core::color::Color) {
+    use smooth_compose::TextStyle;
+    let back = smooth_core::color::Color::BLACK.alpha(0.42 * col.a);
+    p.text(s, r.offset(0.0, 0.75), TextStyle { size, weight, align, color: back, wrap: false });
+    p.text(s, r, TextStyle { size, weight, align, color: col, wrap: false });
+}
+
+fn gicon(p: &smooth_compose::Painter, glyph: char, r: smooth_core::Rect, size: f32, col: smooth_core::color::Color) {
+    let back = smooth_core::color::Color::BLACK.alpha(0.38 * col.a);
+    p.icon(glyph, r.offset(0.0, 0.7), size, back);
+    p.icon(glyph, r, size, col);
+}
+
+fn draw_tool_glyph(p: &smooth_compose::Painter, tool: Tool, box_r: smooth_core::Rect, col: smooth_core::color::Color) {
+    use crate::ui::g;
+    use smooth_compose::Align;
+    use smooth_core::{color::Color, rect};
+    let cx = box_r.cx();
+    let cy = box_r.cy();
+    let shadow = Color::BLACK.alpha(0.38 * col.a);
+    match tool {
+        Tool::Select => {
+            let draw = |oy: f32, c: Color| {
+                let (l, t, r, b) = (cx - 5.5, cy - 4.8 + oy, cx + 5.5, cy + 4.8 + oy);
+                let (arm, th) = (3.8, 1.45);
+                p.fill(rect(l, t, arm, th), 0.6, c);
+                p.fill(rect(l, t, th, arm), 0.6, c);
+                p.fill(rect(r - arm, t, arm, th), 0.6, c);
+                p.fill(rect(r - th, t, th, arm), 0.6, c);
+                p.fill(rect(l, b - th, arm, th), 0.6, c);
+                p.fill(rect(l, b - arm, th, arm), 0.6, c);
+                p.fill(rect(r - arm, b - th, arm, th), 0.6, c);
+                p.fill(rect(r - th, b - arm, th, arm), 0.6, c);
+            };
+            draw(0.7, shadow);
+            draw(0.0, col);
+        }
+        Tool::Rect => {
+            let r = rect(cx - 5.5, cy - 4.2, 11.0, 8.4);
+            p.stroke(r.offset(0.0, 0.7), 2.1, 1.45, shadow);
+            p.stroke(r, 2.1, 1.45, col);
+        }
+        Tool::Arrow => {
+            gicon(p, '\u{E8AD}', box_r, 12.5, col);
+        }
+        Tool::Brush => {
+            gicon(p, g::EDIT, box_r, 13.0, col);
+        }
+        Tool::Text => {
+            gtext(p, "T", box_r.offset(0.0, -0.5), 14.0, 700, Align::Center, col);
+        }
+        Tool::Mosaic => {
+            // Crisp 3x2 mosaic pixelation grid
+            let draw = |oy: f32, hi: Color, lo: Color| {
+                let (x0, y0, cell, gap) = (cx - 5.4, cy - 3.6 + oy, 3.1, 0.75);
+                for row in 0..2 {
+                    for col_i in 0..3 {
+                        let c = if (row + col_i) % 2 == 0 { hi } else { lo };
+                        p.fill(rect(x0 + col_i as f32 * (cell + gap), y0 + row as f32 * (cell + gap), cell, cell), 0.7, c);
+                    }
+                }
+            };
+            draw(0.7, shadow, shadow.alpha(0.5));
+            draw(0.0, col, col.alpha(0.36));
+        }
+        Tool::Redact => {
+            // Solid opaque privacy mask bar (visually distinct from checkerboard Mosaic)
+            let r = rect(cx - 6.0, cy - 3.8, 12.0, 7.6);
+            p.fill(r.offset(0.0, 0.7), 2.4, shadow);
+            p.fill(r, 2.4, col);
+            let bar = rect(cx - 3.4, cy - 0.7, 6.8, 1.4);
+            p.fill(bar, 0.7, Color::BLACK.alpha(0.65));
+        }
+    }
+}
+
 impl Editor {
-    fn glass_background(&self, bar: Area) -> Glass {
-        let scale = self.scale();
-        let pad = (32. * scale).ceil() as i32;
-        let bounds = self.layout.bounds;
-        let x = (bar.x - pad).max(0);
-        let y = (bar.y - pad).max(0);
-        let region = Area { x, y, w: (bar.x + bar.w + pad).min(bounds.w) - x, h: (bar.y + bar.h + pad).min(bounds.h) - y };
-        let mut bgra = Vec::with_capacity((region.w * region.h * 4) as usize);
-        let a = self.selection;
-        for row in y..y + region.h {
-            for col in x..x + region.w {
-                let (src, x, y) = if a.contains((col, row)) {
-                    if let Some(p) = &self.flat {
-                        (p, col - a.x, row - a.y)
+    fn sample_backdrop(&self, region: Area) -> Vec<u8> {
+        let rw = region.w.max(0) as usize;
+        let rh = region.h.max(0) as usize;
+        let mut bgra = Vec::with_capacity(rw * rh * 4);
+        let a = if self.selection.valid() { self.selection } else { self.snap_hover.unwrap_or_default() };
+        for row in region.y..region.y + region.h {
+            for col in region.x..region.x + region.w {
+                let (src, x, y) = if a.valid() && a.contains((col, row)) {
+                    if self.selection.valid() {
+                        if let Some(p) = &self.flat {
+                            (p, col - a.x, row - a.y)
+                        } else {
+                            (&self.frame.0, col, row)
+                        }
                     } else {
                         (&self.frame.0, col, row)
                     }
                 } else {
                     (&self.shade, col, row)
                 };
-                let i = ((y * src.w as i32 + x) * 4) as usize;
-                bgra.extend_from_slice(&src.bgra[i..i + 4]);
+                if src.w == 0 || src.h == 0 {
+                    bgra.extend_from_slice(&[0, 0, 0, 255]);
+                    continue;
+                }
+                let cx = x.clamp(0, src.w as i32 - 1) as usize;
+                let cy = y.clamp(0, src.h as i32 - 1) as usize;
+                let i = (cy * src.w as usize + cx) * 4;
+                if let Some(px) = src.bgra.get(i..i + 4) {
+                    bgra.extend_from_slice(px);
+                } else {
+                    bgra.extend_from_slice(&[0, 0, 0, 255]);
+                }
             }
         }
-        // A thin neutral glaze keeps white lettering legible on white documents.
-        let shape = smooth_compose::Shape { rect: smooth_core::rect((bar.x - x) as f32, (bar.y - y) as f32, bar.w as f32, bar.h as f32), radius: bar.h as f32 / 2. };
-        let mut ink = Vec::with_capacity((bar.w * bar.h * 4) as usize);
-        for row in 0..bar.h {
-            let alpha = (48 + 68 * row / bar.h) as u8;
-            for _ in 0..bar.w {
-                ink.extend_from_slice(&[12, 8, 5, alpha]);
-            }
-        }
-        smooth_compose::optics::composite_preview(&mut bgra, region.w, region.h, shape, &[], scale, true, 0.5, &ink);
-        Glass { region, pixels: Pixels { w: region.w as u32, h: region.h as u32, bgra } }
+        bgra
     }
+
+    fn liquid_capsule(&self, target: Area) -> (Area, Pixels) {
+        let scale = self.scale();
+        let pad = (32. * scale).ceil() as i32;
+        let bounds = self.layout.bounds;
+        let x = (target.x - pad).max(0);
+        let y = (target.y - pad).max(0);
+        let region = Area { x, y, w: (target.x + target.w + pad).min(bounds.w) - x, h: (target.y + target.h + pad).min(bounds.h) - y };
+        let mut bgra = self.sample_backdrop(region);
+        // Align 1:1 with Monolith's Top-Obsidian-to-Liquid-Glass Dynamic Island (`dark = true`, `density = 0.62`, zero muddy glaze).
+        let shape = smooth_compose::Shape { rect: smooth_core::rect((target.x - x) as f32, (target.y - y) as f32, target.w as f32, target.h as f32), radius: target.h as f32 * 0.5 };
+        let empty = vec![0u8; (target.w * target.h * 4) as usize];
+        smooth_compose::optics::composite_preview(&mut bgra, region.w, region.h, shape, &[], scale, true, 0.62, &empty);
+        (region, Pixels { w: region.w as u32, h: region.h as u32, bgra })
+    }
+
+    fn glass_background(&self, bar: Area) -> Glass {
+        let (region, pixels) = self.liquid_capsule(bar);
+        Glass { region, pixels, badge: None }
+    }
+
     fn controls(&self, bar: Area) -> Result<Vec<u8>> {
         use crate::ui::g;
         use smooth_compose::{Align, TextStyle};
@@ -306,15 +568,58 @@ impl Editor {
         };
         let k = self.scale().min(bar.w as f32 / edit::width() as f32);
         let white = Color::WHITE;
-        let blue = rgb(0x9aedff);
+        let obsidian = rgb(0x090b10);
+        let amber = rgb(0xfbbf24);
         self.gfx.offscreen(bar.w as u32, bar.h as u32, k, |p| {
             let area = p.area();
-            let style = |size, color| TextStyle { size, weight: 480, align: Align::Center, color, wrap: false };
-            p.stroke_gradient(area, area.h / 2., 1. / k, &[(0., white.alpha(0.60)), (0.38, white.alpha(0.11)), (1., blue.alpha(0.45))], false);
+            // Whisper-fine achromatic crystal specular rim aligned with `views::island` (zero cyan tint).
+            p.stroke_gradient(area.inset(0.4, 0.4), area.h * 0.5 - 0.4, 0.85, &[(0.0, white.alpha(0.24)), (0.36, white.alpha(0.06)), (0.72, white.alpha(0.04)), (1.0, white.alpha(0.14))], false);
             if !self.selection.valid() {
-                let help =
-                    if self.layout.outputs.len() == 1 { "拖动框选       Tab 跨屏       Ctrl + A 全屏       Esc 取消" } else { "跨屏框选       Ctrl + A 当前屏       Esc 取消" };
-                p.text(self.error.unwrap_or(help), area, style(13., white));
+                if let Some(err) = self.error {
+                    let tw = p.measure(err, 12.5, 600);
+                    let total = 14.0 + tw;
+                    let x0 = area.cx() - total * 0.5;
+                    p.circle(x0 + 4.0, area.cy(), 3.5, amber);
+                    gtext(p, err, rect(x0 + 14.0, 0.0, tw + 4.0, area.h), 12.5, 600, Align::Left, white);
+                    return;
+                }
+                let items: &[(&str, &str)] = if self.layout.outputs.len() == 1 {
+                    if self.snap_levels > 1 {
+                        &[("", "单击吸附"), ("滚轮", "切层级"), ("Tab", "跨屏"), ("Esc", "取消")]
+                    } else {
+                        &[("", "单击吸附 / 拖动框选"), ("Tab", "跨屏"), ("Ctrl+A", "全屏"), ("Esc", "取消")]
+                    }
+                } else {
+                    &[("", "单击吸附 / 跨屏框选"), ("Ctrl+A", "当前屏"), ("Esc", "取消")]
+                };
+                let mut total = 0.0_f32;
+                let mut widths = Vec::with_capacity(items.len());
+                for (idx, (key, text_s)) in items.iter().enumerate() {
+                    if idx > 0 {
+                        total += 16.0;
+                    }
+                    let kw = if key.is_empty() { 0.0 } else { (p.measure(key, 11.0, 600) + 12.0).ceil() };
+                    let tw = p.measure(text_s, 12.0, 500).ceil();
+                    let w = if kw > 0.0 { kw + 6.0 + tw } else { tw };
+                    widths.push((kw, tw));
+                    total += w;
+                }
+                let mut x = area.cx() - total * 0.5;
+                for (idx, ((key, text_s), (kw, tw))) in items.iter().zip(widths).enumerate() {
+                    if idx > 0 {
+                        p.circle(x + 8.0, area.cy(), 1.3, white.alpha(0.32));
+                        x += 16.0;
+                    }
+                    if kw > 0.0 {
+                        let cap = rect(x, area.cy() - 10.5, kw, 21.0);
+                        p.fill(cap, 6.5, white.alpha(0.11));
+                        p.stroke_gradient(cap, 6.5, 0.8, &[(0.0, white.alpha(0.28)), (1.0, white.alpha(0.10))], false);
+                        gtext(p, key, cap, 11.0, 600, Align::Center, white.alpha(0.92));
+                        x += kw + 6.0;
+                    }
+                    gtext(p, text_s, rect(x, 0.0, tw + 2.0, area.h), 12.0, 500, Align::Left, white.alpha(0.86));
+                    x += tw;
+                }
                 return;
             }
             for (act, label, r) in bar.buttons() {
@@ -323,78 +628,271 @@ impl Editor {
                 let off = (act == Action::Undo && self.marks.is_empty()) || (act == Action::Redo && self.redo.is_empty());
                 let primary = act == Action::Copy;
                 let cell = rect((r.x - bar.x) as f32 / k, 0., r.w as f32 / k, area.h);
-                let inner = cell.inset(1.5, 5.);
-                if matches!(act, Action::Undo | Action::Close(_)) {
-                    p.fill(rect(cell.x, area.cy() - 8., 1. / k, 16.), 0.5, white.alpha(0.24));
+                let has_div = matches!(act, Action::Undo | Action::Ocr);
+                if has_div {
+                    p.fill(rect(cell.x + 0.5, area.cy() - 8.5, 1.0, 17.0), 0.5, white.alpha(0.15));
                 }
-                if primary || selected || (hover && !off) {
-                    let (top, base) = if primary {
-                        (rgb(0xd2f8ff), if hover { rgb(0x91ecff) } else { rgb(0x68d6ff) })
-                    } else if selected {
-                        (blue.alpha(0.32), blue.alpha(0.12))
-                    } else {
-                        (white.alpha(0.22), white.alpha(0.08))
-                    };
-                    let radius = inner.h / 2.;
-                    p.fill_gradient(inner, radius, &[(0., top), (1., base)], false);
-                    p.stroke_gradient(inner, radius, 1. / k, &[(0., white.alpha(0.7)), (0.5, white.alpha(0.08)), (1., blue.alpha(0.38))], false);
-                }
-                let color = if off {
-                    white.alpha(0.42)
-                } else if selected {
-                    blue
-                } else {
-                    white
+
+                // Concentric inner pill geometry (`outer R = 23`, `inset = 5` -> `inner R = 18`).
+                let inner = match act {
+                    Action::Pick(_) | Action::Undo | Action::Redo | Action::Close(_) => {
+                        let d = (area.h - 10.0).min(cell.w - if has_div { 5.0 } else { 3.0 }).max(18.0);
+                        let cx = cell.cx() + if has_div { 1.2 } else { 0.0 };
+                        rect(cx - d * 0.5, area.cy() - d * 0.5, d, d)
+                    }
+                    Action::Copy => cell.inset(1.0, 5.0),
+                    _ => cell.inset(2.0, 5.0),
                 };
+                let radius = inner.h * 0.5;
+
+                if primary {
+                    let (top, bot) = if hover { (white, white.alpha(0.92)) } else { (white.alpha(0.96), white.alpha(0.84)) };
+                    p.fill_gradient(inner, radius, &[(0.0, top), (1.0, bot)], false);
+                    p.stroke_gradient(inner, radius, 0.9, &[(0.0, white.alpha(0.85)), (0.5, white.alpha(0.25)), (1.0, white.alpha(0.45))], false);
+                } else if selected {
+                    p.fill(inner, radius, obsidian.alpha(0.18));
+                    p.fill_gradient(inner, radius, &[(0.0, white.alpha(0.24)), (1.0, white.alpha(0.11))], false);
+                    p.stroke_gradient(inner, radius, 0.9, &[(0.0, white.alpha(0.46)), (0.48, white.alpha(0.08)), (1.0, white.alpha(0.24))], true);
+                } else if hover && !off {
+                    p.fill_gradient(inner, radius, &[(0.0, white.alpha(0.15)), (1.0, white.alpha(0.07))], false);
+                    p.stroke_gradient(inner, radius, 0.85, &[(0.0, white.alpha(0.26)), (0.5, white.alpha(0.06)), (1.0, white.alpha(0.14))], true);
+                }
+
+                let fg = if off {
+                    white.alpha(0.32)
+                } else if selected || hover {
+                    white
+                } else {
+                    white.alpha(0.86)
+                };
+
                 match act {
-                    Action::Undo => p.icon('\u{e7a7}', cell, 15., color),
-                    Action::Redo => p.icon('\u{e7a6}', cell, 15., color),
-                    Action::Close(_) => p.icon(g::CLOSE, cell, 13., color),
-                    Action::Copy => {
-                        let dark = rgb(0x052235);
-                        p.icon(g::COPY, rect(cell.cx() - 23., 0., 16., area.h), 13., dark);
-                        p.text(label, rect(cell.cx() - 5., 0., 31., area.h), style(13., dark));
+                    Action::Pick(tool) => draw_tool_glyph(p, tool, inner, fg),
+                    Action::Undo => gicon(p, '\u{E7A7}', inner, 14.0, fg),
+                    Action::Redo => gicon(p, '\u{E7A6}', inner, 14.0, fg),
+                    Action::Close(_) => gicon(p, g::CLOSE, inner, 12.0, fg),
+                    Action::Ocr => {
+                        let tw = p.measure("OCR", 11.5, 600);
+                        let total = 13.0 + 3.5 + tw;
+                        let x0 = inner.cx() - total * 0.5;
+                        gicon(p, g::TEXT, rect(x0, inner.y, 13.0, inner.h), 12.0, fg);
+                        gtext(p, "OCR", rect(x0 + 16.5, inner.y, tw + 2.0, inner.h), 11.5, 600, Align::Left, fg);
                     }
                     Action::Pin => {
-                        p.text("贴图", rect(cell.x + 6., 0., 30., area.h), style(13., white));
-                        let key = rect(cell.x + 40., area.cy() - 10., 46., 20.);
-                        p.fill(key, 6., white.alpha(0.11));
-                        p.stroke(key, 6., 1. / k, white.alpha(0.24));
-                        p.text("Ctrl+X", key, style(11., white.alpha(0.96)));
+                        let tw = p.measure(label, 12.0, 500);
+                        let total = 13.0 + 3.5 + tw;
+                        let x0 = inner.cx() - total * 0.5;
+                        gicon(p, g::PIN, rect(x0, inner.y, 13.0, inner.h), 12.0, fg);
+                        gtext(p, label, rect(x0 + 16.5, inner.y, tw + 2.0, inner.h), 12.0, 500, Align::Left, fg);
                     }
-                    _ => p.text(label, cell, style(13., color)),
+                    Action::Copy => {
+                        let tw = p.measure(label, 12.5, 600);
+                        let total = 13.5 + 4.0 + tw;
+                        let x0 = inner.cx() - total * 0.5;
+                        p.icon(g::COPY, rect(x0, inner.y, 13.5, inner.h), 12.5, obsidian);
+                        p.text(label, rect(x0 + 17.5, inner.y, tw + 2.0, inner.h), TextStyle { size: 12.5, weight: 600, align: Align::Left, color: obsidian, wrap: false });
+                    }
+                    _ => gtext(p, label, inner, 12.0, 500, Align::Center, fg),
                 }
             }
         })
     }
+
     fn draw_bar(&self, dc: HDC) {
         let bar = self.toolbar();
         let mut cache = self.glass.borrow_mut();
         let glass = cache.get_or_insert_with(|| self.glass_background(bar));
         if let Ok(labels) = self.controls(bar) {
-            // The Win32 editor owns a CPU canvas. Only the small toolbar is read
-            // from Direct2D; its optical background remains cached on hover.
             let mut display = glass.pixels.clone();
-            for (dy, row) in labels.chunks_exact(bar.w as usize * 4).enumerate() {
-                let i = (((bar.y - glass.region.y) as usize + dy) * display.w as usize + (bar.x - glass.region.x) as usize) * 4;
-                for (src, dst) in row.as_chunks::<4>().0.iter().zip(display.bgra[i..i + row.len()].as_chunks_mut::<4>().0) {
-                    for c in 0..3 {
-                        dst[c] = src[c].saturating_add(((dst[c] as u16 * (255 - src[3] as u16) + 127) / 255) as u8);
-                    }
-                }
-            }
+            blend_over(&mut display, (glass.region.x, glass.region.y), bar, &labels);
             paint_at(dc, &display, glass.region);
         } else {
             paint_at(dc, &glass.pixels, glass.region);
             if self.selection.valid() {
                 for (act, label, r) in bar.buttons() {
-                    text(dc, r, label, if act == Action::Pick(self.tool) { 0xffe268 } else { 0xffffff });
+                    text(dc, r, label, if act == Action::Pick(self.tool) { 0xffffff } else { 0xd4d4d8 });
                 }
             } else {
-                text(dc, bar, self.error.unwrap_or("拖动框选     Tab 跨屏     Esc 取消"), 0xffffff);
+                text(dc, bar, self.error.unwrap_or("单击吸附 / 拖动框选     Tab 跨屏     Esc 取消"), 0xffffff);
             }
         }
     }
+
+    fn draw_badge(&self, dc: HDC, badge: Area, label: &str, is_error: bool) {
+        use smooth_compose::Align;
+        use smooth_core::color::{rgb, Color};
+        let k = self.scale();
+        let white = Color::WHITE;
+        let amber = rgb(0xfbbf24);
+        let settled = self.drag.is_none() && self.selection.valid();
+
+        let overlay = self.gfx.offscreen(badge.w as u32, badge.h as u32, k, |p| {
+            let area = p.area();
+            let rad = area.h * 0.5;
+            if !settled {
+                // Fast zero-optics obsidian glass pill while dragging or hovering snap targets so motion stays 120Hz+
+                p.fill_gradient(area, rad, &[(0.0, rgb(0x0b0d13).alpha(0.86)), (1.0, rgb(0x141822).alpha(0.76))], false);
+            }
+            p.stroke_gradient(area.inset(0.4, 0.4), rad - 0.4, 0.85, &[(0.0, white.alpha(0.28)), (0.5, white.alpha(0.06)), (1.0, white.alpha(0.16))], false);
+            if is_error {
+                let tw = p.measure(label, 12.0, 600);
+                let x0 = (area.cx() - (tw + 12.0) * 0.5).max(8.0);
+                p.circle(x0 + 3.5, area.cy(), 3.0, amber);
+                gtext(p, label, smooth_core::rect(x0 + 11.0, 0.0, area.w - x0 - 15.0, area.h), 12.0, 600, Align::Left, white);
+            } else {
+                gtext(p, label, area, 12.0, 600, Align::Center, white.alpha(0.94));
+            }
+        });
+
+        let Ok(fg) = overlay else {
+            pill(dc, badge, 0x161412);
+            text(dc, badge, label, 0xffffff);
+            return;
+        };
+
+        if settled {
+            let mut cache = self.glass.borrow_mut();
+            let glass = cache.get_or_insert_with(|| self.glass_background(self.toolbar()));
+            if !glass.badge.as_ref().is_some_and(|(b, _, _)| *b == badge) {
+                let (region, pixels) = self.liquid_capsule(badge);
+                glass.badge = Some((badge, region, pixels));
+            }
+            let (_, region, pixels) = glass.badge.as_ref().unwrap();
+            let mut display = pixels.clone();
+            blend_over(&mut display, (region.x, region.y), badge, &fg);
+            paint_at(dc, &display, *region);
+        } else {
+            let mut display = Pixels { w: badge.w as u32, h: badge.h as u32, bgra: self.sample_backdrop(badge) };
+            blend_over(&mut display, (badge.x, badge.y), badge, &fg);
+            paint_at(dc, &display, badge);
+        }
+    }
+
+    fn draw_typing(&self, dc: HDC, draft: &TextDraft) {
+        use smooth_core::color::{rgb, Color};
+        let a = self.selection;
+        let display = draft.display_text();
+        let bounds = ink::text_bounds(&self.gfx, draft.at, &display, draft.size, draft.scale);
+        let box_x = (a.x + bounds.x).clamp(a.x, (a.x + a.w - 8).max(a.x));
+        let box_y = (a.y + bounds.y).clamp(a.y, (a.y + a.h - 8).max(a.y));
+        let box_w = bounds.w.min((a.x + a.w - box_x).max(8)).max(8);
+        let box_h = bounds.h.min((a.y + a.h - box_y).max(8)).max(8);
+        let box_area = Area { x: box_x, y: box_y, w: box_w, h: box_h };
+        let rel_origin = (box_x - a.x, box_y - a.y);
+
+        // Layer 1: backdrop + dark translucent plate BEHIND text so glyphs stay vivid.
+        let k = draft.scale;
+        let mut tile = Pixels { w: box_w as u32, h: box_h as u32, bgra: self.sample_backdrop(box_area) };
+        if let Ok(plate) = self.gfx.offscreen(box_w as u32, box_h as u32, k, |p| {
+            p.fill(p.area(), 6.0, rgb(0x090b10).alpha(0.32));
+        }) {
+            blend_over(&mut tile, (box_x, box_y), box_area, &plate);
+        }
+
+        // Layer 2: live rasterized text over the translucent plate.
+        if !display.is_empty() {
+            ink::draw_text(&self.gfx, &mut tile, rel_origin, draft.at, &display, draft.size, draft.scale);
+        }
+
+        // Layer 3: crisp editing frame, selection, IME preedit underline, and caret ON TOP.
+        let sz = draft.size.clamp(12.0, 56.0);
+        let line_h = (sz * 1.32).ceil();
+        let origin_x = (draft.at.0 - rel_origin.0) as f32 / k;
+        let origin_y = (draft.at.1 - rel_origin.1) as f32 / k;
+        let cur_line = &draft.lines[draft.row.min(draft.lines.len().saturating_sub(1))];
+        let disp_line = cur_line.display_text();
+        let caret_chars = cur_line.display_caret();
+        let before_caret: String = disp_line.chars().take(caret_chars).collect();
+        let caret_dx = self.gfx.shared.measure(&before_caret, sz, 700, None).0;
+        let caret_dy = draft.row as f32 * line_h;
+
+        if let Ok(overlay) = self.gfx.offscreen(box_w as u32, box_h as u32, k, |p| {
+            let area = p.area();
+            p.stroke(area.inset(0.5, 0.5), 6.0, 1.0, Color::WHITE.alpha(0.68));
+            if let Some((sa, sb)) = cur_line.preedit_range() {
+                let s0: String = disp_line.chars().take(sa).collect();
+                let s1: String = disp_line.chars().take(sb).collect();
+                let x0 = origin_x + self.gfx.shared.measure(&s0, sz, 700, None).0;
+                let x1 = origin_x + self.gfx.shared.measure(&s1, sz, 700, None).0;
+                p.fill(smooth_core::rect(x0, origin_y + caret_dy + line_h - 2.5, (x1 - x0).max(2.0), 1.8), 0.9, Color::WHITE.alpha(0.9));
+            } else {
+                let (sa, sb) = cur_line.selection();
+                if sa != sb {
+                    let s0 = cur_line.before(sa);
+                    let s1 = cur_line.before(sb);
+                    let x0 = origin_x + self.gfx.shared.measure(&s0, sz, 700, None).0;
+                    let x1 = origin_x + self.gfx.shared.measure(&s1, sz, 700, None).0;
+                    p.fill(smooth_core::rect(x0, origin_y + caret_dy, (x1 - x0).max(2.0), line_h), 3.0, Color::WHITE.alpha(0.28));
+                }
+            }
+            p.fill(smooth_core::rect(origin_x + caret_dx, origin_y + caret_dy + 1.5, 1.8, (line_h - 3.0).max(8.0)), 0.9, Color::WHITE);
+        }) {
+            blend_over(&mut tile, (box_x, box_y), box_area, &overlay);
+        }
+        paint_at(dc, &tile, box_area);
+
+        // Position the Windows IME candidate popup right beside our caret.
+        let ime_x = box_x + ((origin_x + caret_dx) * k).round() as i32;
+        let ime_y = box_y + ((origin_y + caret_dy) * k).round() as i32;
+        win::caret(self.window.0, ime_x, ime_y, (line_h * k).round() as i32);
+    }
+
+    fn draw_snap_preview(&self, dc: HDC, snap: Area) {
+        let k = self.scale();
+        unsafe {
+            let saved = SaveDC(dc);
+            IntersectClipRect(dc, snap.x, snap.y, snap.x + snap.w, snap.y + snap.h);
+            paint_image(dc, &self.frame.0, self.layout.bounds.w, self.layout.bounds.h);
+            let _ = RestoreDC(dc, saved);
+        }
+        let dim = format!("{} × {}", snap.w, snap.h);
+        let (screen, _) = self.layout.screen(snap);
+        let h = ((28. * k).round() as i32).min(screen.h).max(2);
+        let w = ((((self.gfx.shared.measure(&dim, 12.0, 600, None).0 + 24.0).max(96.0)) * k).round() as i32).min(screen.w).max(2);
+        let x = snap.x.clamp(screen.x, (screen.x + screen.w - w).max(screen.x));
+        let y = (snap.y - h - 10).clamp(screen.y, (screen.y + screen.h - h).max(screen.y));
+        let badge = Area { x, y, w, h };
+        let bar = self.toolbar();
+        if bar.overlap(badge) == 0 && badge.overlap(snap) == 0 {
+            self.draw_badge(dc, badge, &dim, false);
+        }
+        unsafe {
+            let outer = Area {
+                x: (snap.x - 1).max(0),
+                y: (snap.y - 1).max(0),
+                w: (snap.w + 2).min(self.layout.bounds.w - (snap.x - 1).max(0)),
+                h: (snap.h + 2).min(self.layout.bounds.h - (snap.y - 1).max(0)),
+            };
+            SetDCBrushColor(dc, COLORREF(0x201c1a));
+            FrameRect(dc, &rect(outer), HBRUSH(GetStockObject(DC_BRUSH).0));
+            SetDCBrushColor(dc, COLORREF(0xffffff));
+            FrameRect(dc, &rect(snap), HBRUSH(GetStockObject(DC_BRUSH).0));
+        }
+        if bar.overlap(badge) == 0 && badge.overlap(snap) != 0 {
+            self.draw_badge(dc, badge, &dim, false);
+        }
+    }
+
+    fn badge_text(&self, dim: &str) -> String {
+        if let Some(err) = self.error {
+            return err.to_string();
+        }
+        if let Some(act) = self.hover {
+            if let Some((_, label, _)) = edit::BUTTONS.iter().find(|(a, _, _)| *a == act) {
+                return match act {
+                    Action::Ocr => "OCR 识别文字 (O)".into(),
+                    Action::Pin => "贴到桌面 (F3 / Ctrl+X)".into(),
+                    Action::Copy => "复制到剪贴板 (Enter)".into(),
+                    _ => (*label).to_string(),
+                };
+            }
+        }
+        if let Some(hint) = &self.hint {
+            return hint.clone();
+        }
+        dim.to_string()
+    }
+
     fn draw_selection(&self, dc: HDC) {
         let a = self.selection;
         let k = self.scale();
@@ -411,39 +909,58 @@ impl Editor {
         if let Some((r, p)) = self.preview() {
             paint_at(dc, &p, r)
         }
+        if let Some(draft) = &self.typing {
+            self.draw_typing(dc, draft);
+        }
+        let dim = format!("{} × {}", a.w, a.h);
+        let badge_label = self.badge_text(&dim);
+        let is_error = self.error.is_some();
+        let badge = if matches!(self.drag, Some(Drag::Stroke(_))) {
+            None
+        } else {
+            let (screen, _) = self.layout.screen(a);
+            let h = ((28. * k).round() as i32).min(screen.h).max(2);
+            let text_w = self.gfx.shared.measure(&badge_label, 12.0, 600, None).0 + if is_error { 38.0 } else { 26.0 };
+            let w = ((text_w.max(108.0) * k).round() as i32).min(screen.w).max(2);
+            let x = a.x.clamp(screen.x, (screen.x + screen.w - w).max(screen.x));
+            let y = (a.y - h - 10).clamp(screen.y, (screen.y + screen.h - h).max(screen.y));
+            let mut b = Area { x, y, w, h };
+            let mut show = true;
+            if self.drag.is_none() {
+                let bar = self.toolbar();
+                if bar.overlap(b) != 0 {
+                    if !is_error && self.hover.is_none() && self.hint.is_none() {
+                        show = false;
+                    } else {
+                        b.y = if bar.y - screen.y >= h { bar.y - h } else { bar.y + bar.h };
+                    }
+                }
+            }
+            show.then_some(b)
+        };
+        // When the badge sits outside the selection, draw its optical shadow first so the selection
+        // border and corner handles stay crisp and unbroken along the top edge.
+        if let Some(b) = badge.filter(|b| b.overlap(a) == 0) {
+            self.draw_badge(dc, b, &badge_label, is_error);
+        }
         unsafe {
-            SetDCBrushColor(dc, COLORREF(0xffe268));
+            let outer = Area { x: (a.x - 1).max(0), y: (a.y - 1).max(0), w: (a.w + 2).min(self.layout.bounds.w - (a.x - 1).max(0)), h: (a.h + 2).min(self.layout.bounds.h - (a.y - 1).max(0)) };
+            SetDCBrushColor(dc, COLORREF(0x201c1a));
+            FrameRect(dc, &rect(outer), HBRUSH(GetStockObject(DC_BRUSH).0));
+            SetDCBrushColor(dc, COLORREF(0xffffff));
             FrameRect(dc, &rect(a), HBRUSH(GetStockObject(DC_BRUSH).0));
         }
         if self.tool == Tool::Select && self.marks.is_empty() && self.drag.is_none() {
-            let d = (10. * k).round() as i32;
+            let d = (9. * k).round() as i32;
+            let inner = (d - 2).max(4);
             for (_, _, (x, y)) in a.handles() {
-                pill(dc, Area { x: x - d / 2, y: y - d / 2, w: d, h: d }, 0xfefefe);
-                let r = d / 3;
-                pill(dc, Area { x: x - r, y: y - r, w: 2 * r, h: 2 * r }, 0xbe842c);
+                pill(dc, Area { x: x - d / 2, y: y - d / 2, w: d, h: d }, 0x262220);
+                pill(dc, Area { x: x - inner / 2, y: y - inner / 2, w: inner, h: inner }, 0xffffff);
             }
         }
-        if matches!(self.drag, Some(Drag::Stroke(_))) {
-            return;
+        if let Some(b) = badge.filter(|b| b.overlap(a) != 0) {
+            self.draw_badge(dc, b, &badge_label, is_error);
         }
-        let (screen, _) = self.layout.screen(a);
-        let h = (28. * k) as i32;
-        let w = (((if self.error.is_some() { 240. } else { 146. }) * k) as i32).min(screen.w);
-        let x = a.x.clamp(screen.x, screen.x + screen.w - w);
-        let y = (a.y - h - 9).clamp(screen.y, (screen.y + screen.h - h).max(screen.y));
-        let mut badge = Area { x, y, w, h };
-        if self.drag.is_none() {
-            let bar = self.toolbar();
-            if bar.overlap(badge) != 0 {
-                if self.error.is_none() {
-                    return;
-                }
-                // If the toolbar sits above the selection, put the error on its free side.
-                badge.y = if bar.y - screen.y >= h { bar.y - h } else { bar.y + bar.h };
-            }
-        }
-        pill(dc, badge, 0x231c16);
-        text(dc, badge, self.error.unwrap_or(&format!("{} × {} px", a.w, a.h)), 0xffffff);
     }
     /// Make the frozen desktop interactive before doing any toolbar optics.
     /// WM_PAINT draws the controls from the latest state (possibly a drag).
@@ -476,7 +993,6 @@ impl Editor {
                 self.draw_bar(dc);
             }
             if self.selection.valid() {
-                // Keep controls above the selection, even for a full-screen crop.
                 let saved = SaveDC(dc);
                 if self.drag.is_none() {
                     let a = self.toolbar();
@@ -484,16 +1000,48 @@ impl Editor {
                 }
                 self.draw_selection(dc);
                 let _ = RestoreDC(dc, saved);
+            } else if let Some(snap) = self.snap_hover.filter(|_| self.drag.is_none()) {
+                let saved = SaveDC(dc);
+                let a = self.toolbar();
+                ExcludeClipRect(dc, a.x, a.y, a.x + a.w, a.y + a.h);
+                self.draw_snap_preview(dc, snap);
+                let _ = RestoreDC(dc, saved);
             }
             SelectObject(dc, old);
             let _ = DeleteObject(font.into());
         }
     }
 }
+
 impl Pin {
     pub(super) fn paint(&self) {
-        if let Ok(dc) = Dc::get(Some(hwnd(self.window.0))) {
-            paint_image(dc.1, &self.image.0, self.state.rect.w, self.state.rect.h);
+        let (w, h) = (self.state.rect.w, self.state.rect.h);
+        if w <= 0 || h <= 0 {
+            return;
+        }
+        let Ok(dc) = Dc::get(Some(hwnd(self.window.0))) else { return };
+        let Ok(buf) = Buffer::new(dc.1, w, h) else {
+            paint_image(dc.1, &self.image.0, w, h);
+            return;
+        };
+        paint_image(buf.dc, &self.image.0, w, h);
+        unsafe {
+            // Subtle 1px obsidian edge so light pins stay clearly separated on white windows.
+            SetDCBrushColor(buf.dc, COLORREF(0x2c2826));
+            FrameRect(buf.dc, &RECT { left: 0, top: 0, right: w, bottom: h }, HBRUSH(GetStockObject(DC_BRUSH).0));
+            if let Some(label) = self.state.hud_label(Instant::now()) {
+                if w >= 64 && h >= 32 {
+                    let badge = Area { x: 8, y: 8, w: (label.len() as i32 * 8 + 20).min(w - 16).max(48), h: 22 };
+                    pill(buf.dc, badge, 0x161412);
+                    SetBkMode(buf.dc, TRANSPARENT);
+                    let font = CreateFontW(-12, 0, 0, 0, 600, 0, 0, 0, DEFAULT_CHARSET, OUT_DEFAULT_PRECIS, CLIP_DEFAULT_PRECIS, CLEARTYPE_QUALITY, 0, w!("Segoe UI"));
+                    let old = SelectObject(buf.dc, font.into());
+                    text(buf.dc, badge, label, 0xf5f5f7);
+                    SelectObject(buf.dc, old);
+                    let _ = DeleteObject(font.into());
+                }
+            }
+            let _ = BitBlt(dc.1, 0, 0, w, h, Some(buf.dc), 0, 0, SRCCOPY);
         }
     }
 }
@@ -556,9 +1104,14 @@ mod tests {
         assert_eq!(ed.scale(), 1.5);
         assert!(ed.toolbar().x >= 400);
         assert!(ed.controls(ed.toolbar()).is_ok());
-        for (tool, a, b) in [(Tool::Rect, (95, 59), (407, 201)), (Tool::Arrow, (562, 35), (430, 103)), (Tool::Redact, (135, 109), (363, 149))] {
-            let mark = Mark { tool, a, b, scale: ed.scale() };
-            ed.drag = Some(Drag::Stroke(mark));
+        for mark in [
+            Mark::Rect { a: (95, 59), b: (407, 201), scale: ed.scale() },
+            Mark::Arrow { a: (562, 35), b: (430, 103), scale: ed.scale() },
+            Mark::Brush { points: vec![(620, 48), (680, 92), (740, 62)], scale: ed.scale(), width: 4.0 },
+            Mark::Mosaic { points: vec![(460, 150), (580, 175)], scale: ed.scale(), block: 12, radius: 18.0 },
+            Mark::Redact { a: (135, 109), b: (363, 149) },
+        ] {
+            ed.drag = Some(Drag::Stroke(mark.clone()));
             assert!(ed.finish().is_none());
             let (r, tile) = ed.preview().unwrap();
             ed.drag = None;
@@ -566,13 +1119,15 @@ mod tests {
             let flat = ed.finish().unwrap();
             assert_eq!(FrozenFrame::region(flat.pixels(), Area { x: r.x - ed.selection.x, y: r.y - ed.selection.y, ..r }), Some(tile));
         }
-        ed.tool = Tool::Redact;
+        ed.append(Mark::Text { at: (600, 195), text: "Monolith 文字标注".into(), scale: ed.scale(), size: 18.0 });
+        ed.tool = Tool::Mosaic;
         ed.draw(ed.canvas.dc);
         let out = ed.finish().unwrap();
         let offset = (109 * 870 + 135) * 4;
         assert_eq!(&out.0.bgra[offset..offset + 4], &[18, 13, 11, 255]);
         assert_eq!(ed.input(Input::Key(VK_X.0, true)), Action::Pin);
         assert_eq!(ed.input(Input::Key(VK_C.0, true)), Action::Copy);
+        assert_eq!(ed.input(Input::Key(VK_O.0, false)), Action::Ocr);
         assert_eq!(ed.input(Input::Key(VK_ESCAPE.0, false)), Action::None);
         assert_eq!(ed.tool, Tool::Select);
         assert_eq!(ed.input(Input::Key(VK_ESCAPE.0, false)), Action::Close(true));
@@ -580,7 +1135,7 @@ mod tests {
             // Only this synthetic canvas may be exported by the test.
             let dir = std::path::PathBuf::from(path);
             std::fs::create_dir_all(&dir).unwrap();
-            ed.tool = Tool::Redact;
+            ed.tool = Tool::Mosaic;
             ed.draw(ed.canvas.dc);
             unsafe {
                 let _ = SelectObject(ed.canvas.dc, ed.canvas.old);
@@ -627,8 +1182,7 @@ mod tests {
         ed.draw(ed.canvas.dc);
         assert!(ed.glass.borrow().is_some());
         let a = ed.selection;
-        let stroke = Mark { tool: Tool::Redact, a: (0, 0), b: (16, 12), scale: 1. };
-        ed.append(stroke);
+        ed.append(Mark::Redact { a: (0, 0), b: (16, 12) });
         assert_eq!(&ed.finish().unwrap().0.bgra[..4], &[18, 13, 11, 255]);
         assert_eq!(ed.selection, a);
         ed.undo();

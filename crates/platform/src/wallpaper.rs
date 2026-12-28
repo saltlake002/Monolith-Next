@@ -24,7 +24,7 @@ pub fn current(x: i32, y: i32) -> Picture {
                 let m = d.GetMonitorDevicePathAt(i)?;
                 let r: RECT = d.GetMonitorRECT(PCWSTR(m.0)).unwrap_or_default();
                 let here = x >= r.left && x < r.right && y >= r.top && y < r.bottom;
-                let p = if here { d.GetWallpaper(PCWSTR(m.0)).map(take).unwrap_or_default() } else { String::new() };
+                let p = if here { d.GetWallpaper(PCWSTR(m.0)).map(|p| take(p)).unwrap_or_default() } else { String::new() };
                 CoTaskMemFree(Some(m.0 as _));
                 if here {
                     path = p;
@@ -32,7 +32,7 @@ pub fn current(x: i32, y: i32) -> Picture {
                 }
             }
             if path.is_empty() {
-                path = d.GetWallpaper(PCWSTR::null()).map(take).unwrap_or_default();
+                path = d.GetWallpaper(PCWSTR::null()).map(|p| take(p)).unwrap_or_default();
             }
             if !path.is_empty() && std::path::Path::new(&path).is_file() {
                 return Ok(Picture::File(path));

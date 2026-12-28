@@ -20,11 +20,15 @@ float3 tap(float2 p, int2 last) {
 }
 float3 bend(float2 p, float2 offset, int2 last) {
     p+=offset;
-    float2 d=offset*0.27;
+    float2 d=offset*0.50;
     float3 a=tap(p-d,last), b=tap(p-d*0.5,last), c=tap(p,last), e=tap(p+d*0.5,last), f=tap(p+d,last);
-    return float3(dot(float3(a.r,b.r,c.r),float3(0.58,0.34,0.08)),
-                  dot(float3(b.g,c.g,e.g),float3(0.2,0.6,0.2)),
-                  dot(float3(c.b,e.b,f.b),float3(0.08,0.34,0.58)));
+    return float3(dot(float3(a.r,b.r,c.r),float3(0.66,0.28,0.06)),
+                  dot(float3(b.g,c.g,e.g),float3(0.15,0.70,0.15)),
+                  dot(float3(c.b,e.b,f.b),float3(0.06,0.28,0.66)));
+}
+float3 boostPrism(float3 rgb, float amount) {
+    float lum = dot(rgb, float3(0.2126, 0.7152, 0.0722));
+    return saturate(lum + (rgb - lum) * (1.0 + amount));
 }
 float4 premul(float3 col,float a) {return float4(saturate(col)*a,a);}
 float4 dwell(float2 p,float2 scale,int2 last,float mask,float t) {
@@ -40,8 +44,9 @@ float4 dwell(float2 p,float2 scale,int2 last,float mask,float t) {
     float activity=dome*2.4*e+rim*1.8*e+fil*2.2;
     float gate=ramp(activity/0.36)*mask;
     float2 n=u/max(rho,0.0001);
-    float2 offset=float2(n.x,n.y*0.7+0.3)*rho*dome*e*9.5*gate;
-    float3 rgb=bend((p+origin)*scale-0.5,offset*scale,last);
+    float slope=rho*dome*e;
+    float2 offset=float2(n.x,n.y*0.7+0.3)*slope*11.5*gate;
+    float3 rgb=boostPrism(bend((p+origin)*scale-0.5,offset*scale,last),min(slope*gate*1.4,1.0)*0.40);
     return premul(rgb*(1+0.12*dome*e*gate)+min((fil+spec)*mask,0.55),ramp(activity/0.28)*mask);
 }
 float4 wave(float2 p,float2 scale,int2 last,float mask,bool land) {
@@ -49,7 +54,7 @@ float4 wave(float2 p,float2 scale,int2 last,float mask,bool land) {
     float env=ramp(t/(land?0.07:0.08))*pow(saturate(1-ramp((t-(land?0.12:0.14))/(land?0.88:0.86))),1.3)*energy;
     if(env<=0.001) return 0;
     float t2=saturate((t-(land?0.16:0.15))/(land?0.84:0.85));
-    float env2=ramp(t2/0.14)*(1-ramp((t2-(land?0.12:0.14))/(land?0.88:0.86)))*(land?0.45:0.34)*energy;
+    float env2=ramp(t2/0.14)*(1-ramp((t2-(land?0.12:0.14))/(land?0.88:0.86)))*(land?0.45:0.42)*energy;
     float rho,flash;
     float2 n;
     if(land) {
@@ -79,8 +84,8 @@ float4 wave(float2 p,float2 scale,int2 last,float mask,bool land) {
     if(!live) return min(spec*0.85+crest*0.055,land?0.52:0.55)*mask;
     float activity=abs(slope)*3.6+crest*1.8+flash*2;
     float gate=ramp(activity/0.34)*mask;
-    float3 rgb=bend((p+origin)*scale-0.5,n*slope*(land?12.5:14.5)*gate*scale,last);
-    float tone=(1+0.11*max(curvature,0)*gate)*(1-max(-l,0)*0.04*mask);
+    float3 rgb=boostPrism(bend((p+origin)*scale-0.5,n*slope*(land?14.5:16.0)*gate*scale,last),min(abs(slope)*gate,1.0)*0.40);
+    float tone=(1+0.14*max(curvature,0)*gate)*(1-max(-l,0)*0.04*mask);
     return premul(rgb*tone+spec,ramp(activity/0.28)*mask);
 }
 [numthreads(16,16,1)]

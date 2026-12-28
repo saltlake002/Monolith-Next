@@ -3,6 +3,19 @@ use serde::{de::DeserializeOwned, Deserialize, Serialize};
 use std::io::Write;
 use std::path::Path;
 
+/// Decode UTF-8 (with optional BOM) or UTF-16LE/BE (with BOM) text written by Windows editors.
+pub fn decode_text(b: &[u8]) -> (String, bool) {
+    if let Some(b) = b.strip_prefix(&[0xff, 0xfe]) {
+        return (String::from_utf16_lossy(&b.as_chunks::<2>().0.iter().map(|c| u16::from_le_bytes(*c)).collect::<Vec<_>>()), true);
+    }
+    if let Some(b) = b.strip_prefix(&[0xfe, 0xff]) {
+        return (String::from_utf16_lossy(&b.as_chunks::<2>().0.iter().map(|c| u16::from_be_bytes(*c)).collect::<Vec<_>>()), true);
+    }
+    let b = b.strip_prefix(&[0xef, 0xbb, 0xbf]).unwrap_or(b);
+    let ok = std::str::from_utf8(b).is_ok();
+    (String::from_utf8_lossy(b).into_owned(), ok)
+}
+
 /// The text of a file, or `None` if there is no such file. What the program cannot read it would
 /// replace with the next save, so a file that is busy is tried again, and one that is not proper
 /// text is copied to `.bad` first.
@@ -11,15 +24,11 @@ pub fn read(path: &Path) -> Option<String> {
         std::thread::sleep(std::time::Duration::from_millis(wait));
         match std::fs::read(path) {
             Ok(b) => {
-                if let Some(b) = b.strip_prefix(&[0xff, 0xfe]) {
-                    // What Notepad calls Unicode.
-                    return Some(String::from_utf16_lossy(&b.as_chunks::<2>().0.iter().map(|c| u16::from_le_bytes(*c)).collect::<Vec<_>>()));
-                }
-                let b = b.strip_prefix(&[0xef, 0xbb, 0xbf]).unwrap_or(&b);
-                if std::str::from_utf8(b).is_err() {
+                let (text, valid) = decode_text(&b);
+                if !valid {
                     let _ = std::fs::copy(path, path.with_extension("bad"));
                 }
-                return Some(String::from_utf8_lossy(b).into_owned());
+                return Some(text);
             }
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => return None,
             Err(_) => {}

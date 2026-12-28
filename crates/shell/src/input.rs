@@ -149,7 +149,8 @@ impl App {
         let calling = self.revealed.is_some() && self.screens.iter().any(|s| self.at_edge(s));
         let rest = if calling { 1000 } else { 450 };
         if self.soft {
-            let over_it = matches!(hit, Some((_, s, _)) if s == Slot::Pop || matches!(s, Slot::Bar(i) if self.panel().and_then(crate::overlay::panel_owner) == Some(i)));
+            let over_it = self.shown.menu.is_some()
+                || matches!(hit, Some((_, s, _)) if matches!(s, Slot::Pop | Slot::Menu) || matches!(s, Slot::Bar(i) if self.panel().and_then(crate::overlay::panel_owner) == Some(i)));
             if over_it {
                 self.cancel(Tick::Unhover);
             } else {
@@ -785,6 +786,10 @@ impl App {
     }
     pub fn dropped(&mut self, _h: isize, files: Vec<String>, text: Option<String>) {
         use smooth_core::stash::StashKind;
+        if !self.st.cfg.feeds.clipboard {
+            self.after(Tick::Unhover, 350);
+            return;
+        }
         if !files.is_empty() {
             self.keep(StashKind::Files(files));
         } else if let Some(t) = text.filter(|t| !t.trim().is_empty()) {
@@ -852,6 +857,10 @@ mod tests {
 
         assert!(!pins_soft_preview(&Act::Capture));
         assert!(!pins_soft_preview(&Act::PinCapture));
+        assert!(!pins_soft_preview(&Act::OcrCapture));
+        assert!(!pins_soft_preview(&Act::PinStash(1)));
+        assert!(!pins_soft_preview(&Act::OcrStash(1)));
+        assert!(!pins_soft_preview(&Act::OpenShots));
         assert!(!pins_soft_preview(&Act::DismissCapture));
         assert!(!pins_soft_preview(&Act::CopyCode));
         assert!(!pins_soft_preview(&Act::Open(What::Settings(Page::General))));

@@ -25,21 +25,31 @@ impl Pixels {
     }
     /// Shrink by averaging; used for colour extraction and blurring.
     pub fn shrink(&self, w: u32, h: u32) -> Pixels {
-        let (w, h) = (w.clamp(1, self.w.max(1)), h.clamp(1, self.h.max(1)));
-        let mut out = Vec::with_capacity((w * h * 4) as usize);
-        for y in 0..h {
-            let (y0, y1) = (y * self.h / h, ((y + 1) * self.h / h).max(y * self.h / h + 1));
-            for x in 0..w {
-                let (x0, x1) = (x * self.w / w, ((x + 1) * self.w / w).max(x * self.w / w + 1));
-                let mut s = [0u32; 4];
+        let Some(need) = (self.w as usize).checked_mul(self.h as usize).and_then(|n| n.checked_mul(4)) else {
+            return Pixels { w: 0, h: 0, bgra: Vec::new() };
+        };
+        if self.w == 0 || self.h == 0 || self.bgra.len() < need {
+            return Pixels { w: 0, h: 0, bgra: Vec::new() };
+        }
+        let (w, h) = (w.clamp(1, self.w), h.clamp(1, self.h));
+        let (sw, sh, dw, dh) = (self.w as u64, self.h as u64, w as u64, h as u64);
+        let mut out = Vec::with_capacity((dw * dh * 4) as usize);
+        for y in 0..dh {
+            let y0 = (y * sh / dh) as usize;
+            let y1 = (((y + 1) * sh / dh) as usize).max(y0 + 1).min(self.h as usize);
+            for x in 0..dw {
+                let x0 = (x * sw / dw) as usize;
+                let x1 = (((x + 1) * sw / dw) as usize).max(x0 + 1).min(self.w as usize);
+                let mut s = [0u64; 4];
                 for yy in y0..y1 {
-                    for p in self.bgra[((yy * self.w + x0) * 4) as usize..((yy * self.w + x1) * 4) as usize].as_chunks::<4>().0 {
+                    let row = yy * self.w as usize;
+                    for p in self.bgra[(row + x0) * 4..(row + x1) * 4].as_chunks::<4>().0 {
                         for i in 0..4 {
-                            s[i] += p[i] as u32;
+                            s[i] += p[i] as u64;
                         }
                     }
                 }
-                let n = (y1 - y0) * (x1 - x0);
+                let n = ((y1 - y0) * (x1 - x0)) as u64;
                 out.extend(s.map(|v| (v / n) as u8));
             }
         }
@@ -75,6 +85,18 @@ impl Pixels {
 pub(crate) fn wic() -> Result<IWICImagingFactory> {
     unsafe { CoCreateInstance(&CLSID_WICImagingFactory, None, CLSCTX_INPROC_SERVER) }
 }
+const MAX_DECODE_DIM: u32 = 16_384;
+const MAX_DECODE_BYTES: usize = 128 * 1024 * 1024;
+
+fn checked_bgra_len(w: u32, h: u32) -> Option<(u32, usize)> {
+    if w == 0 || h == 0 || w > MAX_DECODE_DIM || h > MAX_DECODE_DIM {
+        return None;
+    }
+    let stride = w.checked_mul(4)?;
+    let bytes = (stride as usize).checked_mul(h as usize)?;
+    (bytes <= MAX_DECODE_BYTES && bytes <= u32::MAX as usize).then_some((stride, bytes))
+}
+
 fn copy_out(f: &IWICImagingFactory, src: &IWICBitmapSource, max: u32) -> Result<Pixels> {
     unsafe {
         let (mut w, mut h) = (0, 0);
@@ -90,10 +112,13 @@ fn copy_out(f: &IWICImagingFactory, src: &IWICBitmapSource, max: u32) -> Result<
             s.Initialize(&src, w, h, WICBitmapInterpolationModeFant)?;
             src = s.cast()?;
         }
+        let Some((stride, bytes)) = checked_bgra_len(w, h) else {
+            return Err(E_FAIL.into());
+        };
         let c = f.CreateFormatConverter()?;
         c.Initialize(&src, &GUID_WICPixelFormat32bppPBGRA, WICBitmapDitherTypeNone, None, 0.0, WICBitmapPaletteTypeCustom)?;
-        let mut bgra = vec![0u8; w as usize * h as usize * 4];
-        c.CopyPixels(std::ptr::null(), w * 4, &mut bgra)?;
+        let mut bgra = vec![0u8; bytes];
+        c.CopyPixels(std::ptr::null(), stride, &mut bgra)?;
         Ok(Pixels { w, h, bgra })
     }
 }
@@ -126,9 +151,15 @@ pub fn decode(bytes: &[u8], max: u32) -> Result<Pixels> {
     }
 }
 pub fn save_png(path: &std::path::Path, p: &Pixels) -> Result<()> {
+    let Some((stride, bytes)) = checked_bgra_len(p.w, p.h) else {
+        return Err(E_INVALIDARG.into());
+    };
+    if p.bgra.len() < bytes {
+        return Err(E_INVALIDARG.into());
+    }
     unsafe {
         let f = wic()?;
-        let bmp = f.CreateBitmapFromMemory(p.w, p.h, &GUID_WICPixelFormat32bppPBGRA, p.w * 4, &p.bgra)?;
+        let bmp = f.CreateBitmapFromMemory(p.w, p.h, &GUID_WICPixelFormat32bppPBGRA, stride, &p.bgra[..bytes])?;
         let c = f.CreateFormatConverter()?;
         c.Initialize(&bmp, &GUID_WICPixelFormat32bppBGRA, WICBitmapDitherTypeNone, None, 0.0, WICBitmapPaletteTypeCustom)?;
         let s = f.CreateStream()?;
@@ -155,16 +186,17 @@ pub fn from_hbitmap(b: HBITMAP) -> Option<Pixels> {
         if GetObjectW(b.into(), size_of::<BITMAP>() as i32, Some(&mut m as *mut _ as _)) == 0 || m.bmWidth <= 0 || m.bmHeight == 0 {
             return None;
         }
-        let (w, h) = (m.bmWidth, m.bmHeight.abs());
+        let (w, h) = (m.bmWidth as u32, m.bmHeight.unsigned_abs());
+        let (_, bytes) = checked_bgra_len(w, h)?;
         let mut bi = BITMAPINFO {
-            bmiHeader: BITMAPINFOHEADER { biSize: size_of::<BITMAPINFOHEADER>() as u32, biWidth: w, biHeight: -h, biPlanes: 1, biBitCount: 32, ..Default::default() },
+            bmiHeader: BITMAPINFOHEADER { biSize: size_of::<BITMAPINFOHEADER>() as u32, biWidth: w as i32, biHeight: -(h as i32), biPlanes: 1, biBitCount: 32, ..Default::default() },
             ..Default::default()
         };
-        let mut bgra = vec![0u8; w as usize * h as usize * 4];
+        let mut bgra = vec![0u8; bytes];
         let dc = GetDC(None);
-        let n = GetDIBits(dc, b, 0, h as u32, Some(bgra.as_mut_ptr() as _), &mut bi, DIB_RGB_COLORS);
+        let n = GetDIBits(dc, b, 0, h, Some(bgra.as_mut_ptr() as _), &mut bi, DIB_RGB_COLORS);
         ReleaseDC(None, dc);
-        (n != 0).then_some(Pixels { w: w as u32, h: h as u32, bgra })
+        (n != 0).then_some(Pixels { w, h, bgra })
     }
 }
 fn premultiply(p: &mut Pixels) {
@@ -220,7 +252,7 @@ pub fn trim(p: Pixels) -> Pixels {
     for y in 0..s {
         for x in 0..s {
             let (sx, sy) = ((cx + 2 * x) as isize - s as isize, (cy + 2 * y) as isize - s as isize);
-            let (sx, sy) = (sx / 2, sy / 2);
+            let (sx, sy) = (sx.div_euclid(2), sy.div_euclid(2));
             if sx >= 0 && sy >= 0 && (sx as usize) < w && (sy as usize) < h {
                 let i = (sy as usize * w + sx as usize) * 4;
                 out[(y * s + x) * 4..][..4].copy_from_slice(&p.bgra[i..i + 4]);

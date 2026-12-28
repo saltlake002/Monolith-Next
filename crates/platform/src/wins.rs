@@ -212,7 +212,9 @@ pub fn elevated(pid: u32) -> bool {
         let mut e = TOKEN_ELEVATION::default();
         let mut n = 0;
         let ok = OpenProcessToken(p, TOKEN_QUERY, &mut t).is_ok() && GetTokenInformation(t, TokenElevation, Some(&mut e as *mut _ as _), size_of::<TOKEN_ELEVATION>() as u32, &mut n).is_ok();
-        let _ = CloseHandle(t);
+        if !t.is_invalid() {
+            let _ = CloseHandle(t);
+        }
         let _ = CloseHandle(p);
         !ok || e.TokenIsElevated != 0
     }
@@ -377,7 +379,7 @@ pub fn watch(post: Post<Change>) {
         }
         follow(GetForegroundWindow());
         let mut m = MSG::default();
-        while GetMessageW(&mut m, None, 0, 0).as_bool() {
+        while GetMessageW(&mut m, None, 0, 0).0 > 0 {
             DispatchMessageW(&m);
         }
     });
@@ -389,21 +391,38 @@ pub fn describe(exe: &str) -> String {
     let read = || unsafe {
         let p = HSTRING::from(exe);
         let n = GetFileVersionInfoSizeW(&p, None);
-        if n == 0 {
+        if n == 0 || n > 16 * 1024 * 1024 {
             return None;
         }
-        let mut b = vec![0u8; n as usize];
-        GetFileVersionInfoW(&p, None, n, b.as_mut_ptr() as _).ok()?;
+        // 4-byte aligned buffer and strict pointer-bounds validation before decoding UTF-16.
+        let mut aligned = vec![0u32; (n as usize).div_ceil(4)];
+        let bytes = std::slice::from_raw_parts_mut(aligned.as_mut_ptr() as *mut u8, n as usize);
+        GetFileVersionInfoW(&p, None, n, bytes.as_mut_ptr() as _).ok()?;
+        let base = bytes.as_ptr() as usize;
+        let slice_within = |ptr: *const std::ffi::c_void, byte_len: usize| -> Option<&[u8]> {
+            if ptr.is_null() {
+                return None;
+            }
+            let addr = ptr as usize;
+            let off = addr.checked_sub(base)?;
+            let end = off.checked_add(byte_len)?;
+            bytes.get(off..end)
+        };
         let (mut q, mut len) = (std::ptr::null_mut(), 0u32);
-        if !VerQueryValueW(b.as_ptr() as _, w!(r"\VarFileInfo\Translation"), &mut q, &mut len).as_bool() || len < 4 {
+        if !VerQueryValueW(bytes.as_ptr() as _, w!(r"\VarFileInfo\Translation"), &mut q, &mut len).as_bool() || len < 4 {
             return None;
         }
-        let t = std::slice::from_raw_parts(q as *const u16, 2);
-        let key = HSTRING::from(format!(r"\StringFileInfo\{:04x}{:04x}\FileDescription", t[0], t[1]));
-        if !VerQueryValueW(b.as_ptr() as _, &key, &mut q, &mut len).as_bool() || len < 2 {
+        let tr_bytes = slice_within(q, 4)?;
+        let lang = u16::from_le_bytes([tr_bytes[0], tr_bytes[1]]);
+        let cp = u16::from_le_bytes([tr_bytes[2], tr_bytes[3]]);
+        let key = HSTRING::from(format!(r"\StringFileInfo\{lang:04x}{cp:04x}\FileDescription"));
+        if !VerQueryValueW(bytes.as_ptr() as _, &key, &mut q, &mut len).as_bool() || len < 2 {
             return None;
         }
-        let s = text(std::slice::from_raw_parts(q as *const u16, len as usize));
+        let byte_len = (len as usize).checked_mul(2)?;
+        let raw = slice_within(q, byte_len)?;
+        let units: Vec<u16> = raw.as_chunks::<2>().0.iter().map(|&c| u16::from_le_bytes(c)).collect();
+        let s = text(&units);
         (!s.trim().is_empty()).then(|| s.trim().to_string())
     };
     read().unwrap_or_else(|| file_stem(exe))

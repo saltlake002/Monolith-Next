@@ -1,4 +1,7 @@
 use super::*;
+use smooth_core::edit::{Move as TextMove, TextBox};
+use smooth_platform::{clipboard, snap};
+use std::sync::atomic::AtomicBool;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(super) enum Action {
@@ -7,23 +10,28 @@ pub(super) enum Action {
     Undo,
     Redo,
     All,
+    Ocr,
     Close(bool),
     Pin,
     Copy,
 }
 
-pub(super) const BUTTONS: [(Action, &str, i32); 9] = [
-    (Action::Pick(Tool::Select), "选区", 50),
-    (Action::Pick(Tool::Rect), "矩形", 50),
-    (Action::Pick(Tool::Arrow), "箭头", 50),
-    (Action::Pick(Tool::Redact), "遮盖", 50),
-    (Action::Undo, "撤销", 50),
-    (Action::Redo, "重做", 50),
-    (Action::Close(true), "取消", 50),
-    (Action::Pin, "贴图  Ctrl+X", 94),
-    (Action::Copy, "复制", 72),
+pub(super) const BUTTONS: [(Action, &str, i32); 13] = [
+    (Action::Pick(Tool::Select), "选区 (V)", 34),
+    (Action::Pick(Tool::Rect), "矩形 (R)", 34),
+    (Action::Pick(Tool::Arrow), "箭头 (A)", 34),
+    (Action::Pick(Tool::Brush), "画笔 (P)", 34),
+    (Action::Pick(Tool::Text), "文字 (T)", 34),
+    (Action::Pick(Tool::Mosaic), "马赛克 (M)", 34),
+    (Action::Pick(Tool::Redact), "遮盖 (D)", 34),
+    (Action::Undo, "撤销 (Ctrl+Z)", 34),
+    (Action::Redo, "重做 (Ctrl+Y)", 34),
+    (Action::Ocr, "OCR", 58),
+    (Action::Pin, "贴图", 60),
+    (Action::Close(true), "取消 (Esc)", 34),
+    (Action::Copy, "复制", 70),
 ];
-const PAD: i32 = 7;
+const PAD: i32 = 5;
 pub(super) fn width() -> i32 {
     BUTTONS.iter().map(|b| b.2).sum::<i32>() + 2 * PAD
 }
@@ -39,23 +47,117 @@ impl Action {
             (VK_Y, true) => Self::Redo,
             (VK_R, false) => Self::Pick(Tool::Rect),
             (VK_A, false) => Self::Pick(Tool::Arrow),
+            (VK_P, false) | (VK_B, false) => Self::Pick(Tool::Brush),
+            (VK_T, false) => Self::Pick(Tool::Text),
+            (VK_M, false) => Self::Pick(Tool::Mosaic),
             (VK_D, false) => Self::Pick(Tool::Redact),
             (VK_V, false) => Self::Pick(Tool::Select),
+            (VK_O, false) => Self::Ocr,
             _ => Self::None,
         }
     }
 }
 
-#[derive(Clone, Copy)]
-pub(super) struct Mark {
-    pub(super) tool: Tool,
-    pub(super) a: Point,
-    pub(super) b: Point,
+#[derive(Clone, Debug, PartialEq)]
+pub(super) enum Mark {
+    Rect { a: Point, b: Point, scale: f32 },
+    Arrow { a: Point, b: Point, scale: f32 },
+    Redact { a: Point, b: Point },
+    Brush { points: Vec<Point>, scale: f32, width: f32 },
+    Mosaic { points: Vec<Point>, scale: f32, block: i32, radius: f32 },
+    Text { at: Point, text: String, scale: f32, size: f32 },
+}
+
+impl Mark {
+    pub(super) fn draw(&self, gfx: &Gfx, p: &mut Pixels, tile_origin: Point) {
+        let rel = |pt: Point| (pt.0 - tile_origin.0, pt.1 - tile_origin.1);
+        match self {
+            Mark::Rect { a, b, scale } => ink::draw(p, Tool::Rect, rel(*a), rel(*b), *scale),
+            Mark::Arrow { a, b, scale } => ink::draw(p, Tool::Arrow, rel(*a), rel(*b), *scale),
+            Mark::Redact { a, b } => ink::draw(p, Tool::Redact, rel(*a), rel(*b), 1.0),
+            Mark::Brush { points, scale, width } => {
+                let pts: Vec<Point> = points.iter().map(|&pt| rel(pt)).collect();
+                ink::draw_brush(p, &pts, *scale, *width);
+            }
+            Mark::Mosaic { points, scale, block, radius } => {
+                let pts: Vec<Point> = points.iter().map(|&pt| rel(pt)).collect();
+                ink::draw_mosaic(p, &pts, tile_origin, *scale, *block, *radius);
+            }
+            Mark::Text { at, text, scale, size } => ink::draw_text(gfx, p, tile_origin, *at, text, *size, *scale),
+        }
+    }
+}
+
+#[derive(Clone, Debug)]
+pub(super) struct TextDraft {
+    pub(super) at: Point,
+    pub(super) lines: Vec<TextBox>,
+    pub(super) row: usize,
+    pub(super) size: f32,
     pub(super) scale: f32,
 }
-impl Mark {
-    fn draw(self, p: &mut Pixels) {
-        ink::draw(p, self.tool, self.a, self.b, self.scale);
+
+impl TextDraft {
+    pub(super) fn new(at: Point, size: f32, scale: f32) -> Self {
+        Self { at, lines: vec![TextBox::default()], row: 0, size, scale }
+    }
+    pub(super) fn active(&mut self) -> &mut TextBox {
+        let idx = self.row.min(self.lines.len().saturating_sub(1));
+        &mut self.lines[idx]
+    }
+    pub(super) fn text(&self) -> String {
+        self.lines.iter().map(|l| l.text.as_str()).collect::<Vec<_>>().join("\n")
+    }
+    pub(super) fn display_text(&self) -> String {
+        self.lines.iter().map(|l| l.display_text()).collect::<Vec<_>>().join("\n")
+    }
+    pub(super) fn has_content(&self) -> bool {
+        self.lines.iter().any(|l| !l.text.trim().is_empty())
+    }
+    fn newline(&mut self) {
+        if self.lines.len() >= 12 {
+            return;
+        }
+        let cur = self.active();
+        cur.end_preedit();
+        let (a, b) = cur.selection();
+        if a != b {
+            cur.delete(TextMove::Left);
+        }
+        let caret = cur.caret;
+        let head: String = cur.text.chars().take(caret).collect();
+        let tail: String = cur.text.chars().skip(caret).collect();
+        *cur = TextBox::new(&head);
+        let mut next = TextBox::new(&tail);
+        next.place(0, false);
+        self.row += 1;
+        self.lines.insert(self.row, next);
+    }
+    fn backspace(&mut self, ctrl: bool) {
+        let idx = self.row.min(self.lines.len().saturating_sub(1));
+        if self.lines[idx].caret == 0 && self.lines[idx].anchor == 0 && self.row > 0 {
+            let tail = self.lines.remove(self.row).text;
+            self.row -= 1;
+            let prev = self.active();
+            let join_at = prev.len();
+            prev.text.push_str(&tail);
+            prev.place(join_at, false);
+        } else {
+            self.active().delete(if ctrl { TextMove::WordLeft } else { TextMove::Left });
+        }
+    }
+    fn delete_fwd(&mut self, ctrl: bool) {
+        let idx = self.row.min(self.lines.len().saturating_sub(1));
+        let end = self.lines[idx].len();
+        if self.lines[idx].caret == end && self.lines[idx].anchor == end && self.row + 1 < self.lines.len() {
+            let next = self.lines.remove(self.row + 1).text;
+            let prev = self.active();
+            let at = prev.caret;
+            prev.text.push_str(&next);
+            prev.place(at, false);
+        } else {
+            self.active().delete(if ctrl { TextMove::WordRight } else { TextMove::Right });
+        }
     }
 }
 
@@ -73,7 +175,7 @@ impl Area {
         self.buttons().find(|(_, _, r)| r.contains(p)).map(|b| b.0)
     }
     fn relative(self, p: Point) -> Point {
-        ((p.0 - self.x).clamp(0, self.w - 1), (p.1 - self.y).clamp(0, self.h - 1))
+        ((p.0 - self.x).clamp(0, (self.w - 1).max(0)), (p.1 - self.y).clamp(0, (self.h - 1).max(0)))
     }
     pub(super) fn handles(self) -> impl Iterator<Item = (i32, i32, Point)> {
         [(-1, -1), (0, -1), (1, -1), (1, 0), (1, 1), (0, 1), (-1, 1), (-1, 0)].into_iter().map(move |(i, j)| (i, j, (self.x + (i + 1) * self.w / 2, self.y + (j + 1) * self.h / 2)))
@@ -126,10 +228,23 @@ impl Editor {
             hover: None,
             glass: Default::default(),
             error: None,
+            brush_width: 3.5,
+            mosaic_block: 12,
+            text_size: 20.0,
+            hint: None,
+            typing: None,
+            snap_targets: Vec::new(),
+            snap_gen: 0,
+            snap_cancel: Arc::new(AtomicBool::new(false)),
+            snap_cursor: None,
+            snap_depth: 0,
+            snap_hover: None,
+            snap_levels: 0,
         })
     }
     pub(super) fn scale(&self) -> f32 {
-        self.layout.screen(self.selection).1
+        let a = if self.selection.valid() { self.selection } else { self.snap_hover.unwrap_or_default() };
+        self.layout.screen(a).1
     }
     pub(super) fn toolbar(&self) -> Area {
         let a = self.selection;
@@ -155,24 +270,118 @@ impl Editor {
         };
         Area { x: x.clamp(screen.x, screen.x + screen.w - w), y: y.clamp(screen.y, end - h), w, h }
     }
+    pub(super) fn update_snap(&mut self, p: Point) -> bool {
+        if self.selection.valid() || self.drag.is_some() || self.snap_targets.is_empty() {
+            let had = self.snap_hover.take().is_some();
+            self.snap_levels = 0;
+            return had;
+        }
+        let sp = (p.0 + self.layout.bounds.x, p.1 + self.layout.bounds.y);
+        let mon_local = self.layout.under_pointer(sp);
+        let mon_screen = snap::SnapRect { x: mon_local.x + self.layout.bounds.x, y: mon_local.y + self.layout.bounds.y, w: mon_local.w, h: mon_local.h };
+        let stack = snap::hit_stack(&self.snap_targets, sp, mon_screen);
+        self.snap_levels = stack.len();
+        if stack.is_empty() {
+            return self.snap_hover.take().is_some();
+        }
+        let idx = self.snap_depth.min(stack.len() - 1);
+        self.snap_depth = idx;
+        let chosen = stack[idx];
+        let local = Area { x: chosen.x - self.layout.bounds.x, y: chosen.y - self.layout.bounds.y, w: chosen.w, h: chosen.h };
+        let next = local.valid().then_some(local);
+        if self.snap_hover != next {
+            self.snap_hover = next;
+            self.glass.take();
+            true
+        } else {
+            false
+        }
+    }
+    pub(super) fn merge_uia(&mut self, gen: u64, extra: Vec<(isize, Vec<snap::SnapRect>)>) {
+        if gen != self.snap_gen {
+            return;
+        }
+        for (h, rects) in extra {
+            if let Some(target) = self.snap_targets.iter_mut().find(|t| t.hwnd == h) {
+                target.controls.extend(rects);
+            }
+        }
+        if let Some(p) = self.snap_cursor {
+            if self.update_snap(p) {
+                self.paint();
+            }
+        }
+    }
+    pub(super) fn source_label(&self) -> Option<String> {
+        if !self.selection.valid() || self.snap_targets.is_empty() {
+            return None;
+        }
+        let area = snap::SnapRect { x: self.selection.x + self.layout.bounds.x, y: self.selection.y + self.layout.bounds.y, w: self.selection.w, h: self.selection.h };
+        snap::source_for_area(&self.snap_targets, area)
+    }
+    pub(super) fn commit_typing(&mut self) -> bool {
+        let Some(draft) = self.typing.take() else { return false };
+        win::cancel_ime(self.window.0);
+        self.window.set_ime(false);
+        if !draft.has_content() {
+            return true;
+        }
+        if self.marks.len() >= 64 {
+            self.error = Some("已达 64 条标注上限");
+            return true;
+        }
+        let text = draft.text();
+        self.redo.clear();
+        self.append(Mark::Text { at: draft.at, text, scale: draft.scale, size: draft.size });
+        true
+    }
+    fn cancel_typing(&mut self) -> bool {
+        if self.typing.take().is_some() {
+            win::cancel_ime(self.window.0);
+            self.window.set_ime(false);
+            true
+        } else {
+            false
+        }
+    }
     fn change_area(&mut self, a: Area) {
         if self.selection != a {
             self.redo.clear();
             self.flat = None;
             self.selection = a;
+            self.snap_hover = None;
+            self.snap_levels = 0;
             self.error = None;
+            self.hint = None;
             self.glass.take();
         }
     }
     pub(super) fn move_to(&mut self, p: Point) {
         let b = self.layout.bounds;
-        let a = match self.drag {
-            Some(Drag::Select(from)) => Area::between(from, p, b.w, b.h),
+        let a = match &mut self.drag {
+            Some(Drag::SnapOrSelect(from, _)) => {
+                if (p.0 - from.0).abs().max((p.1 - from.1).abs()) > 4 {
+                    let origin = *from;
+                    self.drag = Some(Drag::Select(origin));
+                    Area::between(origin, p, b.w, b.h)
+                } else {
+                    return;
+                }
+            }
+            Some(Drag::Select(from)) => Area::between(*from, p, b.w, b.h),
             Some(Drag::Move(from, a)) => a.shifted(p.0 - from.0, p.1 - from.1, b.w, b.h),
-            Some(Drag::Resize(a, i, j)) => a.resize(p, i, j, b),
-            Some(Drag::Stroke(mut mark)) => {
-                mark.b = self.selection.relative(p);
-                self.drag = Some(Drag::Stroke(mark));
+            Some(Drag::Resize(a, i, j)) => a.resize(p, *i, *j, b),
+            Some(Drag::Stroke(mark)) => {
+                let q = self.selection.relative(p);
+                match mark {
+                    Mark::Rect { b, .. } | Mark::Arrow { b, .. } | Mark::Redact { b, .. } => *b = q,
+                    Mark::Brush { points, .. } | Mark::Mosaic { points, .. } => {
+                        if points.len() < 2048 && points.last().is_none_or(|&(lx, ly)| (lx - q.0).abs().max((ly - q.1).abs()) >= 2) {
+                            points.push(q);
+                        }
+                    }
+                    Mark::Text { .. } => {}
+                }
                 return;
             }
             None => return,
@@ -181,8 +390,23 @@ impl Editor {
     }
     fn begin(&mut self, p: Point) {
         self.error = None;
+        self.hint = None;
         let a = self.selection;
         let k = self.scale();
+        if a.valid() && self.tool == Tool::Text {
+            self.commit_typing();
+            if !a.contains(p) {
+                return;
+            }
+            if self.marks.len() >= 64 {
+                self.error = Some("已达 64 条标注上限");
+                return;
+            }
+            let q = a.relative(p);
+            self.typing = Some(TextDraft::new(q, self.text_size, k));
+            self.window.set_ime(true);
+            return;
+        }
         let drag = if a.valid() && self.tool != Tool::Select {
             if !a.contains(p) {
                 return;
@@ -192,7 +416,15 @@ impl Editor {
                 return;
             }
             let q = a.relative(p);
-            Drag::Stroke(Mark { tool: self.tool, a: q, b: q, scale: k })
+            let mark = match self.tool {
+                Tool::Rect => Mark::Rect { a: q, b: q, scale: k },
+                Tool::Arrow => Mark::Arrow { a: q, b: q, scale: k },
+                Tool::Redact => Mark::Redact { a: q, b: q },
+                Tool::Brush => Mark::Brush { points: vec![q], scale: k, width: self.brush_width },
+                Tool::Mosaic => Mark::Mosaic { points: vec![q], scale: k, block: self.mosaic_block, radius: (self.mosaic_block as f32 * 1.45).max(14.0) },
+                Tool::Select | Tool::Text => return,
+            };
+            Drag::Stroke(mark)
         } else if !self.marks.is_empty() {
             self.error = Some("请先撤销标注再调整选区");
             return;
@@ -203,6 +435,12 @@ impl Editor {
                 Drag::Resize(a, i, j)
             } else if a.valid() && a.contains(p) {
                 Drag::Move(p, a)
+            } else if !a.valid() {
+                if let Some(snap) = self.snap_hover {
+                    Drag::SnapOrSelect(p, snap)
+                } else {
+                    Drag::Select(p)
+                }
             } else {
                 Drag::Select(p)
             }
@@ -217,7 +455,7 @@ impl Editor {
             self.flat = self.frame.crop(self.selection).map(|p| p.0);
         }
         if let Some(p) = self.flat.as_mut() {
-            mark.draw(p);
+            mark.draw(&self.gfx, p, (0, 0));
             self.marks.push(mark);
             self.glass.take();
         }
@@ -247,21 +485,55 @@ impl Editor {
         }
     }
     // An unfinished stroke needs only a tile. Avoid cloning a full 4K crop for
-    // every mouse move. The guard band includes the arrow head and its halo.
+    // every mouse move. Mosaic tiles align to exact block boundaries so live
+    // preview matches the committed buffer bit-for-bit.
     pub(super) fn preview(&self) -> Option<(Area, Pixels)> {
-        let Some(Drag::Stroke(mark)) = self.drag else { return None };
-        let pad = (40. * mark.scale).ceil() as i32;
+        let Some(Drag::Stroke(mark)) = &self.drag else { return None };
         let a = self.selection;
-        let r = Area::between((mark.a.0.min(mark.b.0) - pad, mark.a.1.min(mark.b.1) - pad), (mark.a.0.max(mark.b.0) + pad + 1, mark.a.1.max(mark.b.1) + pad + 1), a.w, a.h);
+        let r = match mark {
+            Mark::Rect { a: p0, b: p1, scale } | Mark::Arrow { a: p0, b: p1, scale } => {
+                let pad = (40. * scale).ceil() as i32;
+                Area::between((p0.0.min(p1.0) - pad, p0.1.min(p1.1) - pad), (p0.0.max(p1.0) + pad + 1, p0.1.max(p1.1) + pad + 1), a.w, a.h)
+            }
+            Mark::Redact { a: p0, b: p1 } => Area::between((p0.0.min(p1.0), p0.1.min(p1.1)), (p0.0.max(p1.0) + 1, p0.1.max(p1.1) + 1), a.w, a.h),
+            Mark::Brush { points, scale, width } => {
+                let (min_x, max_x, min_y, max_y) = polyline_bounds(points)?;
+                let pad = ((*width * 0.5 + 4.0) * *scale).ceil() as i32;
+                Area::between((min_x - pad, min_y - pad), (max_x + pad + 1, max_y + pad + 1), a.w, a.h)
+            }
+            Mark::Mosaic { points, scale, block, radius } => {
+                let (min_x, max_x, min_y, max_y) = polyline_bounds(points)?;
+                let bpx = ink::mosaic_block_px(*block, *scale);
+                let pad = (*radius * *scale).ceil() as i32 + bpx;
+                let x0 = ((min_x - pad).max(0) / bpx) * bpx;
+                let y0 = ((min_y - pad).max(0) / bpx) * bpx;
+                let x1 = (((max_x + pad + bpx) / bpx) * bpx).min(a.w);
+                let y1 = (((max_y + pad + bpx) / bpx) * bpx).min(a.h);
+                Area { x: x0, y: y0, w: (x1 - x0).max(0), h: (y1 - y0).max(0) }
+            }
+            Mark::Text { .. } => return None,
+        };
+        if !r.valid() {
+            return None;
+        }
         let target = Area { x: r.x + a.x, y: r.y + a.y, ..r };
         let mut p = if let Some(base) = &self.flat { FrozenFrame::region(base, r)? } else { FrozenFrame::region(&self.frame.0, target)? };
-        ink::draw(&mut p, mark.tool, r.relative(mark.a), r.relative(mark.b), mark.scale);
+        mark.draw(&self.gfx, &mut p, (r.x, r.y));
         Some((target, p))
     }
     fn action(&mut self, action: Action) -> Action {
         self.error = None;
+        if !matches!(action, Action::None | Action::Close(_)) {
+            self.commit_typing();
+        }
         match action {
-            Action::Close(true) if self.tool != Tool::Select => self.tool = Tool::Select,
+            Action::Close(true) if self.typing.is_some() => {
+                self.cancel_typing();
+            }
+            Action::Close(true) if self.tool != Tool::Select => {
+                self.tool = Tool::Select;
+                self.hint = None;
+            }
             Action::Close(_) => return action,
             Action::All if self.marks.is_empty() => self.change_area(self.layout.under_pointer(util::cursor())),
             Action::Undo => self.undo(),
@@ -270,12 +542,122 @@ impl Editor {
                     self.append(mark)
                 }
             }
-            Action::Pick(t) if self.selection.valid() => self.tool = t,
-            Action::Copy | Action::Pin if self.selection.valid() => {
+            Action::Pick(t) if self.selection.valid() => {
+                self.tool = t;
+                self.hint = match t {
+                    Tool::Brush => Some(format!("画笔 · {}px · 滚轮调粗", self.brush_width.round() as i32)),
+                    Tool::Mosaic => Some(format!("马赛克 · {}px · 滚轮调粒度", self.mosaic_block)),
+                    Tool::Text => Some(format!("文字 · {}pt · 点击输入 / Shift+Enter换行", self.text_size.round() as i32)),
+                    _ => None,
+                };
+            }
+            Action::Copy | Action::Pin | Action::Ocr if self.selection.valid() => {
                 if self.overlaps_screen() {
                     return action;
                 }
                 self.error = Some("请将选区移到屏幕内");
+            }
+            _ => {}
+        }
+        Action::None
+    }
+    fn typing_key(&mut self, k: u16, ctrl: bool, shift: bool) -> Action {
+        if self.typing.as_mut().is_some_and(|d| d.active().composing()) && VIRTUAL_KEY(k) != VK_ESCAPE {
+            return Action::None;
+        }
+        match (VIRTUAL_KEY(k), ctrl, shift) {
+            (VK_ESCAPE, _, _) => {
+                self.cancel_typing();
+                return Action::None;
+            }
+            (VK_RETURN, false, false) => {
+                self.commit_typing();
+                return Action::None;
+            }
+            (VK_RETURN, true, _) => {
+                self.commit_typing();
+                return Action::None;
+            }
+            (VK_RETURN, false, true) => {
+                if let Some(d) = &mut self.typing {
+                    d.newline();
+                }
+            }
+            (VK_BACK, ctrl, _) => {
+                if let Some(d) = &mut self.typing {
+                    d.backspace(ctrl);
+                }
+            }
+            (VK_DELETE, ctrl, _) => {
+                if let Some(d) = &mut self.typing {
+                    d.delete_fwd(ctrl);
+                }
+            }
+            (VK_LEFT, ctrl, shift) => {
+                if let Some(d) = &mut self.typing {
+                    d.active().go(if ctrl { TextMove::WordLeft } else { TextMove::Left }, shift);
+                }
+            }
+            (VK_RIGHT, ctrl, shift) => {
+                if let Some(d) = &mut self.typing {
+                    d.active().go(if ctrl { TextMove::WordRight } else { TextMove::Right }, shift);
+                }
+            }
+            (VK_HOME, _, shift) => {
+                if let Some(d) = &mut self.typing {
+                    d.active().go(TextMove::Start, shift);
+                }
+            }
+            (VK_END, _, shift) => {
+                if let Some(d) = &mut self.typing {
+                    d.active().go(TextMove::End, shift);
+                }
+            }
+            (VK_UP, false, false) => {
+                if let Some(d) = &mut self.typing {
+                    if d.row > 0 {
+                        let col = d.active().caret;
+                        d.row -= 1;
+                        d.active().place(col, false);
+                    }
+                }
+            }
+            (VK_DOWN, false, false) => {
+                if let Some(d) = &mut self.typing {
+                    if d.row + 1 < d.lines.len() {
+                        let col = d.active().caret;
+                        d.row += 1;
+                        d.active().place(col, false);
+                    }
+                }
+            }
+            (VK_A, true, false) => {
+                if let Some(d) = &mut self.typing {
+                    d.active().select_all();
+                }
+            }
+            (VK_C | VK_X, true, false) => {
+                if let Some(d) = &mut self.typing {
+                    let selected = d.active().selected();
+                    if !selected.is_empty() {
+                        clipboard::write(self.window.0, &clipboard::Clip::Text(selected));
+                        if VIRTUAL_KEY(k) == VK_X {
+                            d.active().insert("");
+                        }
+                    }
+                }
+            }
+            (VK_V, true, false) => {
+                if let Some(text) = clipboard::read_text() {
+                    if let Some(d) = &mut self.typing {
+                        for (idx, part) in text.split('\n').enumerate() {
+                            if idx > 0 {
+                                d.newline();
+                            }
+                            d.active().insert(part.trim_end_matches('\r'));
+                        }
+                    }
+                }
             }
             _ => {}
         }
@@ -287,7 +669,13 @@ impl Editor {
         match e {
             Input::Paint => {}
             Input::Interrupted => return Action::Close(false),
-            Input::Cancel => return Action::Close(true),
+            Input::Cancel => {
+                if self.typing.is_some() {
+                    self.cancel_typing();
+                } else {
+                    return Action::Close(true);
+                }
+            }
             Input::Lost if self.drag.is_some() => return Action::Close(true),
             Input::Lost => return Action::None,
             Input::Down(p) if self.drag.is_none() => {
@@ -295,6 +683,7 @@ impl Editor {
                 if self.selection.valid() && bar.contains(p) {
                     if let Some(action) = bar.button(p) {
                         if matches!(action, Action::Close(_)) {
+                            self.cancel_typing();
                             return action;
                         }
                         result = self.action(action);
@@ -303,8 +692,10 @@ impl Editor {
                     self.begin(p)
                 }
             }
-            Input::Down(_) => return Action::None,
-            Input::Double(p) if self.drag.is_none() && self.tool == Tool::Select && self.selection.contains(p) && !self.toolbar().contains(p) => result = self.action(Action::Copy),
+            Input::Down(_) | Input::Middle(_) => return Action::None,
+            Input::Double(p) if self.drag.is_none() && self.typing.is_none() && self.tool == Tool::Select && self.selection.contains(p) && !self.toolbar().contains(p) => {
+                result = self.action(Action::Copy)
+            }
             Input::Double(_) => return Action::None,
             Input::Move(p) if self.drag.is_some() => self.move_to(p),
             Input::Move(p) if self.selection.valid() => {
@@ -314,18 +705,63 @@ impl Editor {
                 }
                 self.hover = hover;
             }
-            Input::Move(_) => return Action::None,
+            Input::Move(p) => {
+                let prev = self.snap_cursor;
+                self.snap_cursor = Some(p);
+                if prev.is_some_and(|o| (o.0 - p.0).abs().max((o.1 - p.1).abs()) > 8) {
+                    self.snap_depth = 0;
+                }
+                if !self.update_snap(p) {
+                    return Action::None;
+                }
+            }
             Input::Up(p) if self.drag.is_some() => {
                 self.move_to(p);
-                if let Some(Drag::Stroke(mark)) = self.drag.take() {
-                    if mark.a != mark.b || mark.tool == Tool::Redact {
-                        self.redo.clear();
-                        self.append(mark);
+                match self.drag.take() {
+                    Some(Drag::SnapOrSelect(_, snap)) => {
+                        self.change_area(snap);
                     }
+                    Some(Drag::Stroke(mark)) => {
+                        let commit = match &mark {
+                            Mark::Rect { a, b, .. } | Mark::Arrow { a, b, .. } => a != b,
+                            Mark::Redact { .. } => true,
+                            Mark::Brush { points, .. } | Mark::Mosaic { points, .. } => !points.is_empty(),
+                            Mark::Text { text, .. } => !text.trim().is_empty(),
+                        };
+                        if commit {
+                            self.redo.clear();
+                            self.append(mark);
+                        }
+                    }
+                    _ => {}
                 }
                 window::release(self.window.0);
             }
             Input::Up(_) => return Action::None,
+            Input::Char(c) if self.typing.is_some() => {
+                if !c.is_control() {
+                    if let Some(d) = &mut self.typing {
+                        let mut buf = [0u8; 4];
+                        d.active().insert(c.encode_utf8(&mut buf));
+                    }
+                } else {
+                    return Action::None;
+                }
+            }
+            Input::Char(_) => return Action::None,
+            Input::Ime(ime) if self.typing.is_some() => {
+                if let Some(d) = &mut self.typing {
+                    match ime {
+                        crate::win::Ime::Preedit(s, cur) => d.active().set_preedit(&s, cur),
+                        crate::win::Ime::Commit(s) => d.active().commit_preedit(&s),
+                        crate::win::Ime::End => d.active().end_preedit(),
+                    }
+                }
+            }
+            Input::Ime(_) => return Action::None,
+            Input::Key(k, ctrl) if self.typing.is_some() => result = self.typing_key(k, ctrl, false),
+            Input::ShiftKey(k, ctrl) if self.typing.is_some() => result = self.typing_key(k, ctrl, true),
+            Input::ShiftKey(_, _) => return Action::None,
             Input::Key(k, false) if self.drag.is_none() && self.selection.valid() && self.marks.is_empty() && matches!(VIRTUAL_KEY(k), VK_LEFT | VK_RIGHT | VK_UP | VK_DOWN) => {
                 let (dx, dy) = match VIRTUAL_KEY(k) {
                     VK_LEFT => (-1, 0),
@@ -338,6 +774,39 @@ impl Editor {
             }
             Input::Key(k, ctrl) if self.drag.is_none() => result = self.action(Action::key(k, ctrl)),
             Input::Key(k, _) if k == VK_ESCAPE.0 => return Action::Close(true),
+            Input::Wheel(delta, _, _) if self.drag.is_none() && !self.selection.valid() && self.snap_levels > 1 => {
+                if delta > 0 {
+                    self.snap_depth = (self.snap_depth + 1).min(self.snap_levels - 1);
+                } else if delta < 0 {
+                    self.snap_depth = self.snap_depth.saturating_sub(1);
+                }
+                if let Some(p) = self.snap_cursor {
+                    if !self.update_snap(p) {
+                        return Action::None;
+                    }
+                }
+            }
+            Input::Wheel(delta, _, _) if self.drag.is_none() && self.selection.valid() && delta != 0 => {
+                let step = if delta > 0 { 1 } else { -1 };
+                match self.tool {
+                    Tool::Brush => {
+                        self.brush_width = (self.brush_width + step as f32).clamp(2.0, 16.0);
+                        self.hint = Some(format!("画笔 · {}px", self.brush_width.round() as i32));
+                    }
+                    Tool::Mosaic => {
+                        self.mosaic_block = (self.mosaic_block + step * 2).clamp(6, 28);
+                        self.hint = Some(format!("马赛克 · {}px", self.mosaic_block));
+                    }
+                    Tool::Text => {
+                        self.text_size = (self.text_size + step as f32 * 2.0).clamp(12.0, 48.0);
+                        if let Some(d) = &mut self.typing {
+                            d.size = self.text_size;
+                        }
+                        self.hint = Some(format!("文字 · {}pt", self.text_size.round() as i32));
+                    }
+                    _ => return Action::None,
+                }
+            }
             Input::Key(_, _) | Input::Wheel(_, _, _) => return Action::None,
         }
         if result == Action::None {
@@ -347,20 +816,41 @@ impl Editor {
     }
 }
 
+fn polyline_bounds(points: &[Point]) -> Option<(i32, i32, i32, i32)> {
+    let first = *points.first()?;
+    let (mut min_x, mut max_x, mut min_y, mut max_y) = (first.0, first.0, first.1, first.1);
+    for &(x, y) in &points[1..] {
+        min_x = min_x.min(x);
+        max_x = max_x.max(x);
+        min_y = min_y.min(y);
+        max_y = max_y.max(y);
+    }
+    Some((min_x, max_x, min_y, max_y))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
     #[test]
     fn shortcuts_do_not_steal_plain_x_or_confuse_copy_and_pin() {
-        for (key, ctrl, expect) in
-            [(VK_X, true, Action::Pin), (VK_X, false, Action::None), (VK_C, true, Action::Copy), (VK_F3, false, Action::Pin), (VK_A, true, Action::All), (VK_A, false, Action::Pick(Tool::Arrow))]
-        {
+        for (key, ctrl, expect) in [
+            (VK_X, true, Action::Pin),
+            (VK_X, false, Action::None),
+            (VK_C, true, Action::Copy),
+            (VK_F3, false, Action::Pin),
+            (VK_A, true, Action::All),
+            (VK_A, false, Action::Pick(Tool::Arrow)),
+            (VK_P, false, Action::Pick(Tool::Brush)),
+            (VK_T, false, Action::Pick(Tool::Text)),
+            (VK_M, false, Action::Pick(Tool::Mosaic)),
+            (VK_O, false, Action::Ocr),
+        ] {
             assert_eq!(Action::key(key.0, ctrl), expect);
         }
     }
     #[test]
     fn toolbar_uses_the_same_fractional_edges_for_paint_and_hit_testing() {
-        for w in [317, 420, 483, 525, 631, 850] {
+        for w in [317, 420, 483, 538, 631, 850] {
             let bar = Area { x: 135, y: 40, w, h: 48 };
             for (act, _, r) in bar.buttons() {
                 for x in r.x..r.x + r.w {
@@ -535,6 +1025,93 @@ mod tests {
     }
 
     #[test]
+    fn smart_snap_click_selects_control_wheel_cycles_levels_and_drag_overrides() -> windows::core::Result<()> {
+        let mut ed = editor(single_screen())?;
+        ed.snap_targets = vec![snap::WindowTarget {
+            hwnd: 7,
+            frame: snap::SnapRect { x: 40, y: 40, w: 400, h: 260 },
+            title: "Editor".into(),
+            app: "Code".into(),
+            controls: vec![snap::SnapRect { x: 60, y: 80, w: 140, h: 48 }],
+        }];
+
+        // Hover over button snaps to tightest control first.
+        assert_eq!(ed.input(Input::Move((100, 100))), Action::None);
+        assert_eq!(ed.snap_hover, Some(Area { x: 60, y: 80, w: 140, h: 48 }));
+
+        // Wheel up steps to parent window frame; wheel down returns to button.
+        assert_eq!(ed.input(Input::Wheel(120, (100, 100), false)), Action::None);
+        assert_eq!(ed.snap_hover, Some(Area { x: 40, y: 40, w: 400, h: 260 }));
+        assert_eq!(ed.input(Input::Wheel(-120, (100, 100), false)), Action::None);
+        assert_eq!(ed.snap_hover, Some(Area { x: 60, y: 80, w: 140, h: 48 }));
+
+        // Single click locks the snapped region immediately.
+        assert_eq!(ed.input(Input::Down((100, 100))), Action::None);
+        assert_eq!(ed.input(Input::Up((101, 101))), Action::None);
+        assert_eq!(ed.selection, Area { x: 60, y: 80, w: 140, h: 48 });
+        assert_eq!(ed.source_label().as_deref(), Some("Code · Editor"));
+
+        // Dragging past threshold overrides snap with freeform selection.
+        let mut ed2 = editor(single_screen())?;
+        ed2.snap_targets = ed.snap_targets.clone();
+        assert_eq!(ed2.input(Input::Move((100, 100))), Action::None);
+        assert_eq!(ed2.input(Input::Down((100, 100))), Action::None);
+        assert_eq!(ed2.input(Input::Move((220, 180))), Action::None);
+        assert_eq!(ed2.input(Input::Up((220, 180))), Action::None);
+        assert_eq!(ed2.selection, Area { x: 100, y: 100, w: 120, h: 80 });
+        Ok(())
+    }
+
+    #[test]
+    fn brush_mosaic_and_text_annotations_commit_undo_and_trigger_ocr() -> windows::core::Result<()> {
+        let mut ed = editor(single_screen())?;
+        ed.selection = Area { x: 40, y: 40, w: 220, h: 140 };
+        let orig = ed.finish().unwrap().0;
+
+        // Brush stroke
+        assert_eq!(ed.input(Input::Key(VK_P.0, false)), Action::None);
+        assert_eq!(ed.tool, Tool::Brush);
+        assert_eq!(ed.input(Input::Down((60, 60))), Action::None);
+        assert_eq!(ed.input(Input::Move((120, 90))), Action::None);
+        assert!(ed.preview().is_some());
+        assert_eq!(ed.input(Input::Up((120, 90))), Action::None);
+        assert_eq!(ed.marks.len(), 1);
+
+        // Mosaic stroke
+        assert_eq!(ed.input(Input::Key(VK_M.0, false)), Action::None);
+        assert_eq!(ed.tool, Tool::Mosaic);
+        assert_eq!(ed.input(Input::Down((150, 70))), Action::None);
+        assert_eq!(ed.input(Input::Move((190, 100))), Action::None);
+        assert!(ed.preview().is_some());
+        assert_eq!(ed.input(Input::Up((190, 100))), Action::None);
+        assert_eq!(ed.marks.len(), 2);
+
+        // Text annotation with IME + Enter commit (must not hijack 'r'/'o' shortcuts while typing)
+        assert_eq!(ed.input(Input::Key(VK_T.0, false)), Action::None);
+        assert_eq!(ed.tool, Tool::Text);
+        assert_eq!(ed.input(Input::Down((60, 110))), Action::None);
+        assert!(ed.typing.is_some());
+        assert_eq!(ed.input(Input::Char('O')), Action::None);
+        assert_eq!(ed.input(Input::Ime(crate::win::Ime::Commit("笔记".into()))), Action::None);
+        assert_eq!(ed.input(Input::Key(VK_O.0, false)), Action::None); // ignored as shortcut while typing
+        assert_eq!(ed.input(Input::Key(VK_RETURN.0, false)), Action::None);
+        assert!(ed.typing.is_none());
+        assert_eq!(ed.marks.len(), 3);
+        let painted = ed.finish().unwrap().0;
+        assert_ne!(painted.bgra, orig.bgra);
+
+        // OCR shortcut works after typing finishes
+        assert_eq!(ed.input(Input::Key(VK_O.0, false)), Action::Ocr);
+
+        // Undoing all 3 restores exact pixels
+        for _ in 0..3 {
+            assert_eq!(ed.input(Input::Key(VK_Z.0, true)), Action::None);
+        }
+        assert_eq!(ed.finish().unwrap().0.bgra, orig.bgra);
+        Ok(())
+    }
+
+    #[test]
     fn gap_only_selection_explains_rejection_and_recovers_after_moving() -> windows::core::Result<()> {
         let mut ed = editor(gapped_pair())?;
         ed.selection = Area { x: 124, y: 20, w: 16, h: 30 };
@@ -545,8 +1122,10 @@ mod tests {
             Input::Key(VK_C.0, true),
             Input::Key(VK_X.0, true),
             Input::Key(VK_F3.0, false),
+            Input::Key(VK_O.0, false),
             Input::Down(button_center(bar, Action::Copy)),
             Input::Down(button_center(bar, Action::Pin)),
+            Input::Down(button_center(bar, Action::Ocr)),
         ] {
             ed.error = None;
             assert_eq!(ed.input(e), Action::None);
@@ -557,6 +1136,7 @@ mod tests {
         assert!(ed.error.is_none());
         assert_eq!(ed.input(Input::Key(VK_RETURN.0, false)), Action::Copy);
         assert_eq!(ed.input(Input::Key(VK_X.0, true)), Action::Pin);
+        assert_eq!(ed.input(Input::Key(VK_O.0, false)), Action::Ocr);
         assert!(ed.finish().is_some());
         Ok(())
     }
@@ -569,7 +1149,7 @@ mod tests {
         ed.selection = Area { x: 122, y: 20, w: 16, h: 30 };
         assert!(ed.selection.valid());
         assert!(ed.finish().is_none());
-        ed.append(Mark { tool: Tool::Redact, a: (0, 0), b: (10, 10), scale: 1. });
+        ed.append(Mark::Redact { a: (0, 0), b: (10, 10) });
         assert_eq!(ed.marks.len(), 1);
         assert!(ed.finish().is_none());
         ed.undo();
@@ -594,7 +1174,7 @@ mod tests {
 
         // Active drags of every kind block export and commit shortcuts; Lost closes only while dragging.
         ed.change_area(Area { x: 10, y: 10, w: 60, h: 50 });
-        let drags = [Drag::Select((10, 10)), Drag::Move((20, 20), ed.selection), Drag::Resize(ed.selection, 1, 1), Drag::Stroke(Mark { tool: Tool::Redact, a: (2, 2), b: (8, 8), scale: 1.5 })];
+        let drags = [Drag::Select((10, 10)), Drag::Move((20, 20), ed.selection), Drag::Resize(ed.selection, 1, 1), Drag::Stroke(Mark::Redact { a: (2, 2), b: (8, 8) })];
         for drag in drags {
             ed.drag = Some(drag);
             assert!(ed.finish().is_none());
@@ -604,7 +1184,7 @@ mod tests {
             assert_eq!(ed.input(Input::Lost), Action::Close(true));
         }
         ed.tool = Tool::Redact;
-        ed.drag = Some(Drag::Stroke(Mark { tool: Tool::Redact, a: (2, 2), b: (8, 8), scale: 1.5 }));
+        ed.drag = Some(Drag::Stroke(Mark::Redact { a: (2, 2), b: (8, 8) }));
         assert_eq!(ed.input(Input::Key(VK_ESCAPE.0, false)), Action::Close(true));
         ed.drag = None;
         assert_eq!(ed.input(Input::Lost), Action::None);
@@ -617,7 +1197,7 @@ mod tests {
         assert_eq!(single.input(Input::Down((300, 80))), Action::None);
         assert!(single.drag.is_none() && single.marks.is_empty());
 
-        single.append(Mark { tool: Tool::Redact, a: (2, 2), b: (6, 6), scale: 1. });
+        single.append(Mark::Redact { a: (2, 2), b: (6, 6) });
         single.tool = Tool::Select;
         for pt in [(80, 80), (40, 40)] {
             assert_eq!(single.input(Input::Down(pt)), Action::None);
@@ -631,7 +1211,7 @@ mod tests {
 
         single.tool = Tool::Redact;
         for i in 1..64 {
-            single.append(Mark { tool: Tool::Redact, a: (i % 50, 10), b: (i % 50, 10), scale: 1. });
+            single.append(Mark::Redact { a: (i % 50, 10), b: (i % 50, 10) });
         }
         assert_eq!(single.marks.len(), 64);
         assert_eq!(single.input(Input::Down((80, 80))), Action::None);
@@ -682,7 +1262,7 @@ mod tests {
 
         // Switching to annotation tools via toolbar must not commit, and double-clicking inside the selection
         // while an annotation tool is active must not commit either.
-        for tool in [Tool::Rect, Tool::Arrow, Tool::Redact] {
+        for tool in [Tool::Rect, Tool::Arrow, Tool::Brush, Tool::Text, Tool::Mosaic, Tool::Redact] {
             assert_eq!(ed.input(Input::Down(button_center(bar, Action::Pick(tool)))), Action::None);
             assert_eq!(ed.tool, tool);
             assert_eq!(ed.input(Input::Double((50, 50))), Action::None);

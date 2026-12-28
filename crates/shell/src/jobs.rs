@@ -11,7 +11,7 @@ use smooth_platform::util::{data_dir, hwnd, thread};
 use smooth_platform::Post;
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering::SeqCst};
-use std::sync::mpsc::{channel, Receiver, Sender};
+use std::sync::mpsc::{channel, sync_channel, Receiver, Sender, SyncSender};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 use windows::Win32::Foundation::{LPARAM, WPARAM};
@@ -41,10 +41,18 @@ pub enum Msg {
     Limits(Vec<Plan>, Found),
     /// The threads of T3 Code, if they could be read.
     Agents(Option<Vec<Agent>>),
-    /// The desktop's accent colour, and blurred pictures for glass, by screen.
-    Wallpaper(Option<Color>, Vec<(isize, Pixels)>),
+    /// Blurred desktop wallpaper pictures for wallpaper-glass mode, by screen.
+    Wallpaper(Vec<(isize, Pixels)>),
     /// Colour under the pointer while picking; `true` when it was clicked.
     Picked(Option<(Color, i32, i32, bool)>),
+    /// UI Automation control bounds for active screenshot capture session.
+    SnapControls(u64, Vec<(isize, Vec<os::snap::SnapRect>)>),
+    /// Local OCR recognition result (either on-demand copy or background history indexing).
+    OcrResult {
+        text: Option<String>,
+        copy: bool,
+        path: Option<String>,
+    },
 }
 
 /// A way back to the interface's thread, which it wakes up.
@@ -111,19 +119,31 @@ impl Loader {
         };
         if claimed {
             let (rx, workers, link) = (self.rx.clone(), self.workers.clone(), self.link.clone());
-            thread("pictures", move || {
+            if !thread("pictures", move || {
                 loop {
-                    let key = rx.lock().unwrap().recv_timeout(Self::IDLE);
+                    let key = rx.lock().unwrap_or_else(|e| e.into_inner()).recv_timeout(Self::IDLE);
                     match key {
                         Ok(key) => {
                             let p = crate::icons::load(&key);
                             link.send(Msg::Icon(key, p));
                         }
-                        Err(_) => break,
+                        Err(_) => {
+                            // Re-check once under lock before releasing our worker slot so a key
+                            // queued concurrently with the timeout is never stranded.
+                            let extra = rx.lock().unwrap_or_else(|e| e.into_inner()).try_recv().ok();
+                            if let Some(key) = extra {
+                                let p = crate::icons::load(&key);
+                                link.send(Msg::Icon(key, p));
+                                continue;
+                            }
+                            workers.fetch_sub(1, SeqCst);
+                            break;
+                        }
                     }
                 }
-                workers.fetch_sub(1, SeqCst);
-            });
+            }) {
+                self.workers.fetch_sub(1, SeqCst);
+            }
         }
     }
 }
@@ -149,13 +169,13 @@ impl Clips {
             let _ = self.tx.send(ClipRequest::Changed);
         }
     }
-    pub fn archive(&self, image: &Arc<crate::capture::CommittedImage>) -> bool {
+    pub fn archive(&self, image: &Arc<crate::capture::CommittedImage>, source: Option<String>) -> bool {
         // A slow disk must never retain an unbounded stream of full-resolution images.
         if self.queue.archives.fetch_add(1, SeqCst) >= 2 {
             self.queue.archives.fetch_sub(1, SeqCst);
             return false;
         }
-        if self.tx.send(ClipRequest::Archive(image.clone())).is_err() {
+        if self.tx.send(ClipRequest::Archive(image.clone(), source)).is_err() {
             self.queue.archives.fetch_sub(1, SeqCst);
             return false;
         }
@@ -165,7 +185,7 @@ impl Clips {
 
 enum ClipRequest {
     Changed,
-    Archive(Arc<crate::capture::CommittedImage>),
+    Archive(Arc<crate::capture::CommittedImage>, Option<String>),
 }
 /// An unpublished PNG belongs to one history session. Dropping a queued result
 /// (including when history was turned off and back on) discards only its staging file.
@@ -198,6 +218,8 @@ pub struct Copied {
     pub picture: Option<Picture>,
     /// A small version of a screenshot, to show at once.
     pub small: Option<Pixels>,
+    /// Source app or window title where a screenshot was captured.
+    pub source: Option<String>,
 }
 
 impl Copied {
@@ -223,12 +245,51 @@ impl Copied {
     }
 }
 
+struct OcrJob {
+    session: std::sync::Weak<ClipQueue>,
+    path: String,
+    pixels: OcrPixels,
+}
+enum OcrPixels {
+    Shared(Arc<crate::capture::CommittedImage>),
+    Owned(Pixels),
+}
+impl OcrPixels {
+    fn as_pixels(&self) -> &Pixels {
+        match self {
+            Self::Shared(img) => img.pixels(),
+            Self::Owned(px) => px,
+        }
+    }
+}
+
+/// Dedicated bounded background OCR worker so slow WinRT OCR never blocks clipboard reads
+/// or holds archive queue permits.
+fn start_ocr_worker(link: &Link) -> SyncSender<OcrJob> {
+    let (tx, rx) = sync_channel::<OcrJob>(4);
+    let link = link.clone();
+    thread("ocr-index", move || {
+        while let Ok(job) = rx.recv() {
+            if job.session.upgrade().is_none_or(|q| q.closed.load(SeqCst)) {
+                continue;
+            }
+            if let Some(text) = os::ocr::recognize(job.pixels.as_pixels()) {
+                if job.session.upgrade().is_some_and(|q| !q.closed.load(SeqCst)) {
+                    link.send(Msg::OcrResult { text: Some(text), copy: false, path: Some(job.path) });
+                }
+            }
+        }
+    });
+    tx
+}
+
 /// Reads what was copied, when told that something was. Programs may take their time to hand it over,
 /// and a big picture takes a while to save.
 pub fn clips(link: &Link) -> Clips {
     let (tx, rx) = channel::<ClipRequest>();
     let queue = Arc::new(ClipQueue::default());
     let service = Clips { tx, queue: queue.clone() };
+    let ocr_tx = start_ocr_worker(link);
     let link = link.clone();
     thread("clipboard", move || {
         let mut sequence = 0;
@@ -236,32 +297,64 @@ pub fn clips(link: &Link) -> Clips {
             if queue.closed.load(SeqCst) {
                 break;
             }
-            if let ClipRequest::Archive(image) = req {
-                if let Some(c) = keep_picture(image.pixels(), None, true, false, &queue) {
+            if let ClipRequest::Archive(image, source) = req {
+                let saved = keep_picture(image.pixels(), None, true, false, source, &queue);
+                // Release archive permit immediately once disk staging completes (never hold across OCR).
+                queue.archives.fetch_sub(1, SeqCst);
+                if let Some(c) = saved {
+                    let ocr_path = match &c.kind {
+                        StashKind::Image(p) => Some(p.clone()),
+                        _ => None,
+                    };
                     if !queue.closed.load(SeqCst) {
                         link.send(Msg::Archived(Arc::downgrade(&image), c));
                     }
+                    if let Some(path) = ocr_path.filter(|_| !queue.closed.load(SeqCst)) {
+                        let _ = ocr_tx.try_send(OcrJob { session: Arc::downgrade(&queue), path, pixels: OcrPixels::Shared(image) });
+                    }
                 }
-                queue.archives.fetch_sub(1, SeqCst);
                 continue;
             }
             queue.changed.store(false, SeqCst);
             let Some((clip, pid)) = os::clipboard::read_with_source(0, &mut sequence, link.host) else { continue };
-            let shot = || is_shot(&pid.and_then(os::util::process_path).unwrap_or_default(), None);
-            let plain = |kind| Some(Copied { session: Arc::downgrade(&queue), pending: None, kind, picture: None, small: None });
+            let exe = pid.and_then(os::util::process_path).unwrap_or_default();
+            let shot = || is_shot(&exe, None);
+            let src_name = || (!exe.is_empty()).then(|| os::util::file_stem(&exe));
+            let plain = |kind| Some(Copied { session: Arc::downgrade(&queue), pending: None, kind, picture: None, small: None, source: None });
+            let mut ocr_job: Option<(String, Pixels)> = None;
             let c = match clip {
                 os::clipboard::Clip::Text(t) => plain(StashKind::Text(t)),
                 os::clipboard::Clip::Files(f) => plain(StashKind::Files(f)),
-                os::clipboard::Clip::Image(p) => keep_picture(&p, None, shot(), true, &queue),
+                os::clipboard::Clip::Image(p) => {
+                    let is_s = shot();
+                    let copied = keep_picture(&p, None, is_s, true, is_s.then(src_name).flatten(), &queue);
+                    if is_s {
+                        if let Some(StashKind::Image(path)) = copied.as_ref().map(|c| &c.kind) {
+                            ocr_job = Some((path.clone(), p));
+                        }
+                    }
+                    copied
+                }
                 os::clipboard::Clip::Png(b) => {
-                    let shot = shot();
-                    os::image::decode(&b, 0).ok().and_then(|p| keep_picture(&p, Some(&b), shot, true, &queue))
+                    let is_s = shot();
+                    os::image::decode(&b, 0).ok().and_then(|p| {
+                        let copied = keep_picture(&p, Some(&b), is_s, true, is_s.then(src_name).flatten(), &queue);
+                        if is_s {
+                            if let Some(StashKind::Image(path)) = copied.as_ref().map(|c| &c.kind) {
+                                ocr_job = Some((path.clone(), p));
+                            }
+                        }
+                        copied
+                    })
                 }
             };
             if let Some(c) = c {
                 if !queue.closed.load(SeqCst) {
                     link.send(Msg::Copied(sequence, c));
                 }
+            }
+            if let Some((path, px)) = ocr_job.filter(|_| !queue.closed.load(SeqCst)) {
+                let _ = ocr_tx.try_send(OcrJob { session: Arc::downgrade(&queue), path, pixels: OcrPixels::Owned(px) });
             }
         }
     });
@@ -277,9 +370,9 @@ fn clipboard_queue_coalesces_updates_but_bounds_explicit_images() {
         clips.changed();
     }
     let image = crate::capture::synthetic(Pixels { w: 2, h: 2, bgra: vec![0; 16] });
-    assert!(clips.archive(&image));
-    assert!(clips.archive(&image));
-    assert!(!clips.archive(&image));
+    assert!(clips.archive(&image, None));
+    assert!(clips.archive(&image, None));
+    assert!(!clips.archive(&image, None));
     assert_eq!(rx.try_iter().count(), 3);
     drop(clips);
     assert!(queue.closed.load(SeqCst));
@@ -311,7 +404,7 @@ fn odd_sized_screenshots_do_not_lose_the_last_pixel() {
 
 /// Save a picture that was copied. It gets a name that says something wherever it is dragged to, in a
 /// folder of its own.
-fn keep_picture(p: &Pixels, png: Option<&[u8]>, shot: bool, preview: bool, queue: &Arc<ClipQueue>) -> Option<Copied> {
+fn keep_picture(p: &Pixels, png: Option<&[u8]>, shot: bool, preview: bool, source: Option<String>, queue: &Arc<ClipQueue>) -> Option<Copied> {
     let dir = data_dir().join("stash");
     // The same picture gets the same name, so copying it twice keeps it once.
     let sum = picture_key(p);
@@ -342,7 +435,37 @@ fn keep_picture(p: &Pixels, png: Option<&[u8]>, shot: bool, preview: bool, queue
         picture: Some(Picture { w: p.w, h: p.h, bytes, shot }),
         small: (shot && preview).then(|| p.shrink((p.w as f32 * k) as u32, (p.h as f32 * k) as u32)),
         kind: StashKind::Image(path.to_string_lossy().into_owned()),
+        source,
     })
+}
+
+/// Enriches active capture snapping with UI Automation control bounds in the background.
+pub fn snap_uia(link: &Link, gen: u64, targets: Vec<(isize, os::snap::SnapRect)>, cancel: Arc<AtomicBool>) {
+    let link = link.clone();
+    thread("snap-uia", move || {
+        let extra = os::snap::collect_uia_controls(&targets, &cancel);
+        if !extra.is_empty() && !cancel.load(SeqCst) {
+            link.send(Msg::SnapControls(gen, extra));
+        }
+    });
+}
+
+/// Runs local Windows OCR on an in-memory capture image and reports back to copy/notify.
+pub fn ocr_capture(link: &Link, image: Arc<crate::capture::CommittedImage>) {
+    let link = link.clone();
+    thread("ocr", move || {
+        let text = os::ocr::recognize(image.pixels());
+        link.send(Msg::OcrResult { text, copy: true, path: None });
+    });
+}
+
+/// Runs local Windows OCR on an archived screenshot file, caching the result and optionally copying it.
+pub fn ocr_file(link: &Link, path: String, copy: bool) {
+    let link = link.clone();
+    thread("ocr", move || {
+        let text = os::image::load(&path, 0).ok().and_then(|p| os::ocr::recognize(&p));
+        link.send(Msg::OcrResult { text, copy, path: Some(path) });
+    });
 }
 
 #[test]
@@ -351,7 +474,7 @@ fn pending_history_cannot_outlive_its_session_or_revive_a_deleted_image() {
     std::fs::create_dir(&root).unwrap();
     let path = root.join("shot.png");
     let queue = Arc::new(ClipQueue::default());
-    let item = |pending| Copied { session: Arc::downgrade(&queue), pending, kind: StashKind::Image(path.to_string_lossy().into_owned()), small: None, picture: None };
+    let item = |pending| Copied { session: Arc::downgrade(&queue), pending, kind: StashKind::Image(path.to_string_lossy().into_owned()), small: None, picture: None, source: None };
     let first = PendingPng::reserve(&root).unwrap();
     let second = PendingPng::reserve(&root).unwrap();
     let com = unsafe { windows::Win32::System::Com::CoInitializeEx(None, windows::Win32::System::Com::COINIT_MULTITHREADED) };
@@ -546,11 +669,12 @@ fn codex() -> Option<Plan> {
 }
 
 /// `screens`: the ones that need a blurred picture, as id, x, y, width, height.
-pub fn wallpaper(link: &Link, main: (i32, i32), screens: Vec<(isize, i32, i32, i32, i32)>) {
+pub fn wallpaper(link: &Link, screens: Vec<(isize, i32, i32, i32, i32)>) {
+    if screens.is_empty() {
+        return;
+    }
     let link = link.clone();
     thread("wallpaper", move || {
-        let small = os::wallpaper::pixels(&os::wallpaper::current(main.0, main.1), 320, 180);
-        let accent = smooth_core::color::accent(&small.rgba());
         let blurred = screens
             .into_iter()
             .map(|(id, x, y, w, h)| {
@@ -559,6 +683,6 @@ pub fn wallpaper(link: &Link, main: (i32, i32), screens: Vec<(isize, i32, i32, i
                 (id, p)
             })
             .collect();
-        link.send(Msg::Wallpaper(accent, blurred));
+        link.send(Msg::Wallpaper(blurred));
     });
 }

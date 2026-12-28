@@ -39,10 +39,10 @@ pub fn draw(ui: &mut Ui) {
         top.cut_right(6.0);
     }
     let sorts: Vec<_> = Sort::ALL.iter().map(|s| (sort_name(*s).to_string(), *s == st.sort, Act::Sort(*s))).collect();
-    let w: f32 = sorts.iter().map(|s| ui.p.measure(&s.0, 12.5, 600) + 26.0).fold(0.0, f32::max) * sorts.len() as f32;
-    ui.segments(top.cut_right(w.min(top.w * 0.55)), &sorts);
+    let w: f32 = sorts.iter().map(|s| ui.p.measure(&s.0, 12.5, 600) + 22.0).fold(0.0, f32::max) * sorts.len() as f32;
+    ui.segments(top.cut_right(w.min(top.w * 0.56)), &sorts);
     top.cut_right(10.0);
-    ui.field(top, Field::Clips, tr("Search what you copied"), Some(g::SEARCH), 15.0);
+    ui.field(top, Field::Clips, tr("Search screenshots and clipboard"), Some(g::SEARCH), 15.0);
     a.cut_top(12.0);
 
     let mut foot = a.cut_bottom(20.0);
@@ -86,6 +86,7 @@ pub fn draw(ui: &mut Ui) {
 fn sort_name(s: Sort) -> &'static str {
     match s {
         Sort::All => tr("All"),
+        Sort::Shots => tr("Shots"),
         Sort::Pictures => tr("Pictures"),
         Sort::Texts => tr("Texts"),
         Sort::Files => tr("Files"),
@@ -191,7 +192,16 @@ pub fn title(i: &StashItem) -> String {
                 first.to_string()
             }
         }
-        StashKind::Image(_) if i.shot() => tr("Screenshot").into(),
+        StashKind::Image(_) if i.shot() => {
+            let excerpt = i.ocr_line();
+            if !excerpt.is_empty() {
+                excerpt
+            } else if let Some(src) = &i.source {
+                src.clone()
+            } else {
+                tr("Screenshot").into()
+            }
+        }
         StashKind::Image(_) => tr("Picture").into(),
         StashKind::Code { code, .. } => super::bar::spaced(code),
     }
@@ -249,21 +259,29 @@ fn closer(ui: &mut Ui, i: &StashItem, a: Rect) {
     let mut row = a.cut_bottom(36.0);
     let mut more = vec![(g::COPY, tr("Only copy"), Act::StashCopy(i.id))];
     match &i.kind {
-        StashKind::Image(p) => more.extend([(g::EDIT, tr("Draw on it"), Act::Edit(p.clone())), (g::FOLDER, tr("Show in folder"), Act::Reveal(p.clone()))]),
+        StashKind::Image(p) => {
+            let ocr_label = if i.ocr.is_some() { tr("Copy recognized text") } else { tr("Recognize text") };
+            more.extend([(g::WINDOW, tr("Pin to desktop"), Act::PinStash(i.id)), (g::TEXT, ocr_label, Act::OcrStash(i.id)), (g::FOLDER, tr("Show in folder"), Act::Reveal(p.clone()))]);
+        }
         StashKind::Files(f) => more.extend(f.first().map(|f| (g::FOLDER, tr("Show in folder"), Act::Reveal(f.clone())))),
         StashKind::Text(_) => more.extend(i.link().map(|l| (g::GLOBE, tr("Open link"), Act::Url(l.into())))),
         StashKind::Code { .. } => {}
     }
     more.push(if i.pinned { (g::UNPIN, tr("Unpin"), Act::StashPin(i.id)) } else { (g::PIN, tr("Keep"), Act::StashPin(i.id)) });
     more.push((g::DELETE, tr("Delete"), Act::StashDelete(i.id)));
+    let step: f32 = if more.len() > 5 { 31.0 } else { 36.0 };
+    let btn = (step - 2.0).max(28.0);
     for (glyph, label, act) in more.into_iter().rev() {
-        ui.icon_button(row.cut_right(36.0).center(34.0, 34.0), glyph, label, act).tip = Some(label.into());
+        ui.icon_button(row.cut_right(step).center(btn, btn), glyph, label, act).tip = Some(label.into());
     }
     row.cut_right(6.0);
     ui.button(row, None, tr("Paste"), Kind::Primary, Act::Paste(i.id));
     a.cut_bottom(10.0);
 
     let mut facts = vec![ago(st, i.at), about(i)];
+    if let Some(src) = &i.source {
+        facts.push(src.clone());
+    }
     if let Some(p) = i.picture.filter(|p| p.bytes > 0) {
         facts.push(bytes(p.bytes));
     }
@@ -275,6 +293,17 @@ fn closer(ui: &mut Ui, i: &StashItem, a: Rect) {
     a.cut_bottom(8.0);
 
     if let Some(p) = i.face() {
+        let ocr_excerpt = i.ocr_line();
+        if !ocr_excerpt.is_empty() && a.h > 130.0 {
+            let bar = a.cut_bottom(30.0);
+            a.cut_bottom(8.0);
+            ui.p.fill(bar, 9.0, c.well);
+            let mut inner = bar.inset(8.0, 0.0);
+            ui.p.icon(g::TEXT, inner.cut_left(16.0), 12.0, c.dim);
+            inner.cut_left(6.0);
+            ui.text(&ocr_excerpt, inner, 11.5, 400, c.dim);
+            ui.spot(bar, tr("Copy recognized text"), 9.0, Act::OcrStash(i.id)).tip = Some(tr("Copy recognized text").into());
+        }
         // The small one stands in until the large one is there.
         match preview::select_image(p, |key| st.icon(key), |b| (b.w, b.h)) {
             Some(b) => framed(ui, &b, a),
@@ -365,8 +394,9 @@ pub fn shot(ui: &mut Ui) {
         if let Some((w, h)) = preview::fit_size((b.w, b.h), (a.w, a.h)) {
             ui.p.image(b, a.center(w, h), 6., 1.);
         }
-        ui.icon_button(foot.cut_right(36.).center(34., 34.), g::CLOSE, tr("Dismiss"), Act::DismissCapture);
-        ui.icon_button(foot.cut_right(36.).center(34., 34.), g::PIN, "贴到桌面", Act::PinCapture);
+        ui.icon_button(foot.cut_right(36.).center(34., 34.), g::CLOSE, tr("Dismiss"), Act::DismissCapture).tip = Some(tr("Dismiss").into());
+        ui.icon_button(foot.cut_right(36.).center(34., 34.), g::WINDOW, tr("Pin to desktop"), Act::PinCapture).tip = Some(tr("Pin to desktop").into());
+        ui.icon_button(foot.cut_right(36.).center(34., 34.), g::TEXT, tr("Recognize text"), Act::OcrCapture).tip = Some(tr("Recognize text").into());
         foot.cut_left(6.0);
         // Never swap Dismiss for Delete or desktop pin for history pin under
         // the pointer when the optional PNG archive finishes.
@@ -395,13 +425,11 @@ pub fn shot(ui: &mut Ui) {
     // Light over it would only dull the picture.
     s.glow = None;
     let keep = if i.pinned { (g::UNPIN, tr("Unpin")) } else { (g::PIN, tr("Keep")) };
-    for (glyph, label, act) in [
-        (g::DELETE, tr("Delete"), Act::StashDelete(i.id)),
-        (keep.0, keep.1, Act::StashPin(i.id)),
-        (g::FOLDER, tr("Show in folder"), Act::Reveal(p.into())),
-        (g::EDIT, tr("Draw on it"), Act::Edit(p.into())),
-    ] {
-        ui.icon_button(foot.cut_right(36.0).center(34.0, 34.0), glyph, label, act);
+    let ocr_lbl = if i.ocr.is_some() { tr("Copy recognized text") } else { tr("Recognize text") };
+    for (glyph, label, act) in
+        [(g::DELETE, tr("Delete"), Act::StashDelete(i.id)), (keep.0, keep.1, Act::StashPin(i.id)), (g::WINDOW, tr("Pin to desktop"), Act::PinStash(i.id)), (g::TEXT, ocr_lbl, Act::OcrStash(i.id))]
+    {
+        ui.icon_button(foot.cut_right(36.0).center(34.0, 34.0), glyph, label, act).tip = Some(label.into());
     }
     foot.cut_left(6.0);
     foot.cut_right(4.0);
