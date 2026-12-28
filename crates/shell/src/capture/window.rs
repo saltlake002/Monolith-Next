@@ -405,11 +405,19 @@ impl Editor {
         let w = (((if self.error.is_some() { 240. } else { 146. }) * k) as i32).min(screen.w);
         let x = a.x.clamp(screen.x, screen.x + screen.w - w);
         let y = (a.y - h - 9).clamp(screen.y, (screen.y + screen.h - h).max(screen.y));
-        let badge = Area { x, y, w, h };
-        if self.drag.is_some() || self.toolbar().overlap(badge) == 0 {
-            pill(dc, badge, 0x231c16);
-            text(dc, badge, self.error.unwrap_or(&format!("{} × {} px", a.w, a.h)), 0xffffff);
+        let mut badge = Area { x, y, w, h };
+        if self.drag.is_none() {
+            let bar = self.toolbar();
+            if bar.overlap(badge) != 0 {
+                if self.error.is_none() {
+                    return;
+                }
+                // If the toolbar sits above the selection, put the error on its free side.
+                badge.y = if bar.y - screen.y >= h { bar.y - h } else { bar.y + bar.h };
+            }
         }
+        pill(dc, badge, 0x231c16);
+        text(dc, badge, self.error.unwrap_or(&format!("{} × {} px", a.w, a.h)), 0xffffff);
     }
     pub(super) fn paint(&self) {
         let Ok(dc) = Dc::get(Some(hwnd(self.window.0))) else { return };

@@ -96,6 +96,9 @@ impl Area {
 
 impl Editor {
     pub(super) fn new(window: Window, layout: Layout, frame: FrozenFrame, before: isize, gfx: Rc<Gfx>) -> windows::core::Result<Self> {
+        if !frame.fits(layout.bounds.w, layout.bounds.h) {
+            return Err(windows::core::Error::empty());
+        }
         let canvas = window.canvas(layout.bounds.w, layout.bounds.h)?;
         let mut shade = frame.0.clone();
         for q in shade.bgra.as_chunks_mut::<4>().0 {
@@ -154,6 +157,7 @@ impl Editor {
             self.redo.clear();
             self.flat = None;
             self.selection = a;
+            self.error = None;
             self.glass.take();
         }
     }
@@ -226,8 +230,11 @@ impl Editor {
             self.glass.take();
         }
     }
+    fn overlaps_screen(&self) -> bool {
+        self.layout.outputs.iter().any(|m| self.selection.overlap(self.layout.local(m)) > 0)
+    }
     pub(super) fn finish(&self) -> Option<CommittedImage> {
-        if self.drag.is_some() || !self.layout.outputs.iter().any(|m| self.selection.overlap(self.layout.local(m)) > 0) {
+        if self.drag.is_some() || !self.selection.valid() || !self.overlaps_screen() {
             return None;
         }
         if self.marks.is_empty() {
@@ -261,7 +268,12 @@ impl Editor {
                 }
             }
             Action::Pick(t) if self.selection.valid() => self.tool = t,
-            Action::Copy | Action::Pin if self.selection.valid() => return action,
+            Action::Copy | Action::Pin if self.selection.valid() => {
+                if self.overlaps_screen() {
+                    return action;
+                }
+                self.error = Some("请将选区移到屏幕内");
+            }
             _ => {}
         }
         Action::None
@@ -287,7 +299,7 @@ impl Editor {
                     self.begin(p)
                 }
             }
-            Input::Double(p) if self.drag.is_none() && self.tool == Tool::Select && self.selection.contains(p) && !self.toolbar().contains(p) => return self.action(Action::Copy),
+            Input::Double(p) if self.drag.is_none() && self.tool == Tool::Select && self.selection.contains(p) && !self.toolbar().contains(p) => result = self.action(Action::Copy),
             Input::Move(p) if self.drag.is_some() => self.move_to(p),
             Input::Move(p) if self.selection.valid() => {
                 let hover = self.toolbar().button(p);
@@ -511,6 +523,33 @@ mod tests {
         assert_eq!(ed.input(Input::Key(VK_Y.0, true)), Action::None);
         assert!(ed.marks.is_empty());
         assert_eq!(ed.finish().unwrap().0.bgra, ed.frame.crop(ed.selection).unwrap().0.bgra);
+        Ok(())
+    }
+
+    #[test]
+    fn gap_only_selection_explains_rejection_and_recovers_after_moving() -> windows::core::Result<()> {
+        let mut ed = editor(gapped_pair())?;
+        ed.selection = Area { x: 124, y: 20, w: 16, h: 30 };
+        let bar = ed.toolbar();
+        for e in [
+            Input::Double((130, 30)),
+            Input::Key(VK_RETURN.0, false),
+            Input::Key(VK_C.0, true),
+            Input::Key(VK_X.0, true),
+            Input::Key(VK_F3.0, false),
+            Input::Down(button_center(bar, Action::Copy)),
+            Input::Down(button_center(bar, Action::Pin)),
+        ] {
+            ed.error = None;
+            assert_eq!(ed.input(e), Action::None);
+            assert!(ed.error.is_some());
+            assert!(ed.finish().is_none());
+        }
+        assert_eq!(ed.input(Input::Key(VK_RIGHT.0, false)), Action::None);
+        assert!(ed.error.is_none());
+        assert_eq!(ed.input(Input::Key(VK_RETURN.0, false)), Action::Copy);
+        assert_eq!(ed.input(Input::Key(VK_X.0, true)), Action::Pin);
+        assert!(ed.finish().is_some());
         Ok(())
     }
 

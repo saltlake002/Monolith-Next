@@ -55,17 +55,17 @@ impl Layout {
         let mut bgra = [0, 0, 0, 255].repeat(w * h);
         for (i, m) in self.outputs.iter().enumerate() {
             let extra;
-            let p = if i == 0 {
-                &first.0
+            let frame = if i == 0 {
+                first
             } else {
                 extra = freeze(m)?;
-                &extra.0
+                &extra
             };
-            if p.w != m.w as u32 || p.h != m.h as u32 {
+            if !frame.fits(m.w, m.h) {
                 return Err(windows::core::Error::empty());
             }
             let r = self.local(m);
-            for (y, row) in p.bgra.chunks_exact(m.w as usize * 4).enumerate() {
+            for (y, row) in frame.0.bgra.chunks_exact(m.w as usize * 4).enumerate() {
                 let start = ((r.y as usize + y) * w + r.x as usize) * 4;
                 bgra[start..start + row.len()].copy_from_slice(row);
             }
@@ -268,6 +268,16 @@ mod tests {
             })
             .is_err());
         assert_eq!(visited, vec![2]);
+    }
+
+    #[test]
+    fn mismatched_bgra_lengths_fail_before_copying_a_row() {
+        let layout = Layout::new(pair()).unwrap();
+        for len in [0, 47, 49, 64] {
+            let broken = || FrozenFrame(Pixels { w: 4, h: 3, bgra: vec![0; len] });
+            assert!(layout.extend(&broken(), |_| panic!("invalid initial frame")).is_err());
+            assert!(layout.extend(&pattern(&layout.outputs[0]), |_| Ok(broken())).is_err());
+        }
     }
 
     #[test]

@@ -52,6 +52,10 @@ impl CommittedImage {
     }
 }
 impl FrozenFrame {
+    // The layout bounds are already checked against the physical pixel budget.
+    fn fits(&self, w: i32, h: i32) -> bool {
+        self.0.w == w as u32 && self.0.h == h as u32 && self.0.bgra.len() == w as usize * h as usize * 4
+    }
     fn crop(&self, a: Area) -> Option<CommittedImage> {
         Self::region(&self.0, a).map(CommittedImage)
     }
