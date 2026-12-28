@@ -456,14 +456,6 @@ impl Pin {
 mod tests {
     use super::*;
 
-    fn gfx() -> Result<Rc<Gfx>> {
-        use windows::Win32::System::WinRT::{CreateDispatcherQueueController, DispatcherQueueOptions, DQTAT_COM_NONE, DQTYPE_THREAD_CURRENT};
-        let options = DispatcherQueueOptions { dwSize: size_of::<DispatcherQueueOptions>() as u32, threadType: DQTYPE_THREAD_CURRENT, apartmentType: DQTAT_COM_NONE };
-        if let Ok(controller) = unsafe { CreateDispatcherQueueController(options) } {
-            let _ = std::mem::ManuallyDrop::new(controller);
-        }
-        Gfx::new()
-    }
     #[test]
     fn crossing_a_dpi_boundary_keeps_buttons_on_one_output_and_exports_only_flattened_ink() -> Result<()> {
         let left = Monitor { id: 10, name: "left".into(), x: -400, y: 0, w: 400, h: 500, scale: 1., primary: false };
@@ -479,7 +471,7 @@ mod tests {
             p.copy_from_slice(&[(165. + 75. * x + 35. * edge) as u8, (129. + 95. * t + 90. * edge) as u8, (151. + 80. * x + 80. * t) as u8, 255]);
         }
         let window = Window::new(layout.bounds, false)?;
-        let mut ed = Editor::new(window, layout, FrozenFrame(Pixels { w: w as u32, h: h as u32, bgra }), 0, gfx()?)?;
+        let mut ed = Editor::new(window, layout, FrozenFrame(Pixels { w: w as u32, h: h as u32, bgra }), 0, crate::test_gfx()?)?;
         assert_eq!(ed.input(Input::Key(VK_X.0, true)), Action::None);
         ed.selection = Area { x: 219, y: 78, w: 870, h: 265 };
         assert_eq!(ed.scale(), 1.5);
@@ -536,7 +528,7 @@ mod tests {
         let rect = Area { x: monitor.x, y: monitor.y, w: monitor.w, h: monitor.h };
         let window = Window::new(rect, false)?;
         let pixels = |v| Pixels { w: 640, h: 360, bgra: [v, v, v, 255].repeat(640 * 360) };
-        let mut ed = Editor::new(window, Layout::new(vec![monitor]).unwrap(), FrozenFrame(pixels(240)), 0, gfx()?)?;
+        let mut ed = Editor::new(window, Layout::new(vec![monitor]).unwrap(), FrozenFrame(pixels(240)), 0, crate::test_gfx()?)?;
         ed.shade = pixels(90);
         ed.drag = Some(Drag::Select((310, 190)));
         ed.move_to((20, 16));

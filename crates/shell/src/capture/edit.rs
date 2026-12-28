@@ -287,7 +287,7 @@ impl Editor {
                     self.begin(p)
                 }
             }
-            Input::Double(p) if self.drag.is_none() && self.tool == Tool::Select && self.selection.contains(p) && !self.toolbar().contains(p) => return Action::Copy,
+            Input::Double(p) if self.drag.is_none() && self.tool == Tool::Select && self.selection.contains(p) && !self.toolbar().contains(p) => return self.action(Action::Copy),
             Input::Move(p) if self.drag.is_some() => self.move_to(p),
             Input::Move(p) if self.selection.valid() => {
                 let hover = self.toolbar().button(p);
@@ -372,5 +372,363 @@ mod tests {
                 }
             }
         }
+    }
+
+    const REDACT: [u8; 4] = [0x12, 0x0d, 0x0b, 0xff];
+
+    fn editor(outputs: Vec<Monitor>) -> windows::core::Result<Editor> {
+        let layout = Layout::new(outputs).unwrap();
+        let (w, h) = (layout.bounds.w as usize, layout.bounds.h as usize);
+        let mut bgra = [0, 0, 0, 255].repeat(w * h);
+        for (idx, m) in layout.outputs.iter().enumerate() {
+            let r = layout.local(m);
+            for y in 0..r.h {
+                for x in 0..r.w {
+                    let i = (((r.y + y) as usize) * w + (r.x + x) as usize) * 4;
+                    // Keep monitor channels in 40..240 so black gaps, redaction, coral ink, and white borders never collide.
+                    bgra[i..i + 4].copy_from_slice(&[
+                        (40 + (idx as u32 * 53 + x as u32 * 7 + y as u32 * 3) % 200) as u8,
+                        (40 + (x as u32 * 5 + y as u32 * 11) % 200) as u8,
+                        (40 + (idx as u32 * 29 + y as u32 * 13) % 200) as u8,
+                        255,
+                    ]);
+                }
+            }
+        }
+        let window = Window::new(layout.bounds, false)?;
+        Editor::new(window, layout, FrozenFrame(Pixels { w: w as u32, h: h as u32, bgra }), 0, crate::test_gfx()?)
+    }
+
+    fn pixel(p: &Pixels, x: i32, y: i32) -> [u8; 4] {
+        let i = ((y as usize) * (p.w as usize) + (x as usize)) * 4;
+        p.bgra[i..i + 4].try_into().unwrap()
+    }
+
+    fn button_center(bar: Area, target: Action) -> Point {
+        let (_, _, r) = bar.buttons().find(|(act, _, _)| *act == target).unwrap();
+        (r.x + r.w / 2, r.y + r.h / 2)
+    }
+
+    fn contained_in(inner: Area, outer: Area) -> bool {
+        inner.x >= outer.x && inner.y >= outer.y && inner.x + inner.w <= outer.x + outer.w && inner.y + inner.h <= outer.y + outer.h
+    }
+
+    fn gapped_pair() -> Vec<Monitor> {
+        vec![
+            Monitor { id: 1, name: "right".into(), x: 0, y: 0, w: 120, h: 90, scale: 1., primary: true },
+            Monitor { id: 2, name: "left".into(), x: -140, y: -20, w: 120, h: 90, scale: 1.5, primary: false },
+        ]
+    }
+
+    fn single_screen() -> Vec<Monitor> {
+        vec![Monitor { id: 1, name: "main".into(), x: 0, y: 0, w: 640, h: 360, scale: 1., primary: true }]
+    }
+
+    #[test]
+    fn undo_redo_redaction_restores_exact_pixels_and_clears_stale_redo() -> windows::core::Result<()> {
+        let mut ed = editor(gapped_pair())?;
+        // Crosses left monitor (cols 0..20), 20px gap (cols 20..40), and right monitor (cols 40..60).
+        ed.selection = Area { x: 100, y: 20, w: 60, h: 40 };
+        let orig = ed.finish().unwrap().0;
+        assert_eq!(pixel(&orig, 30, 10), [0, 0, 0, 255]);
+        assert_ne!(pixel(&orig, 5, 10), [0, 0, 0, 255]);
+        assert_ne!(pixel(&orig, 45, 10), [0, 0, 0, 255]);
+
+        // Redact #1: reverse drag extending past the top-left of the selection must clamp to (0, 0)..=(25, 15).
+        assert_eq!(ed.input(Input::Key(VK_D.0, false)), Action::None);
+        assert_eq!(ed.tool, Tool::Redact);
+        assert_eq!(ed.input(Input::Down((125, 35))), Action::None);
+        assert_eq!(ed.input(Input::Move((80, 10))), Action::None);
+        assert_eq!(ed.input(Input::Up((80, 10))), Action::None);
+        let after_redact1 = ed.finish().unwrap().0;
+        for y in 0..40 {
+            for x in 0..60 {
+                let expect = if x <= 25 && y <= 15 { REDACT } else { pixel(&orig, x, y) };
+                assert_eq!(pixel(&after_redact1, x, y), expect, "redact1 mismatch at ({x}, {y})");
+            }
+        }
+
+        // Rect #2 overlapping Redact #1, gap, and right monitor.
+        assert_eq!(ed.input(Input::Key(VK_R.0, false)), Action::None);
+        assert_eq!(ed.input(Input::Down((110, 25))), Action::None);
+        assert_eq!(ed.input(Input::Move((148, 45))), Action::None);
+        assert_eq!(ed.input(Input::Up((148, 45))), Action::None);
+        let after_rect2 = ed.finish().unwrap().0;
+        assert_ne!(after_rect2.bgra, after_redact1.bgra);
+
+        // Redact #3 overwriting part of Rect #2 must leave zero coral/white bleed inside its box.
+        assert_eq!(ed.input(Input::Key(VK_D.0, false)), Action::None);
+        assert_eq!(ed.input(Input::Down((130, 28))), Action::None);
+        assert_eq!(ed.input(Input::Move((152, 42))), Action::None);
+        assert_eq!(ed.input(Input::Up((152, 42))), Action::None);
+        let after_redact3 = ed.finish().unwrap().0;
+        for y in 8..=22 {
+            for x in 30..=52 {
+                assert_eq!(pixel(&after_redact3, x, y), REDACT, "redact3 leaked at ({x}, {y})");
+            }
+        }
+
+        // Step-by-step Undo must rebuild exact snapshots with no halo residue.
+        assert_eq!(ed.input(Input::Key(VK_Z.0, true)), Action::None);
+        assert_eq!(ed.finish().unwrap().0.bgra, after_rect2.bgra);
+        assert_eq!(ed.input(Input::Key(VK_Z.0, true)), Action::None);
+        assert_eq!(ed.finish().unwrap().0.bgra, after_redact1.bgra);
+        assert_eq!(ed.input(Input::Key(VK_Z.0, true)), Action::None);
+        assert!(ed.marks.is_empty() && ed.flat.is_none());
+        assert_eq!(ed.finish().unwrap().0.bgra, orig.bgra);
+
+        // Redo restores Redact #1 exactly.
+        assert_eq!(ed.input(Input::Key(VK_Y.0, true)), Action::None);
+        assert_eq!(ed.finish().unwrap().0.bgra, after_redact1.bgra);
+        assert_eq!(ed.redo.len(), 2);
+
+        // Single-pixel click without drag is a no-op for Rect and Arrow (must keep redo stack intact),
+        // but commits a 1x1 redaction and clears redo for Redact.
+        for key in [VK_R, VK_A] {
+            assert_eq!(ed.input(Input::Key(key.0, false)), Action::None);
+            assert_eq!(ed.input(Input::Down((145, 35))), Action::None);
+            assert_eq!(ed.input(Input::Up((145, 35))), Action::None);
+            assert_eq!((ed.marks.len(), ed.redo.len()), (1, 2));
+        }
+        assert_eq!(ed.input(Input::Key(VK_D.0, false)), Action::None);
+        assert_eq!(ed.input(Input::Down((145, 35))), Action::None);
+        assert_eq!(ed.input(Input::Up((145, 35))), Action::None);
+        assert_eq!((ed.marks.len(), ed.redo.len()), (2, 0));
+        let with_dot = ed.finish().unwrap().0;
+        assert_eq!(pixel(&with_dot, 45, 15), REDACT);
+        assert_eq!(pixel(&with_dot, 44, 15), pixel(&orig, 44, 15));
+        assert_eq!(pixel(&with_dot, 46, 15), pixel(&orig, 46, 15));
+        assert_eq!(ed.input(Input::Key(VK_Y.0, true)), Action::None);
+        assert_eq!(ed.finish().unwrap().0.bgra, with_dot.bgra);
+
+        // After undoing all marks, shifting the selection must invalidate stale redo entries.
+        assert_eq!(ed.input(Input::Key(VK_Z.0, true)), Action::None);
+        assert_eq!(ed.input(Input::Key(VK_Z.0, true)), Action::None);
+        assert!(ed.marks.is_empty() && ed.redo.len() == 2);
+        assert_eq!(ed.input(Input::Key(VK_RIGHT.0, false)), Action::None);
+        assert_eq!(ed.selection, Area { x: 101, y: 20, w: 60, h: 40 });
+        assert!(ed.redo.is_empty());
+        assert_eq!(ed.input(Input::Key(VK_Y.0, true)), Action::None);
+        assert!(ed.marks.is_empty());
+        assert_eq!(ed.finish().unwrap().0.bgra, ed.frame.crop(ed.selection).unwrap().0.bgra);
+        Ok(())
+    }
+
+    #[test]
+    fn export_boundaries_block_pure_gap_active_drag_and_invalid_selections() -> windows::core::Result<()> {
+        let mut ed = editor(gapped_pair())?;
+
+        // A selection lying purely in the gap between outputs must never export, even after adding a mark.
+        ed.selection = Area { x: 122, y: 20, w: 16, h: 30 };
+        assert!(ed.selection.valid());
+        assert!(ed.finish().is_none());
+        ed.append(Mark { tool: Tool::Redact, a: (0, 0), b: (10, 10), scale: 1. });
+        assert_eq!(ed.marks.len(), 1);
+        assert!(ed.finish().is_none());
+        ed.undo();
+
+        // Overlapping a real output by even 1 column exports exact gap black + monitor pixels.
+        ed.change_area(Area { x: 130, y: 20, w: 11, h: 10 });
+        let edge_crop = ed.finish().unwrap().0;
+        assert_eq!((edge_crop.w, edge_crop.h), (11, 10));
+        for y in 0..10 {
+            for x in 0..10 {
+                assert_eq!(pixel(&edge_crop, x, y), [0, 0, 0, 255]);
+            }
+            assert_eq!(pixel(&edge_crop, 10, y), pixel(&ed.frame.0, 140, 20 + y));
+            assert_ne!(pixel(&edge_crop, 10, y), [0, 0, 0, 255]);
+        }
+
+        // Empty and 1px-thin selections cannot export.
+        for bad in [Area::default(), Area { x: 10, y: 10, w: 1, h: 20 }, Area { x: 10, y: 10, w: 20, h: 1 }] {
+            ed.change_area(bad);
+            assert!(ed.finish().is_none());
+        }
+
+        // Active drags of every kind block export and commit shortcuts; Lost closes only while dragging.
+        ed.change_area(Area { x: 10, y: 10, w: 60, h: 50 });
+        let drags = [Drag::Select((10, 10)), Drag::Move((20, 20), ed.selection), Drag::Resize(ed.selection, 1, 1), Drag::Stroke(Mark { tool: Tool::Redact, a: (2, 2), b: (8, 8), scale: 1.5 })];
+        for drag in drags {
+            ed.drag = Some(drag);
+            assert!(ed.finish().is_none());
+            for (k, ctrl) in [(VK_C, true), (VK_RETURN, false), (VK_X, true), (VK_F3, false)] {
+                assert_eq!(ed.input(Input::Key(k.0, ctrl)), Action::None);
+            }
+            assert_eq!(ed.input(Input::Lost), Action::Close(true));
+        }
+        ed.tool = Tool::Redact;
+        ed.drag = Some(Drag::Stroke(Mark { tool: Tool::Redact, a: (2, 2), b: (8, 8), scale: 1.5 }));
+        assert_eq!(ed.input(Input::Key(VK_ESCAPE.0, false)), Action::Close(true));
+        ed.drag = None;
+        assert_eq!(ed.input(Input::Lost), Action::None);
+        assert_eq!(ed.input(Input::Interrupted), Action::Close(false));
+
+        // Selection movement/resizing is locked while annotations exist, and annotations cap at 64.
+        let mut single = editor(single_screen())?;
+        single.selection = Area { x: 40, y: 40, w: 120, h: 80 };
+        single.tool = Tool::Redact;
+        assert_eq!(single.input(Input::Down((300, 80))), Action::None);
+        assert!(single.drag.is_none() && single.marks.is_empty());
+
+        single.append(Mark { tool: Tool::Redact, a: (2, 2), b: (6, 6), scale: 1. });
+        single.tool = Tool::Select;
+        for pt in [(80, 80), (40, 40)] {
+            assert_eq!(single.input(Input::Down(pt)), Action::None);
+            assert!(single.drag.is_none());
+            assert_eq!(single.error, Some("请先撤销标注再调整选区"));
+            assert_eq!(single.selection, Area { x: 40, y: 40, w: 120, h: 80 });
+        }
+        assert_eq!(single.input(Input::Key(VK_RIGHT.0, false)), Action::None);
+        assert_eq!(single.input(Input::Key(VK_A.0, true)), Action::None);
+        assert_eq!(single.selection, Area { x: 40, y: 40, w: 120, h: 80 });
+
+        single.tool = Tool::Redact;
+        for i in 1..64 {
+            single.append(Mark { tool: Tool::Redact, a: (i % 50, 10), b: (i % 50, 10), scale: 1. });
+        }
+        assert_eq!(single.marks.len(), 64);
+        assert_eq!(single.input(Input::Down((80, 80))), Action::None);
+        assert!(single.drag.is_none());
+        assert_eq!(single.error, Some("已达 64 条标注上限"));
+        assert_eq!(single.marks.len(), 64);
+        Ok(())
+    }
+
+    #[test]
+    fn toolbar_cannot_accidentally_commit_via_padding_double_click_drag_release_or_invalid_selection() -> windows::core::Result<()> {
+        let mut ed = editor(single_screen())?;
+
+        // Before a valid selection exists, clicking where the top hint/toolbar sits must not commit.
+        let hint = ed.toolbar();
+        let hint_right = (hint.x + hint.w - 30, hint.y + 20);
+        assert_eq!(ed.input(Input::Down(hint_right)), Action::None);
+        assert_eq!(ed.input(Input::Up(hint_right)), Action::None);
+        assert!(!ed.selection.valid());
+        for (k, ctrl) in [(VK_RETURN, false), (VK_C, true), (VK_X, true), (VK_F3, false)] {
+            assert_eq!(ed.input(Input::Key(k.0, ctrl)), Action::None);
+        }
+
+        // Full-screen selection forces the toolbar inside the selection bounds.
+        let full = Area { x: 0, y: 0, w: 640, h: 360 };
+        ed.change_area(full);
+        let bar = ed.toolbar();
+        assert!(contained_in(bar, full));
+
+        // Clicking or double-clicking toolbar padding must not start a drag, move selection, or commit.
+        for pad_pt in [(bar.x + 1, bar.y + 20), (bar.x + bar.w - 1, bar.y + 20)] {
+            assert!(bar.contains(pad_pt) && bar.button(pad_pt).is_none());
+            assert_eq!(ed.input(Input::Down(pad_pt)), Action::None);
+            assert!(ed.drag.is_none() && ed.selection == full);
+            assert_eq!(ed.input(Input::Double(pad_pt)), Action::None);
+        }
+
+        // Double-clicking any toolbar button (even while overlapping the selection) must never trigger double-click Copy.
+        for (act, _, _) in bar.buttons() {
+            assert_eq!(ed.input(Input::Double(button_center(bar, act))), Action::None);
+        }
+
+        // Clicking disabled Undo/Redo buttons is a safe no-op.
+        for act in [Action::Undo, Action::Redo] {
+            assert_eq!(ed.input(Input::Down(button_center(bar, act))), Action::None);
+            assert!(ed.drag.is_none());
+        }
+
+        // Switching to annotation tools via toolbar must not commit, and double-clicking inside the selection
+        // while an annotation tool is active must not commit either.
+        for tool in [Tool::Rect, Tool::Arrow, Tool::Redact] {
+            assert_eq!(ed.input(Input::Down(button_center(bar, Action::Pick(tool)))), Action::None);
+            assert_eq!(ed.tool, tool);
+            assert_eq!(ed.input(Input::Double((50, 50))), Action::None);
+        }
+
+        // Toolbar Cancel closes immediately even when an annotation tool is active.
+        assert_eq!(ed.input(Input::Down(button_center(bar, Action::Close(true)))), Action::Close(true));
+
+        // Back in Select tool, double-clicking inside the selection outside the toolbar commits Copy.
+        assert_eq!(ed.input(Input::Down(button_center(bar, Action::Pick(Tool::Select)))), Action::None);
+        assert_eq!(ed.input(Input::Double((50, 50))), Action::Copy);
+
+        // Releasing a selection drag directly over Copy, Pin, or Close buttons must finish the drag without clicking the button.
+        for act in [Action::Copy, Action::Pin, Action::Close(true)] {
+            ed.change_area(Area { x: 40, y: 40, w: 200, h: 120 });
+            let target = button_center(ed.toolbar(), act);
+            assert_eq!(ed.input(Input::Down((10, 10))), Action::None);
+            assert!(ed.drag.is_some());
+            assert_eq!(ed.input(Input::Move(target)), Action::None);
+            assert_eq!(ed.input(Input::Up(target)), Action::None);
+            assert!(ed.drag.is_none());
+        }
+
+        // Releasing an annotation stroke directly over the Copy button inside a full-screen selection commits only the stroke.
+        ed.change_area(full);
+        ed.tool = Tool::Rect;
+        let copy_pt = button_center(ed.toolbar(), Action::Copy);
+        assert_eq!(ed.input(Input::Down((40, 40))), Action::None);
+        assert_eq!(ed.input(Input::Up(copy_pt)), Action::None);
+        assert!(ed.drag.is_none());
+        assert_eq!(ed.marks.len(), 1);
+        Ok(())
+    }
+
+    #[test]
+    fn toolbar_stays_inside_dominant_output_across_mixed_dpi_and_gap() -> windows::core::Result<()> {
+        let m0 = Monitor { id: 1, name: "m0".into(), x: 0, y: 0, w: 560, h: 260, scale: 1., primary: true };
+        let m1 = Monitor { id: 2, name: "m1".into(), x: -460, y: -40, w: 420, h: 220, scale: 1.5, primary: false };
+        let mut ed = editor(vec![m0.clone(), m1.clone()])?;
+        let (r0, r1) = (ed.layout.local(&m0), ed.layout.local(&m1));
+        let gap = Area { x: 420, y: 0, w: 40, h: 300 };
+
+        // No selection: centered at top of the primary output.
+        let idle = ed.toolbar();
+        assert!(contained_in(idle, r0));
+        assert_eq!(idle.w, width());
+
+        // Below selection when room exists beneath it.
+        ed.selection = Area { x: 500, y: 60, w: 120, h: 80 };
+        let below = ed.toolbar();
+        assert!(contained_in(below, r0));
+        assert!(below.y >= ed.selection.y + ed.selection.h);
+
+        // Above selection when room below is exhausted.
+        ed.selection = Area { x: 500, y: 200, w: 120, h: 90 };
+        let above = ed.toolbar();
+        assert!(contained_in(above, r0));
+        assert!(above.y + above.h <= ed.selection.y);
+
+        // Inside bottom of screen when full-screen selection leaves room neither below nor above.
+        ed.selection = r0;
+        let inside = ed.toolbar();
+        assert!(contained_in(inside, r0));
+        assert_eq!(inside.y, r0.y + r0.h - 14 - 46);
+
+        // Cross-screen selection dominated by the narrower HiDPI left monitor clamps to m1 and never straddles the gap.
+        ed.selection = Area { x: 300, y: 50, w: 200, h: 100 };
+        assert_eq!(ed.scale(), 1.5);
+        let left_bar = ed.toolbar();
+        assert!(contained_in(left_bar, r1));
+        assert_eq!(left_bar.w, r1.w);
+        assert_eq!(left_bar.overlap(gap), 0);
+        assert_eq!(left_bar.overlap(r0), 0);
+
+        // Pure-gap selection falls back to the initial output.
+        ed.selection = Area { x: 425, y: 60, w: 30, h: 40 };
+        assert!(contained_in(ed.toolbar(), r0));
+        Ok(())
+    }
+
+    #[test]
+    fn double_click_on_one_pixel_invalid_selection_must_not_commit() -> windows::core::Result<()> {
+        let mut ed = editor(single_screen())?;
+        assert_eq!(ed.input(Input::Down((20, 120))), Action::None);
+        assert_eq!(ed.input(Input::Move((21, 180))), Action::None);
+        assert_eq!(ed.input(Input::Up((21, 180))), Action::None);
+        assert_eq!(ed.selection, Area { x: 20, y: 120, w: 1, h: 60 });
+        assert!(!ed.selection.valid());
+        assert!(ed.finish().is_none());
+        assert_eq!(ed.input(Input::Key(VK_RETURN.0, false)), Action::None);
+        assert_eq!(ed.input(Input::Key(VK_C.0, true)), Action::None);
+        assert_eq!(ed.input(Input::Key(VK_X.0, true)), Action::None);
+        assert_eq!(ed.input(Input::Double((20, 150))), Action::None);
+        Ok(())
     }
 }

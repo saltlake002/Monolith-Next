@@ -156,4 +156,172 @@ mod tests {
             assert!(Layout::new(monitors).is_none());
         }
     }
+
+    fn pattern(m: &Monitor) -> FrozenFrame {
+        let mut bgra = Vec::with_capacity((m.w * m.h * 4) as usize);
+        for y in 0..m.h {
+            for x in 0..m.w {
+                bgra.extend_from_slice(&[m.id as u8, x as u8, y as u8, 255]);
+            }
+        }
+        FrozenFrame(Pixels { w: m.w as u32, h: m.h as u32, bgra })
+    }
+
+    #[test]
+    fn negative_origin_three_output_gaps_preserve_exact_pixels_and_routing() {
+        let m0 = Monitor { id: 10, name: "m0".into(), x: 0, y: 0, w: 6, h: 5, scale: 1., primary: true };
+        let m1 = Monitor { id: 11, name: "m1".into(), x: -10, y: -2, w: 6, h: 6, scale: 1.5, primary: false };
+        let m2 = Monitor { id: 12, name: "m2".into(), x: 8, y: 3, w: 8, h: 6, scale: 2., primary: false };
+        let layout = Layout::new(vec![m0.clone(), m1.clone(), m2.clone()]).unwrap();
+        assert_eq!(layout.bounds, Area { x: -10, y: -2, w: 26, h: 11 });
+        let (r0, r1, r2) = (layout.local(&m0), layout.local(&m1), layout.local(&m2));
+        assert_eq!(r0, Area { x: 10, y: 2, w: 6, h: 5 });
+        assert_eq!(r1, Area { x: 0, y: 0, w: 6, h: 6 });
+        assert_eq!(r2, Area { x: 18, y: 5, w: 8, h: 6 });
+
+        let mut frozen_ids = Vec::new();
+        let frame = layout
+            .extend(&pattern(&m0), |m| {
+                frozen_ids.push(m.id);
+                Ok(pattern(m))
+            })
+            .unwrap();
+        assert_eq!(frozen_ids, vec![11, 12]);
+
+        // Cross-screen crop spanning m1, left gap, m0, right gap, and m2.
+        let crop_area = Area { x: 4, y: 1, w: 16, h: 6 };
+        let crop = frame.crop(crop_area).unwrap();
+        let (mut seen_m0, mut seen_m1, mut seen_m2, mut seen_gap) = (0, 0, 0, 0);
+        for cy in 0..crop_area.h {
+            for cx in 0..crop_area.w {
+                let (lx, ly) = (crop_area.x + cx, crop_area.y + cy);
+                let i = ((cy as usize) * (crop.0.w as usize) + (cx as usize)) * 4;
+                let got: [u8; 4] = crop.0.bgra[i..i + 4].try_into().unwrap();
+                let expect = if r1.contains((lx, ly)) {
+                    seen_m1 += 1;
+                    [11, (lx - r1.x) as u8, (ly - r1.y) as u8, 255]
+                } else if r0.contains((lx, ly)) {
+                    seen_m0 += 1;
+                    [10, (lx - r0.x) as u8, (ly - r0.y) as u8, 255]
+                } else if r2.contains((lx, ly)) {
+                    seen_m2 += 1;
+                    [12, (lx - r2.x) as u8, (ly - r2.y) as u8, 255]
+                } else {
+                    seen_gap += 1;
+                    [0, 0, 0, 255]
+                };
+                assert_eq!(got, expect, "mismatch at local ({lx}, {ly})");
+            }
+        }
+        assert!(seen_m0 > 0 && seen_m1 > 0 && seen_m2 > 0 && seen_gap > 0);
+
+        // Pointer routing in virtual desktop coordinates: inclusive bounds, exclusive edges, and gaps.
+        assert_eq!(layout.under_pointer((-10, -2)), r1);
+        assert_eq!(layout.under_pointer((-5, 3)), r1);
+        assert_eq!(layout.under_pointer((-4, 0)), r0);
+        assert_eq!(layout.under_pointer((-1, 2)), r0);
+        assert_eq!(layout.under_pointer((0, 0)), r0);
+        assert_eq!(layout.under_pointer((6, 2)), r0);
+        assert_eq!(layout.under_pointer((8, 3)), r2);
+        assert_eq!(layout.under_pointer((8, 2)), r0);
+        assert_eq!(layout.under_pointer((15, 8)), r2);
+        assert_eq!(layout.under_pointer((16, 8)), r0);
+
+        // Dominant output selection: pure gap falls back, ties keep earlier output, strict majority switches.
+        assert_eq!(layout.screen(Area { x: 6, y: 0, w: 4, h: 11 }), (r0, 1.));
+        assert_eq!(layout.screen(Area { x: 4, y: 2, w: 8, h: 3 }), (r0, 1.));
+        assert_eq!(layout.screen(Area { x: 3, y: 2, w: 8, h: 3 }), (r1, 1.5));
+        assert_eq!(layout.screen(Area { x: 15, y: 5, w: 6, h: 2 }), (r2, 2.));
+    }
+
+    #[test]
+    fn extend_propagates_errors_and_rejects_mismatched_frame_sizes() {
+        let m0 = Monitor { id: 1, name: "a".into(), x: 0, y: 0, w: 4, h: 3, scale: 1., primary: true };
+        let m1 = Monitor { id: 2, name: "b".into(), x: 4, y: 0, w: 4, h: 3, scale: 1.5, primary: false };
+        let m2 = Monitor { id: 3, name: "c".into(), x: 8, y: 0, w: 4, h: 3, scale: 2., primary: false };
+        let layout = Layout::new(vec![m0.clone(), m1.clone(), m2.clone()]).unwrap();
+
+        let wrong_first = FrozenFrame(Pixels { w: 3, h: 3, bgra: [1, 2, 3, 255].repeat(9) });
+        let mut calls = 0;
+        assert!(layout
+            .extend(&wrong_first, |_| {
+                calls += 1;
+                Ok(pattern(&m1))
+            })
+            .is_err());
+        assert_eq!(calls, 0);
+
+        let mut visited = Vec::new();
+        assert!(layout
+            .extend(&pattern(&m0), |m| {
+                visited.push(m.id);
+                Err(windows::core::Error::empty())
+            })
+            .is_err());
+        assert_eq!(visited, vec![2]);
+
+        visited.clear();
+        assert!(layout
+            .extend(&pattern(&m0), |m| {
+                visited.push(m.id);
+                Ok(FrozenFrame(Pixels { w: 4, h: 2, bgra: [9, 0, 0, 255].repeat(8) }))
+            })
+            .is_err());
+        assert_eq!(visited, vec![2]);
+    }
+
+    #[test]
+    fn layout_new_enforces_minimum_dimensions_y_overflow_and_pixel_budget() {
+        let base = Monitor { id: 1, name: "a".into(), x: 0, y: 0, w: 4, h: 4, scale: 1., primary: true };
+        assert!(Layout::new(vec![]).is_none());
+        for (w, h) in [(1, 4), (4, 1), (0, 4), (-2, 4), (4, -1)] {
+            assert!(Layout::new(vec![Monitor { w, h, ..base.clone() }]).is_none());
+        }
+        for y in [i32::MAX, i32::MIN, -17000] {
+            let mut monitors = pair();
+            monitors[1].y = y;
+            assert!(Layout::new(monitors).is_none());
+        }
+        assert!(Layout::new(vec![Monitor { w: 16384, h: 2, ..base.clone() }]).is_some());
+        assert!(Layout::new(vec![Monitor { w: 16385, h: 2, ..base.clone() }]).is_none());
+        assert!(Layout::new(vec![Monitor { w: 2, h: 16384, ..base.clone() }]).is_some());
+        assert!(Layout::new(vec![Monitor { w: 2, h: 16385, ..base.clone() }]).is_none());
+
+        assert!(Layout::new(vec![Monitor { w: 8192, h: 4096, ..base.clone() }]).is_some());
+        assert!(Layout::new(vec![Monitor { w: 8192, h: 4097, ..base.clone() }]).is_none());
+
+        // Two tiny monitors separated by a large gap still count against the virtual bounding box budget.
+        let tiny_a = Monitor { id: 1, x: 0, y: 0, w: 2, h: 2, ..base.clone() };
+        let tiny_ok = Monitor { id: 2, x: 8190, y: 4094, w: 2, h: 2, primary: false, ..base.clone() };
+        let tiny_over = Monitor { y: 4095, ..tiny_ok.clone() };
+        assert!(Layout::new(vec![tiny_a.clone(), tiny_ok]).is_some());
+        assert!(Layout::new(vec![tiny_a, tiny_over]).is_none());
+    }
+
+    #[test]
+    fn layout_matches_handles_reordering_single_vs_multi_and_geometry_changes() {
+        let outputs = pair();
+        let multi = Layout::new(outputs.clone()).unwrap();
+        let reordered = vec![outputs[1].clone(), outputs[0].clone()];
+        assert!(multi.matches(&reordered));
+
+        let extra = Monitor { id: 3, name: "c".into(), x: 4, y: 0, w: 4, h: 3, scale: 1., primary: false };
+        assert!(!multi.matches(&[outputs[0].clone(), outputs[1].clone(), extra.clone()]));
+
+        let mut moved = outputs.clone();
+        moved[1].x -= 1;
+        assert!(!multi.matches(&moved));
+
+        let mut resized = outputs.clone();
+        resized[1].w += 1;
+        assert!(!multi.matches(&resized));
+
+        // A single-output capture stays valid when another monitor is attached, as long as its own output is intact.
+        let single = Layout::new(vec![outputs[0].clone()]).unwrap();
+        assert!(single.matches(&[outputs[1].clone(), outputs[0].clone()]));
+        assert!(!single.matches(&[outputs[1].clone()]));
+        let mut rescaled = outputs[0].clone();
+        rescaled.scale = 1.25;
+        assert!(!single.matches(&[rescaled]));
+    }
 }
