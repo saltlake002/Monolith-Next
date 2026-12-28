@@ -453,17 +453,16 @@ pub fn call(c: Call) -> Option<u32> {
 }
 
 const CAPTURE_ID: i32 = 0x4d4a;
+fn try_capture_key(mut register: impl FnMut(HOT_KEY_MODIFIERS, VIRTUAL_KEY) -> bool) -> Option<&'static str> {
+    [(MOD_ALT, "Alt + X"), (MOD_CONTROL | MOD_ALT, "Ctrl + Alt + X")].into_iter().find_map(|(mods, label)| register(mods | MOD_NOREPEAT, VK_X).then_some(label))
+}
 pub fn capture_hotkey(host: isize, on: bool) -> Option<&'static str> {
     unsafe {
         let _ = UnregisterHotKey(Some(hwnd(host)), CAPTURE_ID);
-        if on {
-            for (mods, key) in [(MOD_ALT, "Alt + A"), (MOD_CONTROL | MOD_ALT, "Ctrl + Alt + A")] {
-                if RegisterHotKey(Some(hwnd(host)), CAPTURE_ID, mods | MOD_NOREPEAT, VK_A.0 as u32).is_ok() {
-                    return Some(key);
-                }
-            }
+        if !on {
+            return None;
         }
-        None
+        try_capture_key(|mods, k| RegisterHotKey(Some(hwnd(host)), CAPTURE_ID, mods, k.0 as u32).is_ok())
     }
 }
 
@@ -482,6 +481,25 @@ pub fn exclude_from_capture(h: isize, on: bool) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn capture_binding_prefers_alt_x_and_never_registers_cut() {
+        for success in 0..=2 {
+            let mut calls = vec![];
+            let key = try_capture_key(|mods, k| {
+                assert_eq!(k, VK_X);
+                assert!(mods.contains(MOD_ALT) && mods.contains(MOD_NOREPEAT));
+                calls.push(mods);
+                calls.len() == success
+            });
+            assert_eq!(key, [None, Some("Alt + X"), Some("Ctrl + Alt + X")][success]);
+            assert_eq!(calls[0], MOD_ALT | MOD_NOREPEAT);
+            assert_eq!(calls.len(), if success == 1 { 1 } else { 2 });
+            if calls.len() == 2 {
+                assert_eq!(calls[1], MOD_ALT | MOD_CONTROL | MOD_NOREPEAT)
+            }
+        }
+    }
+
     #[test]
     fn utf16_cursor_handles_cjk_and_surrogates() {
         assert_eq!(utf16_to_char_offset("hai'hao", 3), 3);

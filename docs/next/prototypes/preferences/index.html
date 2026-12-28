@@ -244,17 +244,17 @@ body[data-bg="dense"]{
         </div>
 
         <div class="undo-bar" id="undoBar" role="status">
-          <span>已恢复默认快捷键（截图：Alt + A，贴图：F3）</span>
+          <span>已恢复默认快捷键（截图：Alt + X，备用：Ctrl + Alt + X，贴图：F3）</span>
           <button type="button" class="sm-btn accent" id="undoDefaultsBtn">撤销恢复</button>
         </div>
 
         <div class="set-card">
           <div class="set-info">
             <div class="set-name">框选截图快捷键</div>
-            <div class="set-desc">点击右侧按键框后按下新组合键；默认 <strong>Alt + A</strong>。支持冲突检测与保留原值。</div>
+            <div class="set-desc">点击右侧按键框后按下新组合键；默认 <strong>Alt + X</strong>，冲突备用 <strong>Ctrl + Alt + X</strong>。支持冲突检测与保留原值。</div>
           </div>
           <div class="hotkey-group">
-            <button type="button" class="hotkey-pill" id="captureKeyBtn" aria-label="编辑截图快捷键">Alt + A</button>
+            <button type="button" class="hotkey-pill" id="captureKeyBtn" aria-label="编辑截图快捷键">Alt + X</button>
             <button type="button" class="sm-btn warn" id="simConflictBtn" title="一键模拟输入已被占用的 Ctrl+Shift+S">模拟冲突</button>
           </div>
         </div>
@@ -262,7 +262,7 @@ body[data-bg="dense"]{
         <div class="set-card">
           <div class="set-info">
             <div class="set-name">贴图到桌面快捷键</div>
-            <div class="set-desc">将当前选区或最近有效成品固定到桌面浮动窗口；默认 <strong>F3</strong>。</div>
+            <div class="set-desc">框选完成后，按 <strong>Ctrl + X</strong> 或 <strong>F3</strong> 将选区贴到桌面。其他窗口和文字输入框保留正常剪切。</div>
           </div>
           <div class="hotkey-group">
             <button type="button" class="hotkey-pill" id="pinKeyBtn" aria-label="编辑贴图快捷键">F3</button>
@@ -273,6 +273,7 @@ body[data-bg="dense"]{
         <div class="conflict-box" id="conflictBox" role="alert">
           <div id="conflictMsg">检测到快捷键冲突：原快捷键已保持不变。</div>
           <div class="conflict-actions">
+            <button type="button" class="sm-btn accent" id="useFallbackBtn" style="display:none">改用冲突备用 (Ctrl + Alt + X)</button>
             <button type="button" class="sm-btn warn" id="rebindBtn">换键（重新录制）</button>
             <button type="button" class="sm-btn" id="cancelConflictBtn">取消并保留原值</button>
           </div>
@@ -379,6 +380,7 @@ body[data-bg="dense"]{
   const simConflictBtn = document.getElementById('simConflictBtn');
   const conflictBox = document.getElementById('conflictBox');
   const conflictMsg = document.getElementById('conflictMsg');
+  const useFallbackBtn = document.getElementById('useFallbackBtn');
   const rebindBtn = document.getElementById('rebindBtn');
   const cancelConflictBtn = document.getElementById('cancelConflictBtn');
   const restoreDefaultKeysBtn = document.getElementById('restoreDefaultKeysBtn');
@@ -398,16 +400,21 @@ body[data-bg="dense"]{
     demo: document.getElementById('swDemo')
   };
 
+  const DEFAULT_CAPTURE_KEY = 'Alt + X';
+  const FALLBACK_CAPTURE_KEY = 'Ctrl + Alt + X';
+  const DEFAULT_PIN_KEY = 'F3';
+
   const KNOWN_CONFLICTS = {
     'Ctrl + Shift + S': '被浏览器“另存为 / 网页捕获”占用',
     'Ctrl + Alt + A': '被即时通讯应用“快捷截图”占用',
     'Ctrl + C': '属于系统基础复制快捷键，不可覆盖',
-    'Ctrl + V': '属于系统基础粘贴快捷键，不可覆盖'
+    'Ctrl + V': '属于系统基础粘贴快捷键，不可覆盖',
+    'Ctrl + X': '属于系统基础剪切快捷键，不可注册为全局热键（仅截图选区非文本输入态用于贴图）'
   };
 
   let state = {
-    captureKey: 'Alt + A',
-    pinKey: 'F3',
+    captureKey: DEFAULT_CAPTURE_KEY,
+    pinKey: DEFAULT_PIN_KEY,
     island: true,
     history: true,
     noFileDrop: false,
@@ -443,8 +450,8 @@ body[data-bg="dense"]{
 
     // Update live combination matrix
     const rows = [
-      ['系统剪贴板复制 (Ctrl+V)', true, '始终可用（不受应用历史开关限制）', 'state-ok'],
-      ['桌面浮动贴图 (F3)', true, '始终可用（独立 ImageId 引用）', 'state-ok'],
+      ['从系统剪贴板粘贴 (Ctrl+V)', true, '始终可用（不受应用历史开关限制）', 'state-ok'],
+      [`桌面浮动贴图 (${state.pinKey} / 选区 Ctrl+X)`, true, '始终可用（独立 ImageId 引用）', 'state-ok'],
       ['Monolith 应用历史写入', state.history, state.history ? '开启写入' : '已关闭（不写入历史列表）', state.history ? 'state-ok' : 'state-off'],
       ['灵动岛到达预览', state.island, state.island ? (state.motion ? '直接切换（无飞行）' : '弧线飞入展开') : '已关闭弹窗', state.island ? 'state-ok' : 'state-off'],
       ['文件型拖放（仅收文件路径目标）', !state.noFileDrop, state.noFileDrop ? '已拦截（纯内存，不落地临时 PNG）' : '按需创建受管临时 PNG', state.noFileDrop ? 'state-block' : 'state-ok'],
@@ -475,7 +482,10 @@ body[data-bg="dense"]{
     if (reason) {
       conflictTarget = target;
       const prevVal = target === 'capture' ? state.captureKey : state.pinKey;
-      conflictMsg.innerHTML = `<strong>快捷键冲突（${combo}）：</strong>${reason}。已保留原值 <strong>${prevVal}</strong>，请选择“换键”或“取消”。`;
+      const canFallback = target === 'capture' && state.captureKey !== FALLBACK_CAPTURE_KEY && state.pinKey !== FALLBACK_CAPTURE_KEY;
+      useFallbackBtn.style.display = canFallback ? '' : 'none';
+      const fallbackTip = canFallback ? `请选择“换键”、“取消”，或改用冲突备用 <strong>${FALLBACK_CAPTURE_KEY}</strong>` : '请选择“换键”或“取消”';
+      conflictMsg.innerHTML = `<strong>快捷键冲突（${combo}）：</strong>${reason}。已保留原值 <strong>${prevVal}</strong>，${fallbackTip}。`;
       conflictBox.classList.add('open');
       renderUI();
       showToast(`冲突拦截：${combo} 已被占用，原设置 ${prevVal} 已保留`);
@@ -485,6 +495,7 @@ body[data-bg="dense"]{
     if (target === 'capture') state.captureKey = combo;
     else state.pinKey = combo;
     conflictBox.classList.remove('open');
+    useFallbackBtn.style.display = 'none';
     undoBar.classList.remove('open');
     renderUI();
     showToast(`已更新快捷键：${combo}（演示控件内生效）`);
@@ -498,10 +509,15 @@ body[data-bg="dense"]{
     applyCombo('capture', 'Ctrl + Shift + S');
   });
 
+  useFallbackBtn.addEventListener('click', () => {
+    applyCombo('capture', FALLBACK_CAPTURE_KEY);
+  });
+
   rebindBtn.addEventListener('click', () => beginRecord(conflictTarget || 'capture'));
   cancelConflictBtn.addEventListener('click', () => {
     const kept = (conflictTarget === 'pin') ? state.pinKey : state.captureKey;
     conflictBox.classList.remove('open');
+    useFallbackBtn.style.display = 'none';
     recordingTarget = null;
     renderUI();
     showToast(`已取消更改，保留原快捷键 ${kept}`);
@@ -509,10 +525,11 @@ body[data-bg="dense"]{
 
   restoreDefaultKeysBtn.addEventListener('click', () => {
     undoSnapshot = { captureKey: state.captureKey, pinKey: state.pinKey };
-    state.captureKey = 'Alt + A';
-    state.pinKey = 'F3';
+    state.captureKey = DEFAULT_CAPTURE_KEY;
+    state.pinKey = DEFAULT_PIN_KEY;
     recordingTarget = null;
     conflictBox.classList.remove('open');
+    useFallbackBtn.style.display = 'none';
     undoBar.classList.add('open');
     renderUI();
     showToast('已恢复默认快捷键，可点击“撤销恢复”回到之前的值');
@@ -551,6 +568,7 @@ body[data-bg="dense"]{
     if (e.key === 'Meta' || e.metaKey) {
       const kept = recordingTarget === 'capture' ? state.captureKey : state.pinKey;
       recordingTarget = null;
+      useFallbackBtn.style.display = 'none';
       conflictMsg.innerHTML = `<strong>不支持系统 Win 键：</strong>Monolith 不捕获或接管 Windows 系统键。已保留原值 <strong>${kept}</strong>。`;
       conflictBox.classList.add('open');
       renderUI();
@@ -656,10 +674,11 @@ body[data-bg="dense"]{
     zoom = 1;
     document.documentElement.style.setProperty('--zoom', '1');
     document.body.dataset.bg = 'dark';
-    state = { captureKey: 'Alt + A', pinKey: 'F3', island: true, history: true, noFileDrop: false, motion: false, demo: false };
+    state = { captureKey: DEFAULT_CAPTURE_KEY, pinKey: DEFAULT_PIN_KEY, island: true, history: true, noFileDrop: false, motion: false, demo: false };
     recordingTarget = null;
     undoSnapshot = null;
     conflictBox.classList.remove('open');
+    useFallbackBtn.style.display = 'none';
     undoBar.classList.remove('open');
     document.querySelectorAll('[data-bg-btn]').forEach(b => b.setAttribute('aria-pressed', String(b.dataset.bgBtn === 'dark')));
     document.querySelectorAll('[data-zoom]').forEach(b => b.setAttribute('aria-pressed', String(b.dataset.zoom === '1')));

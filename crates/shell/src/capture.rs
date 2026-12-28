@@ -1,13 +1,20 @@
-//! Explicit, one-monitor screen snips. Only a validated crop can leave the editor.
+//! Freeze only the requested outputs. Only a validated, flattened crop may leave the editor.
+mod desktop;
+mod edit;
+mod ink;
+use desktop::Layout;
+use edit::{Action, Mark};
+use ink::Tool;
 mod window;
 use crate::{app::App, win};
+use smooth_compose::Gfx;
 use smooth_platform::{
     clipboard,
     image::Pixels,
     util::{self, Monitor},
     wins,
 };
-use std::sync::Arc;
+use std::{rc::Rc, sync::Arc};
 use window::Window;
 use windows::Win32::UI::Input::KeyboardAndMouse::*;
 
@@ -29,13 +36,6 @@ impl Area {
     fn contains(self, (x, y): Point) -> bool {
         x >= self.x && y >= self.y && x < self.x + self.w && y < self.y + self.h
     }
-    fn cell(self, i: i32) -> Self {
-        let x = self.x + self.w * i / 5;
-        Self { x, w: self.x + self.w * (i + 1) / 5 - x, ..self }
-    }
-    fn button(self, p: Point) -> Option<i32> {
-        (2..5).find(|&i| self.cell(i).contains(p))
-    }
     fn valid(self) -> bool {
         self.w > 1 && self.h > 1
     }
@@ -53,7 +53,9 @@ impl CommittedImage {
 }
 impl FrozenFrame {
     fn crop(&self, a: Area) -> Option<CommittedImage> {
-        let p = &self.0;
+        Self::region(&self.0, a).map(CommittedImage)
+    }
+    fn region(p: &Pixels, a: Area) -> Option<Pixels> {
         if !a.valid() || a.x < 0 || a.y < 0 || a.x.checked_add(a.w)? > p.w as i32 || a.y.checked_add(a.h)? > p.h as i32 {
             return None;
         }
@@ -63,7 +65,7 @@ impl FrozenFrame {
         for row in p.bgra.chunks_exact(stride).skip(a.y as usize).take(a.h as usize) {
             bgra.extend_from_slice(&row[start..start + a.w as usize * 4]);
         }
-        Some(CommittedImage(Pixels { w: a.w as u32, h: a.h as u32, bgra }))
+        Some(Pixels { w: a.w as u32, h: a.h as u32, bgra })
     }
 }
 
@@ -77,56 +79,33 @@ pub enum Input {
     Lost,
     Interrupted,
     Cancel,
-    Key(u16),
+    Key(u16, bool),
     Wheel(i16),
 }
 #[derive(Clone, Copy)]
 enum Drag {
     Select(Point),
     Move(Point, Area),
+    Resize(Area, i32, i32),
+    Stroke(Mark),
 }
 struct Editor {
+    gfx: Rc<Gfx>,
     window: Window,
     canvas: window::Buffer,
     before: isize,
-    monitor: Monitor,
+    layout: Layout,
     frame: FrozenFrame,
     shade: Pixels,
     selection: Area,
     drag: Option<Drag>,
+    tool: Tool,
+    marks: Vec<Mark>,
+    redo: Vec<Mark>,
+    flat: Option<Pixels>,
+    hover: Option<Action>,
+    glass: std::cell::RefCell<Option<window::Glass>>,
     error: Option<&'static str>,
-}
-impl Editor {
-    fn move_to(&mut self, p: Point) {
-        let (w, h) = (self.monitor.w, self.monitor.h);
-        self.selection = match self.drag {
-            Some(Drag::Select(a)) => Area::between(a, p, w, h),
-            Some(Drag::Move(a, r)) => r.shifted(p.0 - a.0, p.1 - a.1, w, h),
-            None => return,
-        };
-    }
-    fn toolbar(&self) -> Area {
-        let m = &self.monitor;
-        let w = ((420. * m.scale) as i32).min(m.w);
-        let h = ((42. * m.scale) as i32).min(m.h);
-        let r = self.selection;
-        let (x, y) = if r.valid() {
-            let below = r.y + r.h + 10;
-            (
-                r.x + r.w - w,
-                if below + h <= m.h {
-                    below
-                } else if r.y > h + 10 {
-                    r.y - h - 10
-                } else {
-                    m.h - h - 12
-                },
-            )
-        } else {
-            ((m.w - w) / 2, 24)
-        };
-        Area { x: x.clamp(0, m.w - w), y: y.clamp(0, m.h - h), w, h }
-    }
 }
 
 struct Pin {
@@ -157,17 +136,14 @@ impl Capture {
         self.cancel(false);
         self.pins.clear();
     }
-    fn start(&mut self, monitor: Monitor, before: isize) -> windows::core::Result<()> {
-        let frame = window::freeze(&monitor)?;
-        let mut shade = frame.0.clone();
-        for pixel in shade.bgra.as_chunks_mut::<4>().0 {
-            for c in &mut pixel[..3] {
-                *c = (*c >> 1) + (*c >> 3);
-            }
-        }
-        let window = Window::new(Area { x: monitor.x, y: monitor.y, w: monitor.w, h: monitor.h }, false)?;
-        let canvas = window.canvas(monitor.w, monitor.h)?;
-        let editor = Editor { window, canvas, monitor, frame, shade, before, selection: Area::default(), drag: None, error: None };
+    fn start(&mut self, monitor: Monitor, before: isize, gfx: Rc<Gfx>) -> windows::core::Result<()> {
+        let layout = Layout::new(vec![monitor]).ok_or_else(windows::core::Error::empty)?;
+        let frame = window::freeze(&layout.outputs[0])?;
+        self.open(layout, frame, before, gfx)
+    }
+    fn open(&mut self, layout: Layout, frame: FrozenFrame, before: isize, gfx: Rc<Gfx>) -> windows::core::Result<()> {
+        let window = Window::new(layout.bounds, false)?;
+        let editor = Editor::new(window, layout, frame, before, gfx)?;
         if let Err(err) = editor.window.show(true) {
             if wins::foreground() == editor.window.0 && wins::exists(before) {
                 window::restore(before);
@@ -267,7 +243,7 @@ impl App {
         unsafe {
             let _ = windows::Win32::Graphics::Dwm::DwmFlush();
         }
-        if self.capture.start(monitor, wins::foreground()).is_err() {
+        if self.capture.start(monitor, wins::foreground(), self.gfx.clone()).is_err() {
             self.say("截图未启动", "无法冻结当前屏幕或取得焦点");
         }
     }
@@ -277,63 +253,30 @@ impl App {
         if e == Input::Lost && window::owns_mouse(h) {
             return;
         }
-        let Some(ed) = self.capture.editor.as_mut().filter(|s| s.window.0 == h) else { return self.capture.pin_event(h, e) };
-        let mut commit = None;
-        match e {
-            Input::Paint => ed.paint(),
-            Input::Interrupted => return self.capture.cancel(false),
-            Input::Cancel => return self.capture.cancel(true),
-            Input::Lost if ed.drag.is_some() => return self.capture.cancel(true),
-            Input::Down(p) => {
-                ed.error = None;
-                let bar = ed.toolbar();
-                if ed.selection.valid() && bar.contains(p) {
-                    match bar.button(p) {
-                        Some(2) => return self.capture.cancel(true),
-                        Some(3) => commit = Some(true),
-                        Some(4) => commit = Some(false),
-                        _ => return,
-                    }
-                } else {
-                    ed.drag = Some(if ed.selection.contains(p) { Drag::Move(p, ed.selection) } else { Drag::Select(p) });
-                    win::capture(Some(h));
-                    ed.move_to(p);
-                    ed.paint();
-                }
-            }
-            Input::Double(p) if ed.selection.contains(p) && !ed.toolbar().contains(p) => commit = Some(false),
-            Input::Move(p) if ed.drag.is_some() => {
-                ed.move_to(p);
-                ed.paint();
-            }
-            Input::Up(p) if ed.drag.is_some() => {
-                ed.move_to(p);
-                ed.drag = None;
-                window::release(h);
-                ed.paint();
-            }
-            Input::Key(k) => match VIRTUAL_KEY(k) {
-                VK_ESCAPE => return self.capture.cancel(true),
-                VK_RETURN => commit = Some(false),
-                VK_C if win::held(VK_CONTROL) => commit = Some(false),
-                VK_F3 => commit = Some(true),
-                VK_A if win::held(VK_CONTROL) => {
-                    ed.selection = Area { x: 0, y: 0, w: ed.monitor.w, h: ed.monitor.h };
-                    ed.paint();
-                }
-                _ => {}
-            },
-            _ => {}
+        if self.capture.editor.as_ref().is_none_or(|ed| ed.window.0 != h) {
+            return self.capture.pin_event(h, e);
         }
-        let Some(pin) = commit else { return };
+        if e == Input::Key(VK_TAB.0, false) {
+            self.extend_capture();
+            return;
+        }
+        let ed = self.capture.editor.as_mut().unwrap();
+        let action = ed.input(e);
+        let pin = match action {
+            Action::None => return,
+            Action::Pick(_) | Action::Undo | Action::Redo | Action::All => unreachable!(),
+            Action::Close(restore) => return self.capture.cancel(restore),
+            Action::Copy => false,
+            Action::Pin => true,
+        };
         if ed.drag.is_some() || !ed.selection.valid() {
             return;
         }
-        if wins::foreground() != h || !util::monitors().contains(&ed.monitor) {
+        if wins::foreground() != h || !ed.layout.matches(&util::monitors()) {
             return self.capture.cancel(false);
         }
-        let Some(image) = ed.frame.crop(ed.selection).map(Arc::new) else { return };
-        let at = (ed.monitor.x + ed.selection.x, ed.monitor.y + ed.selection.y);
+        let Some(image) = ed.finish().map(Arc::new) else { return };
+        let at = (ed.layout.bounds.x + ed.selection.x, ed.layout.bounds.y + ed.selection.y);
         let ok = if pin { self.capture.pin(image.clone(), at) } else { clipboard::write_image(self.link_host(), image.pixels()) };
         if !ok {
             if let Some(ed) = self.capture.editor.as_mut() {
@@ -357,19 +300,6 @@ pub fn synthetic(p: Pixels) -> Arc<CommittedImage> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    #[test]
-    fn toolbar_hit_regions_match_painted_boundaries() {
-        for w in [317, 420, 483, 525, 631] {
-            let bar = Area { x: 135, y: 40, w, h: 48 };
-            for i in 0..5 {
-                for x in bar.x + w * i / 5..bar.x + w * (i + 1) / 5 {
-                    assert_eq!(bar.button((x, 40)), (i >= 2).then_some(i));
-                    assert_eq!(bar.button((x, 88)), None);
-                }
-            }
-        }
-    }
-
     #[test]
     fn reverse_clipped_selection_exports_only_original_pixels() {
         let p = FrozenFrame(Pixels { w: 5, h: 4, bgra: (0..80).collect() });

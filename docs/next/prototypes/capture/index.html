@@ -372,7 +372,7 @@ body[data-bg="light"] .dim-mask{background:rgba(15,23,42,0.42)}
           <div class="code-line"><span class="kw">function</span> commitShot(selection, annotations) {</div>
           <div class="code-line">&nbsp;&nbsp;<span class="kw">return</span> flattenOpaqueRedactions(selection, annotations);</div>
           <div class="code-line">}</div>
-          <div class="code-line" style="margin-top:10px"><span class="cm">// 快捷键提示：Space 平移 · 方向键微调 · Esc 分层取消</span></div>
+          <div class="code-line" style="margin-top:10px"><span class="cm">// 快捷键：Alt+X 截图 · Ctrl+X/F3 贴图 · Esc 取消</span></div>
         </div>
       </div>
 
@@ -435,7 +435,7 @@ body[data-bg="light"] .dim-mask{background:rgba(15,23,42,0.42)}
     </div>
 
     <!-- Interactive Capture Overlay -->
-    <div class="capture-layer" id="captureLayer" tabindex="0" aria-label="截图交互区：拖拽框选，按 Space 平移，方向键微调，Enter 模拟复制，Esc 分层取消">
+    <div class="capture-layer" id="captureLayer" tabindex="0" aria-label="截图交互区：拖拽框选，按 Space 平移，方向键微调，Enter 模拟复制，Ctrl+X 或 F3 选区贴图，Esc 分层取消">
       <div class="dim-mask" id="dimTop"></div>
       <div class="dim-mask" id="dimBottom"></div>
       <div class="dim-mask" id="dimLeft"></div>
@@ -505,7 +505,7 @@ body[data-bg="light"] .dim-mask{background:rgba(15,23,42,0.42)}
         <div class="tb-sep tb-secondary"></div>
 
         <div class="tb-group">
-          <button type="button" class="tb-btn secondary-act" id="pinBtn" aria-label="贴图到桌面" title="贴图到桌面 (F3)">
+          <button type="button" class="tb-btn secondary-act" id="pinBtn" aria-label="贴图到桌面 (Ctrl+X / F3)" title="贴图到桌面 (Ctrl+X / F3)">
             <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="M12 17v5M9 4h6l1 6 3 2v2H5v-2l3-2 1-6z"/></svg>
             <span>贴图</span>
           </button>
@@ -548,7 +548,7 @@ body[data-bg="light"] .dim-mask{background:rgba(15,23,42,0.42)}
       <button type="button" class="dock-btn" data-preset="cross" aria-label="跨屏选区预设">跨屏预设</button>
       <button type="button" class="dock-btn" data-preset="zero" aria-label="零面积选区测试">零面积测试</button>
     </div>
-    <div class="scale-note">操作提示：<span class="kbd">拖拽</span> 框选/反向拖，<span class="kbd">Space</span> 按住平移，<span class="kbd">方向键</span> 微调 1px，<span class="kbd">Esc</span> 先退文字→再退工具→再消选区。</div>
+    <div class="scale-note">操作提示：原生唤起默认 <span class="kbd">Alt+X</span>（冲突备用 <span class="kbd">Ctrl+Alt+X</span>）；选区态 <span class="kbd">Ctrl+X</span> / <span class="kbd">F3</span> 贴图（文本输入态不拦截剪切），<span class="kbd">Space</span> 按住平移，<span class="kbd">方向键</span> 微调 1px，<span class="kbd">Esc</span> 先退文字→再退工具→再消选区。</div>
   </div>
   <div class="drawer-group">
     <h4>三背景对比</h4>
@@ -1060,9 +1060,17 @@ body[data-bg="light"] .dim-mask{background:rgba(15,23,42,0.42)}
   });
   textCommitBtn.addEventListener('click', () => closeTextEditor(true));
 
-  // Global keyboard shortcuts (layered Esc, Space pan, Arrow nudge, Enter copy, Ctrl+Z undo)
+  function isTextInputTarget(el) {
+    if (!el || el.nodeType !== 1) return false;
+    const tag = el.tagName;
+    if (tag === 'INPUT' || tag === 'TEXTAREA' || tag === 'SELECT') return true;
+    if (el.isContentEditable) return true;
+    return Boolean(el.closest && el.closest('input, textarea, select, [contenteditable="true"], [contenteditable=""]'));
+  }
+
+  // Global keyboard shortcuts (layered Esc, Space pan, Arrow nudge, Enter copy, Ctrl+X / F3 pin, Ctrl+Z undo)
   window.addEventListener('keydown', (e) => {
-    if (e.target === textInput) return;
+    if (e.target === textInput || isTextInputTarget(e.target)) return;
 
     if (e.key === ' ' || e.code === 'Space') {
       if (!spaceDown) { spaceDown = true; updateToolUI(); }
@@ -1106,7 +1114,15 @@ body[data-bg="light"] .dim-mask{background:rgba(15,23,42,0.42)}
       return;
     }
 
-    if (e.key === 'F3' && sel) {
+    if (e.ctrlKey && !e.altKey && !e.shiftKey && !e.metaKey && !e.isComposing && e.key.toLowerCase() === 'x') {
+      if (sel && !isZeroArea(sel) && !textEditor.classList.contains('open') && !isTextInputTarget(document.activeElement)) {
+        e.preventDefault();
+        simulateCommit('pin');
+      }
+      return;
+    }
+
+    if (e.key === 'F3' && sel && !textEditor.classList.contains('open')) {
       e.preventDefault();
       simulateCommit('pin');
       return;

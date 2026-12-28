@@ -214,6 +214,7 @@ fn rows(l: &mut List, p: Page) {
             l.note(tr("Rest at the top centre to preview controls. Move away to close."));
             l.button(tr("Control center"), if st.control_key { "Ctrl + Alt + Space" } else { tr("Click the island") }, tr("Open"), Act::Open(What::Control));
             l.button(tr("Screenshot"), st.capture_key.unwrap_or("快捷键不可用"), tr("Open"), Act::Capture);
+            l.note("截图时按 Tab 跨屏，框选后按 Ctrl + X 或 F3 贴图，Enter 复制。");
             l.section(tr("Windows keeps its taskbar and shortcuts"));
         }
         Page::Home => {
