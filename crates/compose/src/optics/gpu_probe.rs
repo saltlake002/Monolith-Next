@@ -192,7 +192,9 @@ fn ripple_matches_cpu() -> Result<()> {
     let bg = BackdropPatch { w, h, bgra: (0..w * h).flat_map(|i| if i % 13 < 6 { [240, 210, 230, 255] } else { [10, 20, 50, 255] }).collect() };
     let mut sw = vec![0; (w * h * 4) as usize];
     let mut hw = sw.clone();
+    assert!(g.idle());
     let mut s = g.surface(w, h, Some(&bg.bgra))?;
+    assert!(!g.idle());
     let mut desc = Default::default();
     let mut staging = None;
     unsafe {
@@ -238,5 +240,7 @@ fn ripple_matches_cpu() -> Result<()> {
             assert!(worst <= 2);
         }
     }
+    drop(s);
+    assert!(g.idle());
     Ok(())
 }

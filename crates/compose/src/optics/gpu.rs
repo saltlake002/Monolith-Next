@@ -4,7 +4,7 @@ use super::{blur_radii, build_lens_taps, FullFrame, Recipe, Tone};
 use std::{
     cell::RefCell,
     rc::{Rc, Weak},
-    sync::OnceLock,
+    sync::{Arc, OnceLock},
 };
 use windows::core::*;
 use windows::Win32::Foundation::HMODULE;
@@ -41,6 +41,17 @@ fn compile(entry: PCSTR, ripple: bool) -> Result<Vec<u8>> {
     }
 }
 
+static BLUR: OnceLock<Vec<u8>> = OnceLock::new();
+static LENS: OnceLock<Vec<u8>> = OnceLock::new();
+static RIPPLE: OnceLock<Vec<u8>> = OnceLock::new();
+
+fn bytecode(cache: &'static OnceLock<Vec<u8>>, entry: PCSTR) -> Result<&'static [u8]> {
+    if cache.get().is_none() {
+        let _ = cache.set(compile(entry, std::ptr::eq(cache, &RIPPLE))?);
+    }
+    Ok(cache.get().unwrap())
+}
+
 struct Device {
     dev: ID3D11Device,
     ctx: ID3D11DeviceContext,
@@ -63,19 +74,14 @@ impl Device {
     }
 
     fn new() -> Result<Self> {
-        static BLUR: OnceLock<Vec<u8>> = OnceLock::new();
-        static LENS: OnceLock<Vec<u8>> = OnceLock::new();
         let mut dev = None;
         unsafe {
             D3D11CreateDevice(None, D3D_DRIVER_TYPE_HARDWARE, HMODULE::default(), D3D11_CREATE_DEVICE_BGRA_SUPPORT, Some(&[D3D_FEATURE_LEVEL_11_0]), D3D11_SDK_VERSION, Some(&mut dev), None, None)?;
             let dev = dev.ok_or_else(Error::empty)?;
             let ctx = dev.GetImmediateContext()?;
-            let shader = |cache: &OnceLock<Vec<u8>>, entry| -> Result<ID3D11ComputeShader> {
-                if cache.get().is_none() {
-                    let _ = cache.set(compile(entry, false)?);
-                }
+            let shader = |cache: &'static OnceLock<Vec<u8>>, entry| -> Result<ID3D11ComputeShader> {
                 let mut result = None;
-                dev.CreateComputeShader(cache.get().unwrap(), None, Some(&mut result))?;
+                dev.CreateComputeShader(bytecode(cache, entry)?, None, Some(&mut result))?;
                 result.ok_or_else(Error::empty)
             };
             let blur = shader(&BLUR, s!("blur"))?;
@@ -271,10 +277,12 @@ mod probe;
 // Kept on the animation thread. Only the textures and presentation chain
 // travel with the reusable frame. The UI never maps the GPU output.
 pub(super) struct Waves {
+    leases: Arc<()>,
     device: Rc<Device>,
     shader: ID3D11ComputeShader,
 }
 pub(super) struct WaveSurface {
+    _lease: Arc<()>,
     raw: Texture,
     output: Texture,
     pub(super) chain: IDXGISwapChain1,
@@ -282,13 +290,24 @@ pub(super) struct WaveSurface {
     pub(super) presented: bool,
 }
 impl Waves {
+    // Compile on the sleeping worker without opening an adapter. Only a
+    // gesture may allocate a device, and no device survives a quiet desktop.
+    pub(super) fn prepare() -> Result<()> {
+        bytecode(&RIPPLE, s!("ripple"))?;
+        bytecode(&BLUR, s!("blur"))?;
+        bytecode(&LENS, s!("lens"))?;
+        Ok(())
+    }
+    pub(super) fn idle(&self) -> bool {
+        Arc::strong_count(&self.leases) == 1
+    }
     pub(super) fn new() -> Result<Self> {
         let device = Device::get()?;
         let mut shader = None;
         unsafe {
-            device.dev.CreateComputeShader(&compile(s!("ripple"), true)?, None, Some(&mut shader))?;
+            device.dev.CreateComputeShader(bytecode(&RIPPLE, s!("ripple"))?, None, Some(&mut shader))?;
         }
-        Ok(Self { device, shader: shader.ok_or_else(Error::empty)? })
+        Ok(Self { leases: Arc::new(()), device, shader: shader.ok_or_else(Error::empty)? })
     }
     pub(super) fn surface(&self, w: u32, h: u32, bg: Option<&[u8]>) -> Result<WaveSurface> {
         let dev = &self.device.dev;
@@ -302,7 +321,7 @@ impl Waves {
             }
         }
         let output = Texture::new(dev, w, h, DXGI_FORMAT_R8G8B8A8_UINT, true)?;
-        Ok(WaveSurface { raw, output, chain: self.device.chain(w, h)?, bound: false, presented: false })
+        Ok(WaveSurface { _lease: self.leases.clone(), raw, output, chain: self.device.chain(w, h)?, bound: false, presented: false })
     }
     pub(super) fn draw(&self, s: &mut WaveSurface, params: [f32; 12], current: impl Fn() -> bool) -> Result<()> {
         self.device.dispatch(&self.shader, std::slice::from_ref(&s.raw.read), &s.output, params.map(f32::to_bits));

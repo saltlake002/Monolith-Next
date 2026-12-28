@@ -76,8 +76,26 @@ impl Worker {
     pub(crate) fn start(wake: impl Fn() + Send + 'static) -> std::io::Result<Self> {
         let (tx, rx) = mpsc::sync_channel::<Job>(8);
         std::thread::Builder::new().name("ripple".into()).spawn(move || {
-            let mut gpu = if super::gpu_requested() && !cfg!(test) { super::gpu::Waves::new().ok() } else { None };
-            for Job { mut frame, mode, ready, due } in rx {
+            let mut enabled = super::gpu_requested() && !cfg!(test) && super::gpu::Waves::prepare().is_ok();
+            let mut gpu: Option<super::gpu::Waves> = None;
+            loop {
+                let job = if let Some(g) = gpu.as_ref() {
+                    match rx.recv_timeout(Duration::from_secs(6)) {
+                        Ok(job) => job,
+                        Err(mpsc::RecvTimeoutError::Timeout) => {
+                            if g.idle() {
+                                gpu = None;
+                            }
+                            continue;
+                        }
+                        Err(mpsc::RecvTimeoutError::Disconnected) => break,
+                    }
+                } else if let Ok(job) = rx.recv() {
+                    job
+                } else {
+                    break;
+                };
+                let Job { mut frame, mode, ready, due } = job;
                 // Pace only active animations. Win32 SetTimer has a 10 ms floor.
                 if ready.strong_count() == 0 {
                     continue;
@@ -94,10 +112,15 @@ impl Worker {
                 if ready.strong_count() == 0 {
                     continue;
                 }
+                if enabled && gpu.is_none() && !frame.software_only {
+                    gpu = super::gpu::Waves::new().ok();
+                    enabled = gpu.is_some();
+                }
                 let now = Instant::now();
                 if let Some(g) = gpu.as_ref().filter(|_| !frame.software_only) {
                     if frame.draw_gpu(g, mode, now, || ready.strong_count() > 0).is_err() {
                         gpu = None;
+                        enabled = false;
                     }
                 }
                 if gpu.is_none() || frame.software_only {
