@@ -10,7 +10,9 @@ use desktop::Layout;
 use edit::{Action, Mark, TextDraft};
 use ink::Tool;
 use pin::{PinGrab, PinState};
+pub(crate) mod manager;
 mod window;
+mod words;
 use crate::{app::App, jobs, win};
 use smooth_compose::Gfx;
 use smooth_core::i18n::tr;
@@ -133,6 +135,9 @@ struct Editor {
     hover: Option<Action>,
     glass: std::cell::RefCell<Option<window::Glass>>,
     error: Option<&'static str>,
+    words: Option<words::Reading>,
+    ink_color: usize,
+    highlight_width: f32,
     brush_width: f32,
     mosaic_block: i32,
     text_size: f32,
@@ -156,11 +161,13 @@ struct Pin {
     window: Window,
     image: Arc<CommittedImage>,
     state: PinState,
+    info: manager::PinInfo,
 }
 impl Pin {
     fn new(window: Window, image: Arc<CommittedImage>, rect: Area) -> Self {
         let state = PinState::new(rect, image.0.w, image.0.h);
-        Self { window, image, state }
+        let info = manager::PinInfo::new(image.pixels());
+        Self { window, image, state, info }
     }
 }
 impl Drop for Pin {
@@ -178,6 +185,7 @@ pub struct Capture {
     editor: Option<Editor>,
     scroll: Option<scroll::Session>,
     pins: Vec<Pin>,
+    reading: Option<u64>,
 }
 // Fit the window to the monitor, never the backing image. The decoder
 // enforces the same 128 MiB budget as the editor even at original size.
@@ -194,7 +202,7 @@ impl Capture {
     }
     pub fn set_pins_visible(&self, on: bool) {
         for p in &self.pins {
-            win::visible(p.window.0, on);
+            win::visible(p.window.0, on && !p.info.hidden);
         }
     }
     pub fn merge_uia(&mut self, gen: u64, extra: Vec<(isize, Vec<snap::SnapRect>)>) {
@@ -291,7 +299,11 @@ impl Capture {
         if window.show(false).is_err() {
             return false;
         }
-        let pin = Pin::new(window, image, rect);
+        let mut pin = Pin::new(window, image, rect);
+        // Start in a visible group, even when the default group is hidden.
+        if let Some(group) = (0..3).find(|&g| !self.pins.iter().any(|p| p.info.group == g && p.info.hidden)) {
+            pin.info.group = group;
+        }
         pin.paint();
         self.pins.push(pin);
         true
@@ -308,7 +320,11 @@ impl Capture {
     }
     fn pin_event(&mut self, h: isize, e: Input) -> PinEffect {
         let Some(i) = self.pins.iter().position(|p| p.window.0 == h) else { return PinEffect::None };
-        let peers: Vec<Area> = self.pins.iter().enumerate().filter(|(idx, _)| *idx != i).map(|(_, p)| p.state.rect).collect();
+        let info = self.pins[i].info;
+        if !info.allows(&e) {
+            return PinEffect::None;
+        }
+        let peers = if matches!(e, Input::Down(_)) { self.pins.iter().filter(|p| p.window.0 != h && !p.info.hidden).map(|p| p.state.rect).collect() } else { Vec::new() };
         let pin = &mut self.pins[i];
         match e {
             Input::Cancel => {
@@ -523,12 +539,15 @@ impl App {
             return;
         }
         if self.capture.editor.as_ref().is_none_or(|ed| ed.window.0 != h) {
-            if self.capture.editor.is_none() && !self.game && self.visible && !self.run.hands_off {
-                match e {
-                    Input::Down(_) if win::held(VK_CONTROL) => return self.edit_pin(h),
-                    Input::Middle(_) if win::held(VK_SHIFT) => return self.save_pin(h),
-                    _ => {}
-                }
+            if !matches!(e, Input::Paint | Input::Lost | Input::Interrupted | Input::Cancel)
+                && (self.capture.editing() || !self.desktop().active || !self.capture.pins.iter().any(|p| p.window.0 == h && p.info.allows(&e)))
+            {
+                return;
+            }
+            match e {
+                Input::Down(_) if win::held(VK_CONTROL) => return self.edit_pin(h),
+                Input::Middle(_) if win::held(VK_SHIFT) => return self.save_pin(h),
+                _ => {}
             }
             match self.capture.pin_event(h, e) {
                 PinEffect::None => {}
@@ -541,6 +560,9 @@ impl App {
             }
             return;
         }
+        if self.capture.editor.as_ref().is_some_and(|ed| ed.words.is_some()) {
+            return self.word_input(e);
+        }
         if e == Input::Key(VK_TAB.0, false) && self.capture.editor.as_ref().is_some_and(|ed| ed.typing.is_none() && ed.snap_gen != 0) {
             self.extend_capture();
             return;
@@ -549,7 +571,7 @@ impl App {
         let action = ed.input(e);
         match action {
             Action::None => return,
-            Action::Pick(_) | Action::Undo | Action::Redo | Action::All => unreachable!(),
+            Action::Pick(_) | Action::Color | Action::Undo | Action::Redo | Action::All => unreachable!(),
             Action::Close(restore) => return self.cancel_capture(restore),
             Action::Copy | Action::Pin | Action::Ocr | Action::Scroll => {}
         }
@@ -570,10 +592,7 @@ impl App {
         let Some(image) = ed.finish().map(Arc::new) else { return };
         let at = (ed.layout.bounds.x + ed.selection.x, ed.layout.bounds.y + ed.selection.y);
         match action {
-            Action::Ocr => {
-                self.cancel_capture(true);
-                self.ocr.copy_image(&self.link, image);
-            }
+            Action::Ocr => self.read_words(image),
             Action::Pin => {
                 if !self.capture.pin(image, at) {
                     if let Some(ed) = self.capture.editor.as_mut() {

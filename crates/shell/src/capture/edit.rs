@@ -7,6 +7,7 @@ use std::sync::atomic::AtomicBool;
 pub(super) enum Action {
     None,
     Pick(Tool),
+    Color,
     Undo,
     Redo,
     All,
@@ -17,21 +18,24 @@ pub(super) enum Action {
     Copy,
 }
 
-pub(super) const BUTTONS: [(Action, &str, i32); 14] = [
-    (Action::Pick(Tool::Select), "选区 (V)", 34),
-    (Action::Pick(Tool::Rect), "矩形 (R)", 34),
-    (Action::Pick(Tool::Arrow), "箭头 (A)", 34),
-    (Action::Pick(Tool::Brush), "画笔 (P)", 34),
-    (Action::Pick(Tool::Text), "文字 (T)", 34),
-    (Action::Pick(Tool::Mosaic), "马赛克 (M)", 34),
-    (Action::Pick(Tool::Redact), "遮盖 (D)", 34),
-    (Action::Undo, "撤销 (Ctrl+Z)", 34),
-    (Action::Redo, "重做 (Ctrl+Y)", 34),
-    (Action::Scroll, "长截图", 60),
-    (Action::Ocr, "OCR", 58),
-    (Action::Pin, "贴图", 60),
-    (Action::Close(true), "取消 (Esc)", 34),
-    (Action::Copy, "复制", 70),
+pub(super) const BUTTONS: [(Action, &str, i32); 17] = [
+    (Action::Pick(Tool::Select), "选区 (V)", 30),
+    (Action::Pick(Tool::Rect), "矩形 (R)", 30),
+    (Action::Pick(Tool::Arrow), "箭头 (A)", 30),
+    (Action::Pick(Tool::Brush), "画笔 (P)", 30),
+    (Action::Pick(Tool::Highlight), "荧光笔 (H)", 30),
+    (Action::Pick(Tool::Number), "编号 (N)", 30),
+    (Action::Pick(Tool::Text), "文字 (T)", 30),
+    (Action::Pick(Tool::Mosaic), "马赛克 (M)", 30),
+    (Action::Pick(Tool::Redact), "遮盖 (D)", 30),
+    (Action::Color, "颜色 (C)", 30),
+    (Action::Undo, "撤销 (Ctrl+Z)", 30),
+    (Action::Redo, "重做 (Ctrl+Y)", 30),
+    (Action::Scroll, "长截图", 54),
+    (Action::Ocr, "OCR", 52),
+    (Action::Pin, "贴图", 54),
+    (Action::Close(true), "取消 (Esc)", 30),
+    (Action::Copy, "复制", 62),
 ];
 const PAD: i32 = 5;
 pub(super) fn width() -> i32 {
@@ -43,6 +47,7 @@ impl Action {
         match (VIRTUAL_KEY(k), ctrl) {
             (VK_X, true) | (VK_F3, false) => Self::Pin,
             (VK_C, true) | (VK_RETURN, false) => Self::Copy,
+            (VK_C, false) => Self::Color,
             (VK_ESCAPE, _) => Self::Close(true),
             (VK_A, true) => Self::All,
             (VK_Z, true) => Self::Undo,
@@ -50,6 +55,8 @@ impl Action {
             (VK_R, false) => Self::Pick(Tool::Rect),
             (VK_A, false) => Self::Pick(Tool::Arrow),
             (VK_P, false) | (VK_B, false) => Self::Pick(Tool::Brush),
+            (VK_H, false) => Self::Pick(Tool::Highlight),
+            (VK_N, false) => Self::Pick(Tool::Number),
             (VK_T, false) => Self::Pick(Tool::Text),
             (VK_M, false) => Self::Pick(Tool::Mosaic),
             (VK_D, false) => Self::Pick(Tool::Redact),
@@ -63,30 +70,37 @@ impl Action {
 
 #[derive(Clone, Debug, PartialEq)]
 pub(super) enum Mark {
-    Rect { a: Point, b: Point, scale: f32 },
-    Arrow { a: Point, b: Point, scale: f32 },
+    Rect { a: Point, b: Point, scale: f32, width: f32, color: usize },
+    Arrow { a: Point, b: Point, scale: f32, width: f32, color: usize },
     Redact { a: Point, b: Point },
-    Brush { points: Vec<Point>, scale: f32, width: f32 },
+    Brush { points: Vec<Point>, scale: f32, width: f32, color: usize },
+    Highlight { points: Vec<Point>, scale: f32, width: f32, color: usize },
+    Number { at: Point, num: u32, scale: f32, size: f32, color: usize },
     Mosaic { points: Vec<Point>, scale: f32, block: i32, radius: f32 },
-    Text { at: Point, text: String, scale: f32, size: f32 },
+    Text { at: Point, text: String, scale: f32, size: f32, color: usize },
 }
 
 impl Mark {
     pub(super) fn draw(&self, gfx: &Gfx, p: &mut Pixels, tile_origin: Point) {
         let rel = |pt: Point| (pt.0 - tile_origin.0, pt.1 - tile_origin.1);
         match self {
-            Mark::Rect { a, b, scale } => ink::draw(p, Tool::Rect, rel(*a), rel(*b), *scale),
-            Mark::Arrow { a, b, scale } => ink::draw(p, Tool::Arrow, rel(*a), rel(*b), *scale),
+            Mark::Rect { a, b, scale, width, color } => ink::draw_rect_styled(p, rel(*a), rel(*b), *scale, *width, *color),
+            Mark::Arrow { a, b, scale, width, color } => ink::draw_arrow_styled(p, rel(*a), rel(*b), *scale, *width, *color),
             Mark::Redact { a, b } => ink::draw(p, Tool::Redact, rel(*a), rel(*b), 1.0),
-            Mark::Brush { points, scale, width } => {
+            Mark::Brush { points, scale, width, color } => {
                 let pts: Vec<Point> = points.iter().map(|&pt| rel(pt)).collect();
-                ink::draw_brush(p, &pts, *scale, *width);
+                ink::draw_brush_colored(p, &pts, *scale, *width, *color);
             }
+            Mark::Highlight { points, scale, width, color } => {
+                let pts: Vec<Point> = points.iter().map(|&pt| rel(pt)).collect();
+                ink::draw_highlight(p, &pts, *scale, *width, *color);
+            }
+            Mark::Number { at, num, scale, size, color } => ink::draw_number(gfx, p, tile_origin, *at, *num, *size, *scale, *color),
             Mark::Mosaic { points, scale, block, radius } => {
                 let pts: Vec<Point> = points.iter().map(|&pt| rel(pt)).collect();
                 ink::draw_mosaic(p, &pts, tile_origin, *scale, *block, *radius);
             }
-            Mark::Text { at, text, scale, size } => ink::draw_text(gfx, p, tile_origin, *at, text, *size, *scale),
+            Mark::Text { at, text, scale, size, color } => ink::draw_text_colored(gfx, p, tile_origin, *at, text, *size, *scale, *color),
         }
     }
 }
@@ -98,11 +112,12 @@ pub(super) struct TextDraft {
     pub(super) row: usize,
     pub(super) size: f32,
     pub(super) scale: f32,
+    pub(super) color: usize,
 }
 
 impl TextDraft {
-    pub(super) fn new(at: Point, size: f32, scale: f32) -> Self {
-        Self { at, lines: vec![TextBox::default()], row: 0, size, scale }
+    pub(super) fn new(at: Point, size: f32, scale: f32, color: usize) -> Self {
+        Self { at, lines: vec![TextBox::default()], row: 0, size, scale, color }
     }
     pub(super) fn active(&mut self) -> &mut TextBox {
         let idx = self.row.min(self.lines.len().saturating_sub(1));
@@ -232,6 +247,8 @@ impl Editor {
             glass: Default::default(),
             error: None,
             brush_width: 3.5,
+            highlight_width: 18.0,
+            ink_color: 0,
             mosaic_block: 12,
             text_size: 20.0,
             hint: None,
@@ -240,6 +257,7 @@ impl Editor {
             snap_gen: 0,
             snap_cancel: Arc::new(AtomicBool::new(false)),
             snap_cursor: None,
+            words: None,
             snap_depth: 0,
             snap_hover: None,
             snap_levels: 0,
@@ -322,6 +340,31 @@ impl Editor {
         let area = snap::SnapRect { x: self.selection.x + self.layout.bounds.x, y: self.selection.y + self.layout.bounds.y, w: self.selection.w, h: self.selection.h };
         snap::source_for_area(&self.snap_targets, area)
     }
+    pub(super) fn next_number(&self) -> u32 {
+        self.marks
+            .iter()
+            .filter_map(|m| match m {
+                Mark::Number { num, .. } => Some(*num),
+                _ => None,
+            })
+            .max()
+            .unwrap_or(0)
+            .saturating_add(1)
+    }
+    fn tool_hint(&self) -> Option<String> {
+        let col = ink::swatch(self.ink_color).name;
+        match self.tool {
+            Tool::Rect => Some(format!("矩形 · {}px · {col} · 滚轮调粗 / C换色", self.brush_width.round() as i32)),
+            Tool::Arrow => Some(format!("箭头 · {}px · {col} · 滚轮调粗 / C换色", self.brush_width.round() as i32)),
+            Tool::Brush => Some(format!("画笔 · {}px · {col} · 滚轮调粗 / C换色", self.brush_width.round() as i32)),
+            Tool::Highlight => Some(format!("荧光笔 · {}px · {col} · 滚轮调粗 / C换色", self.highlight_width.round() as i32)),
+            Tool::Number => Some(format!("编号 #{} · {col} · 滚轮调大小 / C换色", self.next_number())),
+            Tool::Text => Some(format!("文字 · {}pt · {col} · Shift+Enter换行 / C换色", self.text_size.round() as i32)),
+            Tool::Mosaic => Some(format!("马赛克 · {}px · 滚轮调粒度", self.mosaic_block)),
+            Tool::Redact => Some("遮盖 · 永久涂黑脱敏".into()),
+            Tool::Select => None,
+        }
+    }
     pub(super) fn commit_typing(&mut self) -> bool {
         let Some(draft) = self.typing.take() else { return false };
         win::cancel_ime(self.window.0);
@@ -335,7 +378,7 @@ impl Editor {
         }
         let text = draft.text();
         self.redo.clear();
-        self.append(Mark::Text { at: draft.at, text, scale: draft.scale, size: draft.size });
+        self.append(Mark::Text { at: draft.at, text, scale: draft.scale, size: draft.size, color: draft.color });
         true
     }
     fn cancel_typing(&mut self) -> bool {
@@ -378,11 +421,12 @@ impl Editor {
                 let q = self.selection.relative(p);
                 match mark {
                     Mark::Rect { b, .. } | Mark::Arrow { b, .. } | Mark::Redact { b, .. } => *b = q,
-                    Mark::Brush { points, .. } | Mark::Mosaic { points, .. } => {
+                    Mark::Brush { points, .. } | Mark::Highlight { points, .. } | Mark::Mosaic { points, .. } => {
                         if points.len() < 2048 && points.last().is_none_or(|&(lx, ly)| (lx - q.0).abs().max((ly - q.1).abs()) >= 2) {
                             points.push(q);
                         }
                     }
+                    Mark::Number { at, .. } => *at = q,
                     Mark::Text { .. } => {}
                 }
                 return;
@@ -406,7 +450,7 @@ impl Editor {
                 return;
             }
             let q = a.relative(p);
-            self.typing = Some(TextDraft::new(q, self.text_size, k));
+            self.typing = Some(TextDraft::new(q, self.text_size, k, self.ink_color));
             self.window.set_ime(true);
             return;
         }
@@ -420,10 +464,12 @@ impl Editor {
             }
             let q = a.relative(p);
             let mark = match self.tool {
-                Tool::Rect => Mark::Rect { a: q, b: q, scale: k },
-                Tool::Arrow => Mark::Arrow { a: q, b: q, scale: k },
+                Tool::Rect => Mark::Rect { a: q, b: q, scale: k, width: self.brush_width, color: self.ink_color },
+                Tool::Arrow => Mark::Arrow { a: q, b: q, scale: k, width: self.brush_width, color: self.ink_color },
                 Tool::Redact => Mark::Redact { a: q, b: q },
-                Tool::Brush => Mark::Brush { points: vec![q], scale: k, width: self.brush_width },
+                Tool::Brush => Mark::Brush { points: vec![q], scale: k, width: self.brush_width, color: self.ink_color },
+                Tool::Highlight => Mark::Highlight { points: vec![q], scale: k, width: self.highlight_width, color: self.ink_color },
+                Tool::Number => Mark::Number { at: q, num: self.next_number(), scale: k, size: self.text_size, color: self.ink_color },
                 Tool::Mosaic => Mark::Mosaic { points: vec![q], scale: k, block: self.mosaic_block, radius: (self.mosaic_block as f32 * 1.45).max(14.0) },
                 Tool::Select | Tool::Text => return,
             };
@@ -494,15 +540,24 @@ impl Editor {
         let Some(Drag::Stroke(mark)) = &self.drag else { return None };
         let a = self.selection;
         let r = match mark {
-            Mark::Rect { a: p0, b: p1, scale } | Mark::Arrow { a: p0, b: p1, scale } => {
-                let pad = (40. * scale).ceil() as i32;
+            Mark::Rect { a: p0, b: p1, scale, width, .. } | Mark::Arrow { a: p0, b: p1, scale, width, .. } => {
+                let pad = ((40.0 + *width * 2.5) * *scale).ceil() as i32;
                 Area::between((p0.0.min(p1.0) - pad, p0.1.min(p1.1) - pad), (p0.0.max(p1.0) + pad + 1, p0.1.max(p1.1) + pad + 1), a.w, a.h)
             }
             Mark::Redact { a: p0, b: p1 } => Area::between((p0.0.min(p1.0), p0.1.min(p1.1)), (p0.0.max(p1.0) + 1, p0.1.max(p1.1) + 1), a.w, a.h),
-            Mark::Brush { points, scale, width } => {
+            Mark::Brush { points, scale, width, .. } => {
                 let (min_x, max_x, min_y, max_y) = polyline_bounds(points)?;
-                let pad = ((*width * 0.5 + 4.0) * *scale).ceil() as i32;
+                let pad = ((*width * 0.5 + 4.0) * *scale + 2.0).ceil() as i32;
                 Area::between((min_x - pad, min_y - pad), (max_x + pad + 1, max_y + pad + 1), a.w, a.h)
+            }
+            Mark::Highlight { points, scale, width, .. } => {
+                let (min_x, max_x, min_y, max_y) = polyline_bounds(points)?;
+                let pad = ((*width * 0.5) * *scale + 3.0).ceil() as i32;
+                Area::between((min_x - pad, min_y - pad), (max_x + pad + 1, max_y + pad + 1), a.w, a.h)
+            }
+            Mark::Number { at, size, scale, .. } => {
+                let b = ink::number_bounds(*at, *size, *scale);
+                Area::between((b.x, b.y), (b.x + b.w, b.y + b.h), a.w, a.h)
             }
             Mark::Mosaic { points, scale, block, radius } => {
                 let (min_x, max_x, min_y, max_y) = polyline_bounds(points)?;
@@ -526,7 +581,7 @@ impl Editor {
     }
     fn action(&mut self, action: Action) -> Action {
         self.error = None;
-        if !matches!(action, Action::None | Action::Close(_)) {
+        if !matches!(action, Action::None | Action::Close(_) | Action::Color) {
             self.commit_typing();
         }
         match action {
@@ -539,20 +594,30 @@ impl Editor {
             }
             Action::Close(_) => return action,
             Action::All if self.marks.is_empty() => self.change_area(self.layout.under_pointer(util::cursor())),
-            Action::Undo => self.undo(),
+            Action::Undo => {
+                self.undo();
+                if self.tool == Tool::Number {
+                    self.hint = self.tool_hint();
+                }
+            }
             Action::Redo => {
                 if let Some(mark) = self.redo.pop() {
-                    self.append(mark)
+                    self.append(mark);
+                    if self.tool == Tool::Number {
+                        self.hint = self.tool_hint();
+                    }
                 }
+            }
+            Action::Color if self.selection.valid() => {
+                self.ink_color = (self.ink_color + 1) % ink::PALETTE.len();
+                if let Some(d) = &mut self.typing {
+                    d.color = self.ink_color;
+                }
+                self.hint = if self.tool.uses_color() { self.tool_hint() } else { Some(format!("标注颜色 · {} (C 切换)", ink::swatch(self.ink_color).name)) };
             }
             Action::Pick(t) if self.selection.valid() => {
                 self.tool = t;
-                self.hint = match t {
-                    Tool::Brush => Some(format!("画笔 · {}px · 滚轮调粗", self.brush_width.round() as i32)),
-                    Tool::Mosaic => Some(format!("马赛克 · {}px · 滚轮调粒度", self.mosaic_block)),
-                    Tool::Text => Some(format!("文字 · {}pt · 点击输入 / Shift+Enter换行", self.text_size.round() as i32)),
-                    _ => None,
-                };
+                self.hint = self.tool_hint();
             }
             Action::Copy | Action::Pin | Action::Ocr | Action::Scroll if self.selection.valid() => {
                 if self.overlaps_screen() {
@@ -727,13 +792,16 @@ impl Editor {
                     Some(Drag::Stroke(mark)) => {
                         let commit = match &mark {
                             Mark::Rect { a, b, .. } | Mark::Arrow { a, b, .. } => a != b,
-                            Mark::Redact { .. } => true,
-                            Mark::Brush { points, .. } | Mark::Mosaic { points, .. } => !points.is_empty(),
+                            Mark::Redact { .. } | Mark::Number { .. } => true,
+                            Mark::Brush { points, .. } | Mark::Highlight { points, .. } | Mark::Mosaic { points, .. } => !points.is_empty(),
                             Mark::Text { text, .. } => !text.trim().is_empty(),
                         };
                         if commit {
                             self.redo.clear();
                             self.append(mark);
+                            if self.tool == Tool::Number {
+                                self.hint = self.tool_hint();
+                            }
                         }
                     }
                     _ => {}
@@ -792,22 +860,30 @@ impl Editor {
             Input::Wheel(delta, _, _) if self.drag.is_none() && self.selection.valid() && delta != 0 => {
                 let step = if delta > 0 { 1 } else { -1 };
                 match self.tool {
-                    Tool::Brush => {
+                    Tool::Rect | Tool::Arrow | Tool::Brush => {
                         self.brush_width = (self.brush_width + step as f32).clamp(2.0, 16.0);
-                        self.hint = Some(format!("画笔 · {}px", self.brush_width.round() as i32));
+                        self.hint = self.tool_hint();
+                    }
+                    Tool::Highlight => {
+                        self.highlight_width = (self.highlight_width + step as f32 * 2.0).clamp(8.0, 48.0);
+                        self.hint = self.tool_hint();
+                    }
+                    Tool::Number => {
+                        self.text_size = (self.text_size + step as f32 * 2.0).clamp(12.0, 48.0);
+                        self.hint = self.tool_hint();
                     }
                     Tool::Mosaic => {
                         self.mosaic_block = (self.mosaic_block + step * 2).clamp(6, 28);
-                        self.hint = Some(format!("马赛克 · {}px", self.mosaic_block));
+                        self.hint = self.tool_hint();
                     }
                     Tool::Text => {
                         self.text_size = (self.text_size + step as f32 * 2.0).clamp(12.0, 48.0);
                         if let Some(d) = &mut self.typing {
                             d.size = self.text_size;
                         }
-                        self.hint = Some(format!("文字 · {}pt", self.text_size.round() as i32));
+                        self.hint = self.tool_hint();
                     }
-                    _ => return Action::None,
+                    Tool::Select | Tool::Redact => return Action::None,
                 }
             }
             Input::Key(_, _) | Input::Wheel(_, _, _) => return Action::None,
@@ -841,10 +917,13 @@ mod tests {
             (VK_X, true, Action::Pin),
             (VK_X, false, Action::None),
             (VK_C, true, Action::Copy),
+            (VK_C, false, Action::Color),
             (VK_F3, false, Action::Pin),
             (VK_A, true, Action::All),
             (VK_A, false, Action::Pick(Tool::Arrow)),
             (VK_P, false, Action::Pick(Tool::Brush)),
+            (VK_H, false, Action::Pick(Tool::Highlight)),
+            (VK_N, false, Action::Pick(Tool::Number)),
             (VK_T, false, Action::Pick(Tool::Text)),
             (VK_M, false, Action::Pick(Tool::Mosaic)),
             (VK_O, false, Action::Ocr),
@@ -854,9 +933,11 @@ mod tests {
     }
     #[test]
     fn toolbar_uses_the_same_fractional_edges_for_paint_and_hit_testing() {
-        for w in [317, 420, 483, 538, 631, 850] {
+        assert!(width() <= 640);
+        for w in [260, 317, 420, 483, 538, 622, 631, 850] {
             let bar = Area { x: 135, y: 40, w, h: 48 };
             for (act, _, r) in bar.buttons() {
+                assert!(r.w > 0, "button {act:?} collapsed at width {w}");
                 for x in r.x..r.x + r.w {
                     assert_eq!(bar.button((x, 40)), Some(act));
                     assert_eq!(bar.button((x, 88)), None);
@@ -1266,7 +1347,7 @@ mod tests {
 
         // Switching to annotation tools via toolbar must not commit, and double-clicking inside the selection
         // while an annotation tool is active must not commit either.
-        for tool in [Tool::Rect, Tool::Arrow, Tool::Brush, Tool::Text, Tool::Mosaic, Tool::Redact] {
+        for tool in [Tool::Rect, Tool::Arrow, Tool::Brush, Tool::Highlight, Tool::Number, Tool::Text, Tool::Mosaic, Tool::Redact] {
             assert_eq!(ed.input(Input::Down(button_center(bar, Action::Pick(tool)))), Action::None);
             assert_eq!(ed.tool, tool);
             assert_eq!(ed.input(Input::Double((50, 50))), Action::None);
@@ -1360,6 +1441,149 @@ mod tests {
         assert_eq!(ed.input(Input::Key(VK_C.0, true)), Action::None);
         assert_eq!(ed.input(Input::Key(VK_X.0, true)), Action::None);
         assert_eq!(ed.input(Input::Double((20, 150))), Action::None);
+        Ok(())
+    }
+
+    #[test]
+    fn numbered_dots_keep_exact_sequence_across_undo_redo_and_match_preview() -> windows::core::Result<()> {
+        let mut ed = editor(single_screen())?;
+        ed.selection = Area { x: 40, y: 40, w: 260, h: 160 };
+        let orig = ed.finish().unwrap().0;
+
+        assert_eq!(ed.input(Input::Key(VK_N.0, false)), Action::None);
+        assert_eq!(ed.tool, Tool::Number);
+        assert_eq!(ed.next_number(), 1);
+
+        // Stamp #1 with drag fine-tuning and verify live preview matches committed buffer bit-for-bit.
+        assert_eq!(ed.input(Input::Down((80, 80))), Action::None);
+        assert_eq!(ed.input(Input::Move((90, 90))), Action::None);
+        let (r1, tile1) = ed.preview().unwrap();
+        assert_eq!(ed.input(Input::Up((90, 90))), Action::None);
+        let after1 = ed.finish().unwrap().0;
+        assert_eq!(FrozenFrame::region(&after1, Area { x: r1.x - ed.selection.x, y: r1.y - ed.selection.y, ..r1 }), Some(tile1));
+        assert_eq!(ed.next_number(), 2);
+
+        // Stamp #2 and #3.
+        for pt in [(150, 90), (210, 90)] {
+            assert_eq!(ed.input(Input::Down(pt)), Action::None);
+            assert_eq!(ed.input(Input::Up(pt)), Action::None);
+        }
+        let nums = |e: &Editor| -> Vec<u32> {
+            e.marks
+                .iter()
+                .filter_map(|m| match m {
+                    Mark::Number { num, .. } => Some(*num),
+                    _ => None,
+                })
+                .collect()
+        };
+        assert_eq!(nums(&ed), vec![1, 2, 3]);
+        assert_eq!(ed.next_number(), 4);
+
+        // Undo #3 -> next must be 3; Undo #2 -> next must be 2; Redo -> #2 restored and next is 3.
+        assert_eq!(ed.input(Input::Key(VK_Z.0, true)), Action::None);
+        assert_eq!(nums(&ed), vec![1, 2]);
+        assert_eq!(ed.next_number(), 3);
+        assert_eq!(ed.input(Input::Key(VK_Z.0, true)), Action::None);
+        assert_eq!(nums(&ed), vec![1]);
+        assert_eq!(ed.next_number(), 2);
+        assert_eq!(ed.input(Input::Key(VK_Y.0, true)), Action::None);
+        assert_eq!(nums(&ed), vec![1, 2]);
+        assert_eq!(ed.next_number(), 3);
+
+        // Undo #2 then stamp a fresh dot -> must receive #2 and clear stale redo (#3).
+        assert_eq!(ed.input(Input::Key(VK_Z.0, true)), Action::None);
+        assert_eq!(ed.input(Input::Down((170, 120))), Action::None);
+        assert_eq!(ed.input(Input::Up((170, 120))), Action::None);
+        assert_eq!(nums(&ed), vec![1, 2]);
+        assert!(ed.redo.is_empty());
+
+        // Undoing everything restores #1 as next and exact original pixels.
+        assert_eq!(ed.input(Input::Key(VK_Z.0, true)), Action::None);
+        assert_eq!(ed.input(Input::Key(VK_Z.0, true)), Action::None);
+        assert_eq!(ed.next_number(), 1);
+        assert_eq!(ed.finish().unwrap().0.bgra, orig.bgra);
+        Ok(())
+    }
+
+    #[test]
+    fn color_cycling_wheel_thickness_and_highlighter_keep_old_marks_independent_and_preserve_redaction() -> windows::core::Result<()> {
+        let mut ed = editor(single_screen())?;
+        ed.selection = Area { x: 40, y: 40, w: 260, h: 160 };
+
+        // Color cycling via C and toolbar button wraps cleanly across all palette entries.
+        assert_eq!(ed.ink_color, 0);
+        let bar = ed.toolbar();
+        for expected in 1..ink::PALETTE.len() {
+            assert_eq!(ed.input(Input::Key(VK_C.0, false)), Action::None);
+            assert_eq!(ed.ink_color, expected);
+        }
+        assert_eq!(ed.input(Input::Down(button_center(bar, Action::Color))), Action::None);
+        assert_eq!(ed.ink_color, 0);
+
+        // Draw Rect #1 in color 0, default width; then switch to color 2 and thicker width for Rect #2.
+        assert_eq!(ed.input(Input::Key(VK_R.0, false)), Action::None);
+        let w0 = ed.brush_width;
+        assert_eq!(ed.input(Input::Down((60, 60))), Action::None);
+        assert_eq!(ed.input(Input::Move((110, 100))), Action::None);
+        assert_eq!(ed.input(Input::Up((110, 100))), Action::None);
+
+        assert_eq!(ed.input(Input::Key(VK_C.0, false)), Action::None);
+        assert_eq!(ed.input(Input::Key(VK_C.0, false)), Action::None);
+        assert_eq!(ed.ink_color, 2);
+        assert_eq!(ed.input(Input::Wheel(360, (120, 100), false)), Action::None);
+        assert_eq!(ed.input(Input::Wheel(360, (120, 100), false)), Action::None);
+        assert!(ed.brush_width > w0);
+        assert_eq!(ed.input(Input::Down((130, 60))), Action::None);
+        assert_eq!(ed.input(Input::Move((180, 100))), Action::None);
+        assert_eq!(ed.input(Input::Up((180, 100))), Action::None);
+
+        // Old mark retains its own color (0) and width (w0), independent of new mark (color 2, wider).
+        assert_eq!(ed.marks[0], Mark::Rect { a: (20, 20), b: (70, 60), scale: 1.0, width: w0, color: 0 });
+        assert_eq!(ed.marks[1], Mark::Rect { a: (90, 20), b: (140, 60), scale: 1.0, width: ed.brush_width, color: 2 });
+        let img = ed.finish().unwrap().0;
+        assert_eq!(pixel(&img, 45, 20), ink::swatch(0).bgra);
+        assert_eq!(pixel(&img, 115, 20), ink::swatch(2).bgra);
+
+        // Switch to Highlighter (H), adjust width by wheel, verify preview == committed,
+        // and verify redaction over highlighter / highlighter over redaction never restores original pixels.
+        assert_eq!(ed.input(Input::Key(VK_H.0, false)), Action::None);
+        assert_eq!(ed.tool, Tool::Highlight);
+        let hw0 = ed.highlight_width;
+        assert_eq!(ed.input(Input::Wheel(120, (100, 100), false)), Action::None);
+        assert!(ed.highlight_width > hw0);
+        assert_eq!(ed.input(Input::Down((60, 130))), Action::None);
+        assert_eq!(ed.input(Input::Move((220, 130))), Action::None);
+        assert_eq!(ed.input(Input::Move((120, 130))), Action::None);
+        let (hr, htile) = ed.preview().unwrap();
+        assert_eq!(ed.input(Input::Up((120, 130))), Action::None);
+        let after_hl = ed.finish().unwrap().0;
+        assert_eq!(FrozenFrame::region(&after_hl, Area { x: hr.x - ed.selection.x, y: hr.y - ed.selection.y, ..hr }), Some(htile));
+
+        // Redact over part of the highlight must be solid REDACT with zero leak.
+        assert_eq!(ed.input(Input::Key(VK_D.0, false)), Action::None);
+        assert_eq!(ed.input(Input::Down((90, 120))), Action::None);
+        assert_eq!(ed.input(Input::Move((150, 145))), Action::None);
+        assert_eq!(ed.input(Input::Up((150, 145))), Action::None);
+        let after_redact = ed.finish().unwrap().0;
+        for y in 80..=105 {
+            for x in 50..=110 {
+                assert_eq!(pixel(&after_redact, x, y), REDACT);
+            }
+        }
+
+        // Plain 'c' while typing text must insert 'c', never cycle color; Ctrl+C outside typing still copies.
+        let saved_color = ed.ink_color;
+        assert_eq!(ed.input(Input::Key(VK_T.0, false)), Action::None);
+        assert_eq!(ed.input(Input::Down((60, 150))), Action::None);
+        assert!(ed.typing.is_some());
+        assert_eq!(ed.input(Input::Char('c')), Action::None);
+        assert_eq!(ed.input(Input::Key(VK_C.0, false)), Action::None);
+        assert_eq!(ed.ink_color, saved_color);
+        assert_eq!(ed.typing.as_ref().unwrap().text(), "c");
+        assert_eq!(ed.input(Input::Key(VK_RETURN.0, false)), Action::None);
+        assert!(ed.typing.is_none());
+        assert_eq!(ed.input(Input::Key(VK_C.0, true)), Action::Copy);
         Ok(())
     }
 }

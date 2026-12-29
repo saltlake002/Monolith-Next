@@ -52,6 +52,7 @@ pub enum Ev {
     Settings(u32),
     Control,
     Capture(i32),
+    PinMenu(isize),
     Snip(isize, crate::capture::Input),
     Display,
     /// Woke up from sleep.

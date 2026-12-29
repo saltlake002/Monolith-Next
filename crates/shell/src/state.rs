@@ -37,6 +37,8 @@ pub enum What {
 pub enum Menu {
     File(String),
     Bar,
+    Pins(Vec<crate::capture::manager::PinInfo>),
+    Pin(crate::capture::manager::PinInfo),
     Stash(u64),
 }
 
@@ -88,6 +90,7 @@ pub type Change = Rc<dyn Fn(&mut Config)>;
 /// What happens when something is clicked.
 #[derive(Clone)]
 pub enum Act {
+    PinCommand(crate::capture::manager::Command),
     None,
     Open(What),
     Toggle(What),

@@ -1,4 +1,5 @@
 //! Right-click menus.
+use crate::capture::manager::{Command, Op};
 use crate::state::*;
 use crate::ui::*;
 use smooth_compose::painter::Shared;
@@ -24,6 +25,7 @@ fn items(st: &State, m: &Menu) -> Vec<Option<Item>> {
         }
         Menu::Bar => vec![
             i(g::PICTURE, tr("Screenshot"), Act::Capture),
+            i(g::PIN, tr("Manage pins"), Act::PinCommand(Command::Manage)),
             i(g::STASH, tr("Clipboard"), Act::Open(What::Clips)),
             i(g::PICKER, tr("Colour picker"), Act::ColorPicker),
             i(g::SEARCH, tr("Search"), Act::Open(What::Start)),
@@ -33,6 +35,49 @@ fn items(st: &State, m: &Menu) -> Vec<Option<Item>> {
             None,
             i(g::CLOSE, tr("Quit"), Act::Quit),
         ],
+        Menu::Pin(pin) => {
+            let act = |op| Act::PinCommand(Command::One(pin.id, op));
+            vec![
+                i(g::COPY, tr("Copy"), act(Op::Copy)),
+                i(g::EDIT, tr("Draw on it"), act(Op::Edit)),
+                i(g::FOLDER, tr("Save PNG"), act(Op::Save)),
+                None,
+                i(g::PIN, if pin.locked { tr("Unlock position") } else { tr("Freeze position") }, act(Op::Lock)),
+                i(g::WINDOW, if pin.through { tr("Restore mouse input") } else { tr("Click-through") }, act(Op::Through)),
+                i(g::STASH, &format!("{} {} → {}", tr("Group"), pin.group_name(), char::from(b'A' + (pin.group + 1) % 3)), act(Op::NextGroup)),
+                i(g::SCREEN, tr("Manage pins"), Act::PinCommand(Command::Manage)),
+                None,
+                bad(g::CLOSE, tr("Close pin"), act(Op::Close)),
+            ]
+        }
+        Menu::Pins(pins) => {
+            let mut rows = Vec::new();
+            for group in 0..3 {
+                let mut members = pins.iter().filter(|p| p.group == group).peekable();
+                let Some(first) = members.peek() else {
+                    continue;
+                };
+                if !rows.is_empty() {
+                    rows.push(None);
+                }
+                let title = if pins.iter().filter(|p| p.group == group).all(|p| p.hidden) { tr("Show group") } else { tr("Hide group") };
+                rows.push(i(g::SCREEN, &format!("{} {}", title, first.group_name()), Act::PinCommand(Command::Group(group))));
+                for p in members {
+                    let mut label = format!("#{}   {} × {}", p.id, p.w, p.h);
+                    if p.hidden {
+                        label.push_str(&format!(" · {}", tr("Hidden")));
+                    }
+                    if p.locked {
+                        label.push_str(&format!(" · {}", tr("Lock")));
+                    }
+                    if p.through {
+                        label.push_str(&format!(" · {}", tr("Click-through")));
+                    }
+                    rows.push(i(g::PICTURE, &label, Act::Open(What::Menu(Menu::Pin(*p)))));
+                }
+            }
+            rows
+        }
         Menu::Stash(id) => {
             let Some(x) = st.stash.items.iter().find(|i| i.id == *id) else { return vec![] };
             let mut v = vec![
@@ -104,13 +149,14 @@ mod tests {
         let look = smooth_platform::util::SystemLook { transparency: true, animations: true, h24: true, locale: smooth_core::i18n::Locale::En };
         let st = State::new(Default::default(), look);
         let entries: Vec<Item> = items(&st, &Menu::Bar).into_iter().flatten().collect();
-        assert_eq!(entries.len(), 7);
+        assert_eq!(entries.len(), 8);
+        assert!(matches!(entries[1].act, Act::PinCommand(Command::Manage)));
         assert!(matches!(entries[0].act, Act::Capture));
-        assert!(matches!(entries[1].act, Act::Open(What::Clips)));
-        assert!(matches!(entries[2].act, Act::ColorPicker));
-        assert!(matches!(entries[3].act, Act::Open(What::Start)));
-        assert!(matches!(entries[4].act, Act::Open(What::Settings(Page::Display))));
-        assert!(matches!(entries[5].act, Act::Open(What::Settings(Page::General))));
-        assert!(matches!(entries[6].act, Act::Quit));
+        assert!(matches!(entries[2].act, Act::Open(What::Clips)));
+        assert!(matches!(entries[3].act, Act::ColorPicker));
+        assert!(matches!(entries[4].act, Act::Open(What::Start)));
+        assert!(matches!(entries[5].act, Act::Open(What::Settings(Page::Display))));
+        assert!(matches!(entries[6].act, Act::Open(What::Settings(Page::General))));
+        assert!(matches!(entries[7].act, Act::Quit));
     }
 }

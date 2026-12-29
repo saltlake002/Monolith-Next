@@ -68,6 +68,7 @@ impl App {
             _ => None,
         };
         match a {
+            Act::PinCommand(cmd) => self.pin_command(cmd, at),
             Act::None | Act::Slide(_) => {}
             Act::Open(What::Menu(m)) => {
                 // A menu of the bar has nothing to do with the panel that is open next to it.

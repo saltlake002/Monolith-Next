@@ -165,6 +165,12 @@ unsafe extern "system" fn proc(h: HWND, m: u32, w: WPARAM, l: LPARAM) -> LRESULT
             }
             WM_CAPTURECHANGED => Input::Lost,
             WM_KILLFOCUS | WM_CANCELMODE => Input::Interrupted,
+            WM_RBUTTONDOWN if is_pin(h) => return LRESULT(0),
+            WM_RBUTTONUP if is_pin(h) && !win::held(VK_SHIFT) => {
+                win::push(win::Ev::PinMenu(id(h)));
+                return LRESULT(0);
+            }
+            WM_RBUTTONUP if is_pin(h) => Input::Cancel,
             WM_CLOSE | WM_RBUTTONDOWN => Input::Cancel,
             WM_DISPLAYCHANGE => {
                 win::push(win::Ev::Display);
@@ -438,7 +444,7 @@ fn gicon(p: &smooth_compose::Painter, glyph: char, r: smooth_core::Rect, size: f
     p.icon(glyph, r, size, col);
 }
 
-fn draw_tool_glyph(p: &smooth_compose::Painter, tool: Tool, box_r: smooth_core::Rect, col: smooth_core::color::Color) {
+fn draw_tool_glyph(p: &smooth_compose::Painter, tool: Tool, box_r: smooth_core::Rect, col: smooth_core::color::Color, next_num: u32) {
     use crate::ui::g;
     use smooth_compose::Align;
     use smooth_core::{color::Color, rect};
@@ -472,6 +478,17 @@ fn draw_tool_glyph(p: &smooth_compose::Painter, tool: Tool, box_r: smooth_core::
         }
         Tool::Brush => {
             gicon(p, g::EDIT, box_r, 13.0, col);
+        }
+        Tool::Highlight => {
+            gicon(p, '\u{E7E6}', box_r, 12.5, col);
+        }
+        Tool::Number => {
+            let r = 6.0;
+            p.arc(cx, cy + 0.7, r, 1.35, 0.0, 1.0, shadow);
+            p.arc(cx, cy, r, 1.35, 0.0, 1.0, col);
+            let label = next_num.min(99).to_string();
+            let fs = if next_num >= 10 { 7.8 } else { 9.2 };
+            gtext(p, &label, rect(cx - r, cy - r - 0.3, r * 2.0, r * 2.0), fs, 700, Align::Center, col);
         }
         Tool::Text => {
             gtext(p, "T", box_r.offset(0.0, -0.5), 14.0, 700, Align::Center, col);
@@ -624,6 +641,9 @@ impl Editor {
                 }
                 return;
             }
+            let next_num = self.next_number();
+            let pill_h = (area.h - 10.0).clamp(16.0, 36.0);
+            let inset_y = ((area.h - pill_h) * 0.5).max(2.0);
             for (act, label, r) in bar.buttons() {
                 let selected = act == Action::Pick(self.tool);
                 let hover = self.hover == Some(act);
@@ -637,13 +657,13 @@ impl Editor {
 
                 // Concentric inner pill geometry (`outer R = 23`, `inset = 5` -> `inner R = 18`).
                 let inner = match act {
-                    Action::Pick(_) | Action::Undo | Action::Redo | Action::Close(_) => {
-                        let d = (area.h - 10.0).min(cell.w - if has_div { 5.0 } else { 3.0 }).max(18.0);
-                        let cx = cell.cx() + if has_div { 1.2 } else { 0.0 };
+                    Action::Pick(_) | Action::Color | Action::Undo | Action::Redo | Action::Close(_) => {
+                        let d = pill_h.min(cell.w - if has_div { 4.0 } else { 2.0 }).max(18.0);
+                        let cx = cell.cx() + if has_div { 1.0 } else { 0.0 };
                         rect(cx - d * 0.5, area.cy() - d * 0.5, d, d)
                     }
-                    Action::Copy => cell.inset(1.0, 5.0),
-                    _ => cell.inset(2.0, 5.0),
+                    Action::Copy => cell.inset(1.0, inset_y),
+                    _ => cell.inset(2.0, inset_y),
                 };
                 let radius = inner.h * 0.5;
 
@@ -669,32 +689,41 @@ impl Editor {
                 };
 
                 match act {
-                    Action::Pick(tool) => draw_tool_glyph(p, tool, inner, fg),
-                    Action::Undo => gicon(p, '\u{E7A7}', inner, 14.0, fg),
-                    Action::Redo => gicon(p, '\u{E7A6}', inner, 14.0, fg),
-                    Action::Close(_) => gicon(p, g::CLOSE, inner, 12.0, fg),
+                    Action::Pick(tool) => draw_tool_glyph(p, tool, inner, fg, next_num),
+                    Action::Color => {
+                        let sw = ink::swatch(self.ink_color);
+                        let dot = rgb(sw.rgb);
+                        let cx = inner.cx();
+                        let cy = inner.cy();
+                        p.circle(cx, cy + 0.7, 6.6, Color::BLACK.alpha(0.38));
+                        p.circle(cx, cy, 6.4, white.alpha(if hover { 0.98 } else { 0.86 }));
+                        p.circle(cx, cy, 4.9, dot);
+                    }
+                    Action::Undo => gicon(p, '\u{E7A7}', inner, 13.5, fg),
+                    Action::Redo => gicon(p, '\u{E7A6}', inner, 13.5, fg),
+                    Action::Close(_) => gicon(p, g::CLOSE, inner, 11.5, fg),
                     Action::Ocr => {
                         let tw = p.measure("OCR", 11.5, 600);
-                        let total = 13.0 + 3.5 + tw;
+                        let total = 12.0 + 3.0 + tw;
                         let x0 = inner.cx() - total * 0.5;
-                        gicon(p, g::TEXT, rect(x0, inner.y, 13.0, inner.h), 12.0, fg);
-                        gtext(p, "OCR", rect(x0 + 16.5, inner.y, tw + 2.0, inner.h), 11.5, 600, Align::Left, fg);
+                        gicon(p, g::TEXT, rect(x0, inner.y, 12.0, inner.h), 11.5, fg);
+                        gtext(p, "OCR", rect(x0 + 15.0, inner.y, tw + 2.0, inner.h), 11.5, 600, Align::Left, fg);
                     }
                     Action::Pin => {
-                        let tw = p.measure(label, 12.0, 500);
-                        let total = 13.0 + 3.5 + tw;
+                        let tw = p.measure(label, 11.5, 500);
+                        let total = 12.0 + 3.0 + tw;
                         let x0 = inner.cx() - total * 0.5;
-                        gicon(p, g::PIN, rect(x0, inner.y, 13.0, inner.h), 12.0, fg);
-                        gtext(p, label, rect(x0 + 16.5, inner.y, tw + 2.0, inner.h), 12.0, 500, Align::Left, fg);
+                        gicon(p, g::PIN, rect(x0, inner.y, 12.0, inner.h), 11.5, fg);
+                        gtext(p, label, rect(x0 + 15.0, inner.y, tw + 2.0, inner.h), 11.5, 500, Align::Left, fg);
                     }
                     Action::Copy => {
-                        let tw = p.measure(label, 12.5, 600);
-                        let total = 13.5 + 4.0 + tw;
+                        let tw = p.measure(label, 12.0, 600);
+                        let total = 12.5 + 3.5 + tw;
                         let x0 = inner.cx() - total * 0.5;
-                        p.icon(g::COPY, rect(x0, inner.y, 13.5, inner.h), 12.5, obsidian);
-                        p.text(label, rect(x0 + 17.5, inner.y, tw + 2.0, inner.h), TextStyle { size: 12.5, weight: 600, align: Align::Left, color: obsidian, wrap: false });
+                        p.icon(g::COPY, rect(x0, inner.y, 12.5, inner.h), 12.0, obsidian);
+                        p.text(label, rect(x0 + 16.0, inner.y, tw + 2.0, inner.h), TextStyle { size: 12.0, weight: 600, align: Align::Left, color: obsidian, wrap: false });
                     }
-                    _ => gtext(p, label, inner, 12.0, 500, Align::Center, fg),
+                    _ => gtext(p, label, inner, 11.5, 500, Align::Center, fg),
                 }
             }
         })
@@ -720,12 +749,11 @@ impl Editor {
         }
     }
 
-    fn draw_badge(&self, dc: HDC, badge: Area, label: &str, is_error: bool) {
+    fn draw_badge(&self, dc: HDC, badge: Area, label: &str, dot: Option<smooth_core::color::Color>) {
         use smooth_compose::Align;
         use smooth_core::color::{rgb, Color};
         let k = self.scale();
         let white = Color::WHITE;
-        let amber = rgb(0xfbbf24);
         let settled = self.drag.is_none() && self.selection.valid();
 
         let overlay = self.gfx.offscreen(badge.w as u32, badge.h as u32, k, |p| {
@@ -736,11 +764,12 @@ impl Editor {
                 p.fill_gradient(area, rad, &[(0.0, rgb(0x0b0d13).alpha(0.86)), (1.0, rgb(0x141822).alpha(0.76))], false);
             }
             p.stroke_gradient(area.inset(0.4, 0.4), rad - 0.4, 0.85, &[(0.0, white.alpha(0.28)), (0.5, white.alpha(0.06)), (1.0, white.alpha(0.16))], false);
-            if is_error {
+            if let Some(dot_col) = dot {
                 let tw = p.measure(label, 12.0, 600);
-                let x0 = (area.cx() - (tw + 12.0) * 0.5).max(8.0);
-                p.circle(x0 + 3.5, area.cy(), 3.0, amber);
-                gtext(p, label, smooth_core::rect(x0 + 11.0, 0.0, area.w - x0 - 15.0, area.h), 12.0, 600, Align::Left, white);
+                let x0 = (area.cx() - (tw + 14.0) * 0.5).max(8.0);
+                p.circle(x0 + 4.0, area.cy(), 4.1, white.alpha(0.55));
+                p.circle(x0 + 4.0, area.cy(), 3.2, dot_col);
+                gtext(p, label, smooth_core::rect(x0 + 12.0, 0.0, (area.w - x0 - 16.0).max(1.0), area.h), 12.0, 600, Align::Left, white);
             } else {
                 gtext(p, label, area, 12.0, 600, Align::Center, white.alpha(0.94));
             }
@@ -793,7 +822,7 @@ impl Editor {
 
         // Layer 2: live rasterized text over the translucent plate.
         if !display.is_empty() {
-            ink::draw_text(&self.gfx, &mut tile, rel_origin, draft.at, &display, draft.size, draft.scale);
+            ink::draw_text_colored(&self.gfx, &mut tile, rel_origin, draft.at, &display, draft.size, draft.scale, draft.color);
         }
 
         // Layer 3: crisp editing frame, selection, IME preedit underline, and caret ON TOP.
@@ -856,7 +885,7 @@ impl Editor {
         let badge = Area { x, y, w, h };
         let bar = self.toolbar();
         if bar.overlap(badge) == 0 && badge.overlap(snap) == 0 {
-            self.draw_badge(dc, badge, &dim, false);
+            self.draw_badge(dc, badge, &dim, None);
         }
         unsafe {
             let outer = Area {
@@ -871,7 +900,7 @@ impl Editor {
             FrameRect(dc, &rect(snap), HBRUSH(GetStockObject(DC_BRUSH).0));
         }
         if bar.overlap(badge) == 0 && badge.overlap(snap) != 0 {
-            self.draw_badge(dc, badge, &dim, false);
+            self.draw_badge(dc, badge, &dim, None);
         }
     }
 
@@ -882,6 +911,13 @@ impl Editor {
         if let Some(act) = self.hover {
             if let Some((_, label, _)) = edit::BUTTONS.iter().find(|(a, _, _)| *a == act) {
                 return match act {
+                    Action::Color => format!("颜色：{} (C 切换)", ink::swatch(self.ink_color).name),
+                    Action::Pick(Tool::Highlight) => "荧光笔 (H) · 滚轮调粗 · C换色".into(),
+                    Action::Pick(Tool::Number) => format!("编号 #{} (N) · 滚轮调大小 · C换色", self.next_number()),
+                    Action::Pick(Tool::Rect) => "矩形 (R) · 滚轮调粗 · C换色".into(),
+                    Action::Pick(Tool::Arrow) => "箭头 (A) · 滚轮调粗 · C换色".into(),
+                    Action::Pick(Tool::Brush) => "画笔 (P) · 滚轮调粗 · C换色".into(),
+                    Action::Pick(Tool::Text) => "文字 (T) · 滚轮调字号 · C换色".into(),
                     Action::Ocr => "OCR 识别文字 (O)".into(),
                     Action::Scroll if self.snap_gen == 0 => "贴图编辑不支持长截图".into(),
                     Action::Scroll => "长截图 (L) · 下滚停稳后自动拼接".into(),
@@ -897,6 +933,48 @@ impl Editor {
         dim.to_string()
     }
 
+    fn draw_words(&self, dc: HDC, read: &words::Reading) {
+        let a = self.selection;
+        let k = self.scale();
+        unsafe {
+            let tint = Buffer::new(dc, 1, 1).ok();
+            if let Some(src) = &tint {
+                let _ = SetPixelV(src.dc, 0, 0, COLORREF(0xff9933));
+            }
+            let brush = HBRUSH(GetStockObject(DC_BRUSH).0);
+            for (i, w) in read.words.iter().enumerate() {
+                if w.w == 0 || w.h == 0 {
+                    continue;
+                }
+                let (x, y) = (a.x + w.x, a.y + w.y);
+                let chosen = read.chosen.contains(&i);
+                if let Some(src) = tint.as_ref().filter(|_| chosen) {
+                    let _ = AlphaBlend(dc, x, y, w.w, w.h, src.dc, 0, 0, 1, 1, BLENDFUNCTION { SourceConstantAlpha: 88, ..Default::default() });
+                }
+                SetDCBrushColor(dc, COLORREF(if chosen { 0xff9933 } else { 0x998b80 }));
+                let h = if chosen { (k * 2.).round() as i32 } else { 1 };
+                FillRect(dc, &rect(Area { x, y: y + w.h - h, w: w.w, h }), brush);
+            }
+        }
+        let [bar, copy, back] = read.bar(self);
+        let inset = (5. * k) as i32;
+        let status = if read.busy {
+            "剪贴板繁忙，请重试".into()
+        } else if read.words.is_empty() {
+            "正在本地识别文字…".into()
+        } else if bar.w as f32 / k < 385. {
+            format!("已选 {}/{}", read.chosen.len(), read.words.len())
+        } else {
+            format!("拖选文字 · 双击选行   {}/{}", read.chosen.len(), read.words.len())
+        };
+        pill(dc, bar, 0x29241f);
+        text(dc, Area { w: copy.x - bar.x, ..bar }, &status, 0xffffff);
+        if !read.words.is_empty() {
+            pill(dc, Area { x: copy.x + inset, y: copy.y + inset, w: copy.w - 2 * inset, h: copy.h - 2 * inset }, 0xf6b16b);
+            text(dc, copy, "复制", 0x231810);
+        }
+        text(dc, back, "返回", 0xffffff);
+    }
     fn draw_selection(&self, dc: HDC) {
         let a = self.selection;
         let k = self.scale();
@@ -916,15 +994,26 @@ impl Editor {
         if let Some(draft) = &self.typing {
             self.draw_typing(dc, draft);
         }
+        if let Some(read) = &self.words {
+            self.draw_words(dc, read);
+            return;
+        }
         let dim = format!("{} × {}", a.w, a.h);
         let badge_label = self.badge_text(&dim);
         let is_error = self.error.is_some();
+        let badge_dot = if is_error {
+            Some(smooth_core::color::rgb(0xfbbf24))
+        } else if self.hover == Some(Action::Color) || (self.hover.is_none() && self.hint.is_some() && (self.tool.uses_color() || self.tool == Tool::Select)) {
+            Some(smooth_core::color::rgb(ink::swatch(self.ink_color).rgb))
+        } else {
+            None
+        };
         let badge = if matches!(self.drag, Some(Drag::Stroke(_))) {
             None
         } else {
             let (screen, _) = self.layout.screen(a);
             let h = ((28. * k).round() as i32).min(screen.h).max(2);
-            let text_w = self.gfx.shared.measure(&badge_label, 12.0, 600, None).0 + if is_error { 38.0 } else { 26.0 };
+            let text_w = self.gfx.shared.measure(&badge_label, 12.0, 600, None).0 + if badge_dot.is_some() { 38.0 } else { 26.0 };
             let w = ((text_w.max(108.0) * k).round() as i32).min(screen.w).max(2);
             let x = a.x.clamp(screen.x, (screen.x + screen.w - w).max(screen.x));
             let y = (a.y - h - 10).clamp(screen.y, (screen.y + screen.h - h).max(screen.y));
@@ -945,7 +1034,7 @@ impl Editor {
         // When the badge sits outside the selection, draw its optical shadow first so the selection
         // border and corner handles stay crisp and unbroken along the top edge.
         if let Some(b) = badge.filter(|b| b.overlap(a) == 0) {
-            self.draw_badge(dc, b, &badge_label, is_error);
+            self.draw_badge(dc, b, &badge_label, badge_dot);
         }
         unsafe {
             let outer = Area { x: (a.x - 1).max(0), y: (a.y - 1).max(0), w: (a.w + 2).min(self.layout.bounds.w - (a.x - 1).max(0)), h: (a.h + 2).min(self.layout.bounds.h - (a.y - 1).max(0)) };
@@ -963,7 +1052,7 @@ impl Editor {
             }
         }
         if let Some(b) = badge.filter(|b| b.overlap(a) != 0) {
-            self.draw_badge(dc, b, &badge_label, is_error);
+            self.draw_badge(dc, b, &badge_label, badge_dot);
         }
     }
     /// Make the frozen desktop interactive before doing any toolbar optics.
@@ -993,12 +1082,12 @@ impl Editor {
             SetBkMode(dc, TRANSPARENT);
             let font = CreateFontW(-(14. * self.scale()) as i32, 0, 0, 0, 500, 0, 0, 0, DEFAULT_CHARSET, OUT_DEFAULT_PRECIS, CLIP_DEFAULT_PRECIS, CLEARTYPE_QUALITY, 0, w!("Microsoft YaHei UI"));
             let old = SelectObject(dc, font.into());
-            if self.drag.is_none() {
+            if self.drag.is_none() && self.words.is_none() {
                 self.draw_bar(dc);
             }
             if self.selection.valid() {
                 let saved = SaveDC(dc);
-                if self.drag.is_none() {
+                if self.drag.is_none() && self.words.is_none() {
                     let a = self.toolbar();
                     ExcludeClipRect(dc, a.x, a.y, a.x + a.w, a.y + a.h);
                 }
@@ -1213,9 +1302,11 @@ mod tests {
         assert!(ed.toolbar().x >= 400);
         assert!(ed.controls(ed.toolbar()).is_ok());
         for mark in [
-            Mark::Rect { a: (95, 59), b: (407, 201), scale: ed.scale() },
-            Mark::Arrow { a: (562, 35), b: (430, 103), scale: ed.scale() },
-            Mark::Brush { points: vec![(620, 48), (680, 92), (740, 62)], scale: ed.scale(), width: 4.0 },
+            Mark::Rect { a: (95, 59), b: (407, 201), scale: ed.scale(), width: 3.5, color: 0 },
+            Mark::Arrow { a: (562, 35), b: (430, 103), scale: ed.scale(), width: 4.5, color: 3 },
+            Mark::Brush { points: vec![(620, 48), (680, 92), (740, 62)], scale: ed.scale(), width: 4.0, color: 2 },
+            Mark::Highlight { points: vec![(120, 210), (340, 210), (220, 210)], scale: ed.scale(), width: 20.0, color: 1 },
+            Mark::Number { at: (780, 120), num: 1, scale: ed.scale(), size: 22.0, color: 4 },
             Mark::Mosaic { points: vec![(460, 150), (580, 175)], scale: ed.scale(), block: 12, radius: 18.0 },
             Mark::Redact { a: (135, 109), b: (363, 149) },
         ] {
@@ -1227,7 +1318,7 @@ mod tests {
             let flat = ed.finish().unwrap();
             assert_eq!(FrozenFrame::region(flat.pixels(), Area { x: r.x - ed.selection.x, y: r.y - ed.selection.y, ..r }), Some(tile));
         }
-        ed.append(Mark::Text { at: (600, 195), text: "Monolith 文字标注".into(), scale: ed.scale(), size: 18.0 });
+        ed.append(Mark::Text { at: (600, 195), text: "Monolith 文字标注".into(), scale: ed.scale(), size: 18.0, color: 1 });
         ed.tool = Tool::Mosaic;
         ed.draw(ed.canvas.dc);
         let out = ed.finish().unwrap();
@@ -1374,6 +1465,41 @@ mod tests {
         assert!(!unsafe { IsWindow(Some(hw)) }.as_bool());
         assert_eq!(Arc::strong_count(&image), 1);
         assert_eq!(image.pixels(), &snapshot);
+        Ok(())
+    }
+
+    #[test]
+    fn narrow_toolbar_renders_color_swatch_and_hints_cleanly() -> Result<()> {
+        let monitor = Monitor { id: 1, name: "narrow".into(), x: 0, y: 0, w: 400, h: 300, scale: 1.5, primary: true };
+        let layout = Layout::new(vec![monitor]).unwrap();
+        let frame = FrozenFrame(Pixels { w: 400, h: 300, bgra: [140, 150, 160, 255].repeat(400 * 300) });
+        let window = Window::new(layout.bounds, false)?;
+        let mut ed = Editor::new(window, layout, frame, 0, crate::test_gfx()?)?;
+        ed.selection = Area { x: 20, y: 20, w: 340, h: 200 };
+
+        let bar = ed.toolbar();
+        assert_eq!(bar.w, 400);
+        let first = ed.controls(bar)?;
+
+        // Switching color updates the rendered toolbar color dot and badge hint text.
+        assert_eq!(ed.input(Input::Key(VK_C.0, false)), Action::None);
+        assert_eq!(ed.ink_color, 1);
+        let second = ed.controls(bar)?;
+        assert_ne!(first, second);
+
+        ed.hover = Some(Action::Color);
+        assert!(ed.badge_text("340 × 200").contains(ink::swatch(1).name));
+        ed.hover = Some(Action::Pick(Tool::Highlight));
+        assert!(ed.badge_text("340 × 200").contains("荧光笔"));
+        ed.hover = Some(Action::Pick(Tool::Number));
+        assert!(ed.badge_text("340 × 200").contains("#1"));
+        ed.hover = None;
+
+        // Live typing preview renders cleanly with non-default color.
+        ed.tool = Tool::Text;
+        ed.typing = Some(TextDraft::new((24, 24), 20.0, ed.scale(), ed.ink_color));
+        ed.typing.as_mut().unwrap().active().insert("Color");
+        ed.draw(ed.canvas.dc);
         Ok(())
     }
 }

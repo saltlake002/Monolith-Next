@@ -850,6 +850,7 @@ impl App {
             }
             Ev::Capture(id) if self.capture_binding.accepts(id) => self.request_capture(),
             Ev::Capture(_) => {}
+            Ev::PinMenu(h) => self.open_pin_menu(h),
             Ev::Snip(h, e) => {
                 let was = self.capture.editing();
                 self.capture_event(h, e);
@@ -1169,6 +1170,7 @@ impl App {
             }
             Msg::Picked(p) => self.picked(p),
             Msg::SnapControls(gen, extra) => self.capture.merge_uia(gen, extra),
+            Msg::Words(id, words) => self.words_ready(id, words),
             Msg::OcrResult(text) => self.ocr_result(text),
         }
     }

@@ -48,6 +48,7 @@ pub enum Msg {
     Picked(Option<(Color, i32, i32, bool)>),
     /// UI Automation control bounds for active screenshot capture session.
     SnapControls(u64, Vec<(isize, Vec<os::snap::SnapRect>)>),
+    Words(u64, Option<Vec<smooth_platform::ocr::Word>>),
     OcrResult(Option<String>),
 }
 

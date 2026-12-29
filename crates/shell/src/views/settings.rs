@@ -216,6 +216,8 @@ fn rows(l: &mut List, p: Page) {
             l.button(tr("Screenshot"), &capture_status(st.capture_key), tr("Open"), Act::Capture);
             l.note(tr("Before selecting, press Tab to include other screens. Press Ctrl + X or F3 to pin, or Enter to copy."));
             l.note(tr("Press L and scroll down. Pause to stitch automatically, Space to retry, Enter to copy."));
+            l.note(tr("O selects recognized text, H highlights, N numbers and C changes colour."));
+            l.note(tr("Right-click a pin for tools or the island to manage hidden and click-through pins."));
             l.note(tr("On a pin, Ctrl + click edits the original, middle-click copies and Shift + middle-click saves a PNG."));
             l.section(tr("Focus"));
             l.pick(tr("Length"), "", picks!(cfg.home.focus_minutes, home.focus_minutes; "15" => 15, "25" => 25, "45" => 45, "60" => 60, "90" => 90));

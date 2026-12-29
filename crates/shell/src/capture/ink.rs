@@ -1,4 +1,4 @@
-//! Capture annotation rasterizers (rect, arrow, freehand brush, mosaic, opaque redact, DirectWrite text).
+//! Capture annotation rasterizers (rect, arrow, freehand brush, highlighter, numbered badge, mosaic, opaque redact, DirectWrite text).
 use super::{Area, Pixels, Point};
 use smooth_compose::{Align, Gfx, TextStyle};
 use smooth_core::{
@@ -6,9 +6,31 @@ use smooth_core::{
     rect,
 };
 
+/// Selectable annotation ink swatch (BGRA byte order for software rasterizers + 24-bit RGB for Direct2D).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) struct InkSwatch {
+    pub(super) name: &'static str,
+    pub(super) rgb: u32,
+    pub(super) bgra: [u8; 4],
+    pub(super) dark_text: bool,
+}
+
 // Vivid coral red (#ff524b) and opaque redaction fill (#0b0d12) in BGRA byte order.
 const CORAL: [u8; 4] = [0x4b, 0x52, 0xff, 0xff];
 const REDACT: [u8; 4] = [0x12, 0x0d, 0x0b, 0xff];
+const HIGHLIGHT_ALPHA: f32 = 0.38;
+
+pub(super) const PALETTE: [InkSwatch; 5] = [
+    InkSwatch { name: "珊瑚红", rgb: 0xff524b, bgra: CORAL, dark_text: false },
+    InkSwatch { name: "明黄", rgb: 0xfbbf24, bgra: [0x24, 0xbf, 0xfb, 0xff], dark_text: true },
+    InkSwatch { name: "翠绿", rgb: 0x22c55e, bgra: [0x5e, 0xc5, 0x22, 0xff], dark_text: false },
+    InkSwatch { name: "天蓝", rgb: 0x3b82f6, bgra: [0xf6, 0x82, 0x3b, 0xff], dark_text: false },
+    InkSwatch { name: "亮紫", rgb: 0xa855f7, bgra: [0xf7, 0x55, 0xa8, 0xff], dark_text: false },
+];
+
+pub(super) fn swatch(index: usize) -> InkSwatch {
+    PALETTE[index % PALETTE.len()]
+}
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(super) enum Tool {
@@ -16,9 +38,17 @@ pub(super) enum Tool {
     Rect,
     Arrow,
     Brush,
+    Highlight,
+    Number,
     Text,
     Mosaic,
     Redact,
+}
+
+impl Tool {
+    pub(super) fn uses_color(self) -> bool {
+        matches!(self, Self::Rect | Self::Arrow | Self::Brush | Self::Highlight | Self::Number | Self::Text)
+    }
 }
 
 /// Rasterizes a two-endpoint annotation (`Rect`, `Arrow`, `Redact`) onto an opaque BGRA buffer.
@@ -29,21 +59,49 @@ pub(super) fn draw(dst: &mut Pixels, tool: Tool, a: Point, b: Point, scale: f32)
     let s = safe_scale(scale);
     match tool {
         Tool::Redact => redact(dst, a, b),
-        Tool::Rect => draw_rect(dst, a, b, s),
-        Tool::Arrow => draw_arrow(dst, a, b, s),
-        Tool::Brush => draw_brush(dst, &[a, b], scale, 3.5),
+        Tool::Rect => draw_rect(dst, a, b, s, 3.0, PALETTE[0]),
+        Tool::Arrow => draw_arrow(dst, a, b, s, 3.2, PALETTE[0]),
+        Tool::Brush => draw_brush_colored(dst, &[a, b], scale, 3.5, 0),
+        Tool::Highlight => draw_highlight(dst, &[a, b], scale, 18.0, 0),
         Tool::Mosaic => draw_mosaic(dst, &[a, b], (0, 0), scale, 12, 18.0),
-        Tool::Select | Tool::Text => {}
+        Tool::Select | Tool::Text | Tool::Number => {}
     }
 }
 
-/// Rasterizes a smooth antialiased freehand brush polyline with a continuous white contrast halo.
+/// Rasterizes a styled rectangle with custom stroke width and palette color.
+pub(super) fn draw_rect_styled(dst: &mut Pixels, a: Point, b: Point, scale: f32, width: f32, color: usize) {
+    if !valid_buffer(dst) {
+        return;
+    }
+    let w = if width.is_finite() { width.clamp(1.5, 24.0) as f64 } else { 3.0 };
+    draw_rect(dst, a, b, safe_scale(scale), w, swatch(color));
+}
+
+/// Rasterizes a styled arrow with custom stroke width and palette color.
+pub(super) fn draw_arrow_styled(dst: &mut Pixels, a: Point, b: Point, scale: f32, width: f32, color: usize) {
+    if !valid_buffer(dst) {
+        return;
+    }
+    let w = if width.is_finite() { width.clamp(1.5, 24.0) as f64 } else { 3.2 };
+    draw_arrow(dst, a, b, safe_scale(scale), w, swatch(color));
+}
+
+/// Rasterizes a smooth antialiased freehand brush polyline with a continuous contrast halo (default coral).
+#[cfg_attr(not(test), allow(dead_code))]
 pub(super) fn draw_brush(dst: &mut Pixels, points: &[Point], scale: f32, width: f32) {
+    draw_brush_colored(dst, points, scale, width, 0);
+}
+
+/// Rasterizes a smooth antialiased freehand brush polyline in the requested palette color.
+pub(super) fn draw_brush_colored(dst: &mut Pixels, points: &[Point], scale: f32, width: f32, color: usize) {
     if !valid_buffer(dst) || points.is_empty() {
         return;
     }
+    let sw = swatch(color);
+    let halo = halo_rgb(sw);
     let s = safe_scale(scale);
-    let r = (width.clamp(1.5, 24.0) as f64 * 0.5) * s;
+    let w = if width.is_finite() { width.clamp(1.5, 24.0) as f64 } else { 3.5 };
+    let r = (w * 0.5) * s;
     let border = (1.1 * s).max(1.0);
     let pad = r + border + 1.0;
 
@@ -103,10 +161,138 @@ pub(super) fn draw_brush(dst: &mut Pixels, points: &[Point], scale: f32, width: 
         for x in bx0..=bx1 {
             let d = drow[(x - bx0) as usize];
             if d < cutoff {
-                blend_ink(&mut row[x as usize * 4..x as usize * 4 + 4], d as f64 - r, border);
+                blend_ink(&mut row[x as usize * 4..x as usize * 4 + 4], d as f64 - r, border, sw.bgra, halo);
             }
         }
     }
+}
+
+/// Rasterizes a translucent highlighter stroke in a single coverage pass so self-intersections
+/// within the same stroke never repeatedly darken and the background remains clearly readable.
+pub(super) fn draw_highlight(dst: &mut Pixels, points: &[Point], scale: f32, width: f32, color: usize) {
+    if !valid_buffer(dst) || points.is_empty() {
+        return;
+    }
+    let col = swatch(color).bgra;
+    let s = safe_scale(scale);
+    let w = if width.is_finite() { width.clamp(6.0, 64.0) as f64 } else { 18.0 };
+    let r = (w * 0.5) * s;
+    let pad = r + 1.5;
+
+    let (mut min_x, mut max_x) = (i64::MAX, i64::MIN);
+    let (mut min_y, mut max_y) = (i64::MAX, i64::MIN);
+    for &(px, py) in points {
+        min_x = min_x.min(px as i64);
+        max_x = max_x.max(px as i64);
+        min_y = min_y.min(py as i64);
+        max_y = max_y.max(py as i64);
+    }
+    let (Some((bx0, bx1)), Some((by0, by1))) =
+        (clip_center(min_x as f64 + 0.5 - pad, max_x as f64 + 0.5 + pad, dst.w as i64), clip_center(min_y as f64 + 0.5 - pad, max_y as f64 + 0.5 + pad, dst.h as i64))
+    else {
+        return;
+    };
+    let (bw, bh) = ((bx1 - bx0 + 1) as usize, (by1 - by0 + 1) as usize);
+    let mut cov = vec![0u8; bw * bh];
+
+    let mut raster_seg = |a: Point, b: Point| {
+        let (ax, ay, bx, by) = (a.0 as f64 + 0.5, a.1 as f64 + 0.5, b.0 as f64 + 0.5, b.1 as f64 + 0.5);
+        let (Some((sx0, sx1)), Some((sy0, sy1))) = (clip_center(ax.min(bx) - pad, ax.max(bx) + pad, dst.w as i64), clip_center(ay.min(by) - pad, ay.max(by) + pad, dst.h as i64)) else {
+            return;
+        };
+        let (sx0, sx1) = (sx0.max(bx0), sx1.min(bx1));
+        let (sy0, sy1) = (sy0.max(by0), sy1.min(by1));
+        let (vx, vy) = (bx - ax, by - ay);
+        let len2 = vx * vx + vy * vy;
+        for y in sy0..=sy1 {
+            let py = y as f64 + 0.5 - ay;
+            let row_off = (y - by0) as usize * bw;
+            for x in sx0..=sx1 {
+                let px = x as f64 + 0.5 - ax;
+                let t = if len2 > 1e-6 { ((px * vx + py * vy) / len2).clamp(0.0, 1.0) } else { 0.0 };
+                let d = (px - vx * t).hypot(py - vy * t);
+                let c = ((r + 0.5 - d).clamp(0.0, 1.0) * 255.0 + 0.5) as u8;
+                let slot = &mut cov[row_off + (x - bx0) as usize];
+                if c > *slot {
+                    *slot = c;
+                }
+            }
+        }
+    };
+
+    if points.len() == 1 {
+        raster_seg(points[0], points[0]);
+    } else {
+        for pair in points.windows(2) {
+            raster_seg(pair[0], pair[1]);
+        }
+    }
+
+    let stride = dst.w as usize * 4;
+    for y in by0..=by1 {
+        let row = &mut dst.bgra[y as usize * stride..(y as usize + 1) * stride];
+        let crow = &cov[(y - by0) as usize * bw..];
+        for x in bx0..=bx1 {
+            let c = crow[(x - bx0) as usize];
+            if c == 0 {
+                continue;
+            }
+            let a = HIGHLIGHT_ALPHA * (c as f32 / 255.0);
+            let inv = 1.0 - a;
+            let px = &mut row[x as usize * 4..x as usize * 4 + 4];
+            for ch in 0..3 {
+                px[ch] = (px[ch] as f32 * inv + col[ch] as f32 * a + 0.5) as u8;
+            }
+            px[3] = 255;
+        }
+    }
+}
+
+/// Computes the physical pixel bounds of a numbered callout dot inside the selection.
+pub(super) fn number_bounds(at: Point, size: f32, scale: f32) -> Area {
+    let s = safe_scale(scale) as f32;
+    let sz = if size.is_finite() { size.clamp(12.0, 48.0) } else { 20.0 };
+    let r = (sz * 0.65).clamp(9.0, 28.0);
+    let pad = ((r + 5.0) * s).ceil() as i32;
+    Area { x: at.0 - pad, y: at.1 - pad, w: pad * 2 + 1, h: pad * 2 + 1 }
+}
+
+/// Rasterizes a circular auto-numbered callout badge onto an opaque BGRA buffer via Direct2D/DirectWrite.
+#[allow(clippy::too_many_arguments)]
+pub(super) fn draw_number(gfx: &Gfx, dst: &mut Pixels, tile_origin: Point, at: Point, num: u32, size: f32, scale: f32, color: usize) {
+    if !valid_buffer(dst) || num == 0 {
+        return;
+    }
+    let s = safe_scale(scale) as f32;
+    let sz = if size.is_finite() { size.clamp(12.0, 48.0) } else { 20.0 };
+    let r = (sz * 0.65).clamp(9.0, 28.0);
+    let bounds = number_bounds(at, sz, s);
+    let (rw, rh) = (bounds.w.clamp(1, 512) as u32, bounds.h.clamp(1, 512) as u32);
+    let cx = (at.0 - bounds.x) as f32 / s;
+    let cy = (at.1 - bounds.y) as f32 / s;
+    let sw = swatch(color);
+    let fill = rgb(sw.rgb);
+    let fg = if sw.dark_text { rgb(0x111318) } else { Color::WHITE };
+    let label = num.to_string();
+    let font_size = if num >= 100 {
+        r * 0.74
+    } else if num >= 10 {
+        r * 0.92
+    } else {
+        r * 1.12
+    };
+
+    let Ok(pm) = gfx.offscreen(rw, rh, s, |p| {
+        p.circle(cx, cy + 1.2, r + 1.8, Color::BLACK.alpha(0.28));
+        p.circle(cx, cy, r + 1.6, Color::WHITE.alpha(0.96));
+        p.circle(cx, cy, r, fill);
+        let style = TextStyle { size: font_size, weight: 700, align: Align::Center, color: fg, wrap: false };
+        p.text(&label, rect(cx - r, cy - r - 0.5, r * 2.0, r * 2.0), style);
+    }) else {
+        return;
+    };
+
+    composite_premultiplied(dst, tile_origin, bounds, rw, rh, &pm);
 }
 
 /// Computes the physical pixel block size for mosaic strokes so preview tile alignment matches final draw.
@@ -224,8 +410,15 @@ pub(super) fn text_bounds(gfx: &Gfx, at: Point, text: &str, size: f32, scale: f3
     Area { x: at.0 - (pad * s).round() as i32, y: at.1 - (pad * s).round() as i32, w: w_px, h: h_px }
 }
 
-/// Rasterizes bold coral text with a crisp white contrast outline onto an opaque BGRA buffer via Direct2D/DirectWrite.
+/// Rasterizes bold coral text with a crisp contrast outline onto an opaque BGRA buffer via Direct2D/DirectWrite.
+#[cfg_attr(not(test), allow(dead_code))]
 pub(super) fn draw_text(gfx: &Gfx, dst: &mut Pixels, tile_origin: Point, at: Point, text: &str, size: f32, scale: f32) {
+    draw_text_colored(gfx, dst, tile_origin, at, text, size, scale, 0);
+}
+
+/// Rasterizes bold colored text with a high-contrast outline onto an opaque BGRA buffer via Direct2D/DirectWrite.
+#[allow(clippy::too_many_arguments)]
+pub(super) fn draw_text_colored(gfx: &Gfx, dst: &mut Pixels, tile_origin: Point, at: Point, text: &str, size: f32, scale: f32, color: usize) {
     if !valid_buffer(dst) || text.is_empty() {
         return;
     }
@@ -235,14 +428,15 @@ pub(super) fn draw_text(gfx: &Gfx, dst: &mut Pixels, tile_origin: Point, at: Poi
     let pad = 6.0_f32;
     let bounds = text_bounds(gfx, at, text, sz, s);
     let (rw, rh) = (bounds.w.clamp(1, 4096) as u32, bounds.h.clamp(1, 4096) as u32);
-    let coral = rgb(0xff524b);
-    let halo = Color::WHITE.alpha(0.95);
+    let sw = swatch(color);
+    let ink = rgb(sw.rgb);
+    let halo = if sw.dark_text { rgb(0x111318).alpha(0.88) } else { Color::WHITE.alpha(0.95) };
     let shadow = Color::BLACK.alpha(0.32);
 
     let Ok(pm) = gfx.offscreen(rw, rh, s, |p| {
         let area = p.area();
-        let draw_lines = |ox: f32, oy: f32, color: Color| {
-            let style = TextStyle { size: sz, weight: 700, align: Align::Left, color, wrap: false };
+        let draw_lines = |ox: f32, oy: f32, col: Color| {
+            let style = TextStyle { size: sz, weight: 700, align: Align::Left, color: col, wrap: false };
             for (i, line) in text.split('\n').enumerate() {
                 if !line.is_empty() {
                     let r = rect(pad + ox, pad + i as f32 * line_h + oy, (area.w - pad + 16.0).max(1.0), line_h);
@@ -254,11 +448,15 @@ pub(super) fn draw_text(gfx: &Gfx, dst: &mut Pixels, tile_origin: Point, at: Poi
         for (ox, oy) in [(-1.2, 0.0), (1.2, 0.0), (0.0, -1.2), (0.0, 1.2), (-0.9, -0.9), (0.9, -0.9), (-0.9, 0.9), (0.9, 0.9)] {
             draw_lines(ox, oy, halo);
         }
-        draw_lines(0.0, 0.0, coral);
+        draw_lines(0.0, 0.0, ink);
     }) else {
         return;
     };
 
+    composite_premultiplied(dst, tile_origin, bounds, rw, rh, &pm);
+}
+
+fn composite_premultiplied(dst: &mut Pixels, tile_origin: Point, bounds: Area, rw: u32, rh: u32, pm: &[u8]) {
     let (ox, oy) = (bounds.x - tile_origin.0, bounds.y - tile_origin.1);
     let (dw, dh) = (dst.w as i32, dst.h as i32);
     let dst_stride = dst.w as usize * 4;
@@ -318,8 +516,9 @@ fn redact(dst: &mut Pixels, a: Point, b: Point) {
     }
 }
 
-fn draw_rect(dst: &mut Pixels, a: Point, b: Point, s: f64) {
-    let (half, border) = (1.5 * s, (1.15 * s).max(1.0));
+fn draw_rect(dst: &mut Pixels, a: Point, b: Point, s: f64, width: f64, sw: InkSwatch) {
+    let halo = halo_rgb(sw);
+    let (half, border) = (width * 0.5 * s, (1.15 * s).max(1.0));
     let pad = half + border + 1.0;
     let (min_x, max_x, min_y, max_y) = (a.0.min(b.0) as i64, a.0.max(b.0) as i64, a.1.min(b.1) as i64, a.1.max(b.1) as i64);
     let (lx, rx, ly, ry) = (min_x as f64 + 0.5, max_x as f64 + 0.5, min_y as f64 + 0.5, max_y as f64 + 0.5);
@@ -336,25 +535,27 @@ fn draw_rect(dst: &mut Pixels, a: Point, b: Point, s: f64) {
             for x in sx..=ex {
                 let dx = (lx - (x as f64 + 0.5)).max(x as f64 + 0.5 - rx);
                 let d_box = dx.max(0.0).hypot(dy.max(0.0)) + dx.max(dy).min(0.0);
-                blend_ink(&mut row[x as usize * 4..x as usize * 4 + 4], d_box.abs() - half, border);
+                blend_ink(&mut row[x as usize * 4..x as usize * 4 + 4], d_box.abs() - half, border, sw.bgra, halo);
             }
         }
     }
 }
 
-fn draw_arrow(dst: &mut Pixels, a: Point, b: Point, s: f64) {
+fn draw_arrow(dst: &mut Pixels, a: Point, b: Point, s: f64, width: f64, sw: InkSwatch) {
     let (ax, ay, bx, by) = (a.0 as f64 + 0.5, a.1 as f64 + 0.5, b.0 as f64 + 0.5, b.1 as f64 + 0.5);
     let (vx, vy) = (bx - ax, by - ay);
     let len = vx.hypot(vy);
     if len < 1e-3 {
-        return draw_rect(dst, b, b, s);
+        return draw_rect(dst, b, b, s, width, sw);
     }
+    let halo = halo_rgb(sw);
     // Arrowhead apex sits at `b`; local coordinates measure `t` back along the shaft and `w` laterally.
     let border = (1.15 * s).max(1.0);
     let (pad, ux, uy) = (border + 1.0, vx / len, vy / len);
-    let head_len = (15.0 * s).min(len * 0.65);
+    let w_scale = (width / 3.2).clamp(0.5, 3.0);
+    let head_len = (15.0 * s * (0.65 + 0.35 * w_scale)).min(len * 0.65);
     let (head_hw, t_neck) = (head_len * 0.48, head_len * 0.85);
-    let (r_shaft, e2) = ((1.6 * s).min(head_hw * 0.55).max(0.75), head_len * head_len + head_hw * head_hw);
+    let (r_shaft, e2) = ((width * 0.5 * s).min(head_hw * 0.55).max(0.75), head_len * head_len + head_hw * head_hw);
     let (base_x, base_y, nx, ny, r_pad) = (bx - ux * head_len, by - uy * head_len, -uy * head_hw, ux * head_hw, r_shaft + pad);
     let (min_x, max_x) = ((ax - r_pad).min(bx - pad).min(base_x + nx - pad).min(base_x - nx - pad), (ax + r_pad).max(bx + pad).max(base_x + nx + pad).max(base_x - nx + pad));
     let (min_y, max_y) = ((ay - r_pad).min(by - pad).min(base_y + ny - pad).min(base_y - ny - pad), (ay + r_pad).max(by + pad).max(base_y + ny + pad).max(base_y - ny + pad));
@@ -377,7 +578,7 @@ fn draw_arrow(dst: &mut Pixels, a: Point, b: Point, s: f64) {
             let k1 = ((t * head_len + w * head_hw) / e2).clamp(0.0, 1.0);
             let dist = ((t - head_len * k1).powi(2) + (w - head_hw * k1).powi(2)).min((t - head_len).powi(2) + (w - w.clamp(0.0, head_hw)).powi(2)).sqrt();
             let d_head = if t <= head_len && w * head_len <= t * head_hw { -dist } else { dist };
-            blend_ink(&mut row[x as usize * 4..x as usize * 4 + 4], d_shaft.min(d_head), border);
+            blend_ink(&mut row[x as usize * 4..x as usize * 4 + 4], d_shaft.min(d_head), border, sw.bgra, halo);
         }
     }
 }
@@ -391,9 +592,18 @@ fn clip_center(lo: f64, hi: f64, limit: i64) -> Option<(i64, i64)> {
     (a <= b).then_some((a, b))
 }
 
-/// Composites an antialiased coral stroke over a thin white border onto an opaque BGRA pixel.
 #[inline]
-fn blend_ink(px: &mut [u8], d: f64, border: f64) {
+fn halo_rgb(sw: InkSwatch) -> [u8; 3] {
+    if sw.dark_text {
+        [24, 20, 18]
+    } else {
+        [255, 255, 255]
+    }
+}
+
+/// Composites an antialiased colored stroke over a thin contrast border onto an opaque BGRA pixel.
+#[inline]
+fn blend_ink(px: &mut [u8], d: f64, border: f64, color: [u8; 4], halo: [u8; 3]) {
     let outer = (border + 0.5 - d).clamp(0.0, 1.0) as f32;
     if outer <= 0.0 {
         return;
@@ -401,8 +611,8 @@ fn blend_ink(px: &mut [u8], d: f64, border: f64) {
     let fill = (0.5 - d).clamp(0.0, 1.0) as f32;
     let (inv_outer, inv_fill) = (1.0 - outer, 1.0 - fill);
     for i in 0..3 {
-        let base = px[i] as f32 * inv_outer + 255.0 * outer;
-        px[i] = (base * inv_fill + CORAL[i] as f32 * fill + 0.5) as u8;
+        let base = px[i] as f32 * inv_outer + halo[i] as f32 * outer;
+        px[i] = (base * inv_fill + color[i] as f32 * fill + 0.5) as u8;
     }
     px[3] = 255;
 }
@@ -519,5 +729,129 @@ mod tests {
         assert!(p.bgra.as_chunks::<4>().0.iter().all(|px| px[3] == 255));
         assert!(p.bgra.as_chunks::<4>().0.iter().any(|px| px[2] > 200 && px[0] < 120));
         Ok(())
+    }
+
+    #[test]
+    fn highlighter_self_intersection_never_darkens_and_keeps_background_visible() {
+        // White page with dark text band along y = 24 so background visibility is verified.
+        let mut single = Pixels { w: 80, h: 60, bgra: [245, 245, 245, 255].repeat(80 * 60) };
+        for x in 10..70u32 {
+            let i = ((24 * 80 + x) * 4) as usize;
+            single.bgra[i..i + 4].copy_from_slice(&[20, 20, 20, 255]);
+        }
+        let mut self_crossing = single.clone();
+        let mut double_stroke = single.clone();
+
+        // Single straight pass vs figure-8 / back-and-forth self-overlapping single stroke.
+        draw_highlight(&mut single, &[(16, 24), (64, 24)], 1.0, 18.0, 1);
+        draw_highlight(&mut self_crossing, &[(16, 24), (64, 24), (16, 24), (40, 10), (40, 44), (40, 24)], 1.0, 18.0, 1);
+
+        // At the crossing center (40, 24) and light bg (40, 20), single-stroke self-intersection
+        // must match a single pass bit-for-bit (zero repeated darkening).
+        assert_eq!(pixel(&self_crossing, 40, 24), pixel(&single, 40, 24));
+        assert_eq!(pixel(&self_crossing, 40, 20), pixel(&single, 40, 20));
+
+        // Background remains clearly distinguishable: highlighted dark text stays much darker than highlighted paper.
+        let paper_hl = pixel(&single, 40, 20);
+        let text_hl = pixel(&single, 40, 24);
+        assert_ne!(paper_hl, [245, 245, 245, 255]);
+        assert_ne!(paper_hl, PALETTE[1].bgra);
+        assert!(paper_hl[1] > text_hl[1] + 90 && paper_hl[2] > text_hl[2] + 90);
+        assert!(single.bgra.as_chunks::<4>().0.iter().all(|px| px[3] == 255));
+
+        // Two separate highlighter strokes DO layer naturally (different from one stroke).
+        draw_highlight(&mut double_stroke, &[(16, 24), (64, 24)], 1.0, 18.0, 1);
+        draw_highlight(&mut double_stroke, &[(40, 10), (40, 44)], 1.0, 18.0, 1);
+        assert_ne!(pixel(&double_stroke, 40, 20), pixel(&single, 40, 20));
+
+        // Width scaling widens the highlighted band.
+        let (mut thin, mut thick) = (canvas(64, 64), canvas(64, 64));
+        draw_highlight(&mut thin, &[(10, 32), (54, 32)], 1.0, 10.0, 2);
+        draw_highlight(&mut thick, &[(10, 32), (54, 32)], 1.0, 28.0, 2);
+        let span = |p: &Pixels| (0..p.h).filter(|&y| pixel(p, 32, y) != BG).count();
+        assert!(span(&thick) > span(&thin) + 12);
+    }
+
+    #[test]
+    fn palette_colors_and_widths_render_distinctly_for_styled_tools() {
+        assert!(PALETTE.len() >= 4);
+        // Each palette color produces distinct pixels on Rect, Arrow, and Brush.
+        let mut rect_samples = Vec::new();
+        let mut brush_samples = Vec::new();
+        for (idx, swatch) in PALETTE.iter().enumerate() {
+            let mut r = canvas(48, 36);
+            draw_rect_styled(&mut r, (8, 8), (38, 28), 1.0, 4.0, idx);
+            rect_samples.push(pixel(&r, 20, 8));
+            assert_eq!(pixel(&r, 20, 8), swatch.bgra);
+
+            let mut b = canvas(48, 36);
+            draw_brush_colored(&mut b, &[(8, 18), (40, 18)], 1.0, 5.0, idx);
+            brush_samples.push(pixel(&b, 24, 18));
+            assert_eq!(pixel(&b, 24, 18), swatch.bgra);
+        }
+        for i in 0..PALETTE.len() {
+            for j in i + 1..PALETTE.len() {
+                assert_ne!(rect_samples[i], rect_samples[j]);
+                assert_ne!(brush_samples[i], brush_samples[j]);
+            }
+        }
+
+        // Thicker styled arrow spans more vertical shaft pixels than thinner styled arrow.
+        let (mut thin_a, mut thick_a) = (canvas(64, 48), canvas(64, 48));
+        draw_arrow_styled(&mut thin_a, (8, 24), (56, 24), 1.0, 2.0, 3);
+        draw_arrow_styled(&mut thick_a, (8, 24), (56, 24), 1.0, 10.0, 3);
+        let shaft = |p: &Pixels| (0..p.h).filter(|&y| pixel(p, 20, y) == PALETTE[3].bgra).count();
+        assert!(shaft(&thick_a) > shaft(&thin_a) + 4);
+    }
+
+    #[test]
+    fn numbered_badge_matches_tiled_preview_and_respects_color() -> windows::core::Result<()> {
+        let gfx = crate::test_gfx()?;
+        let mut full = canvas(96, 96);
+        let tile_area = Area { x: 16, y: 12, w: 64, h: 64 };
+        let mut tile = super::super::FrozenFrame::region(&full, tile_area).unwrap();
+
+        draw_number(&gfx, &mut full, (0, 0), (48, 44), 12, 22.0, 1.25, 3);
+        draw_number(&gfx, &mut tile, (tile_area.x, tile_area.y), (48, 44), 12, 22.0, 1.25, 3);
+
+        assert_eq!(super::super::FrozenFrame::region(&full, tile_area), Some(tile));
+        assert!(full.bgra.as_chunks::<4>().0.iter().all(|px| px[3] == 255));
+        // Blue badge pixels (#3b82f6 -> B=0xf6, G=0x82, R=0x3b) must appear around the circle.
+        assert!(full.bgra.as_chunks::<4>().0.iter().any(|px| px[0] > 220 && px[2] < 90));
+        // Untouched corner stays background.
+        assert_eq!(pixel(&full, 2, 2), BG);
+        Ok(())
+    }
+
+    #[test]
+    fn highlight_and_redaction_never_leak_original_pixels() {
+        let mut secret = Pixels { w: 48, h: 32, bgra: Vec::with_capacity(48 * 32 * 4) };
+        for y in 0..32u32 {
+            for x in 0..48u32 {
+                secret.bgra.extend_from_slice(&[((x * 13 + 7) % 251) as u8, ((y * 17 + 29) % 251) as u8, 210, 255]);
+            }
+        }
+        // Order 1: highlight then redact -> redact box is pure opaque REDACT.
+        let mut a = secret.clone();
+        draw_highlight(&mut a, &[(4, 16), (44, 16)], 1.0, 20.0, 1);
+        draw(&mut a, Tool::Redact, (10, 8), (36, 24), 1.0);
+        for y in 8..=24 {
+            for x in 10..=36 {
+                assert_eq!(pixel(&a, x, y), REDACT);
+            }
+        }
+
+        // Order 2: redact then highlight -> redacted area depends only on REDACT, identical to a solid-REDACT source.
+        let mut b = secret.clone();
+        draw(&mut b, Tool::Redact, (10, 8), (36, 24), 1.0);
+        draw_highlight(&mut b, &[(4, 16), (44, 16)], 1.0, 20.0, 1);
+
+        let mut blank_redact = Pixels { w: 48, h: 32, bgra: REDACT.repeat(48 * 32) };
+        draw_highlight(&mut blank_redact, &[(4, 16), (44, 16)], 1.0, 20.0, 1);
+        for y in 8..=24 {
+            for x in 10..=36 {
+                assert_eq!(pixel(&b, x, y), pixel(&blank_redact, x, y));
+            }
+        }
     }
 }
