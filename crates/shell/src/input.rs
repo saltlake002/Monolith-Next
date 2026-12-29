@@ -144,40 +144,28 @@ impl App {
         self.previews(hit, spot.map(|s| (s.act, s.tip)));
     }
 
-    /// Tooltips, and per-island hover-to-preview (Control Center, Mini Music Player, Screenshot bubble).
+    /// The timer and its callback use the same preview routing rules.
     fn previews(&mut self, hit: Option<(isize, Slot, Option<Place>)>, spot: Option<(Act, Option<String>)>) {
         self.hide_tip();
         // Whoever has just called the bar is still looking for something, not pointing at it.
         let calling = self.revealed.is_some() && self.screens.iter().any(|s| self.at_edge(s));
         let rest = if calling { 700 } else { 360 };
+        let switching = hit.zip(spot.as_ref()).and_then(|((win, slot, _), (act, _))| {
+            let monitor = self.screens[self.index(win)?].m.id;
+            hover_preview(slot, act, self.soft).filter(|(w, _)| !self.is_open(w, monitor))
+        });
         if self.soft {
-            let switching = match &spot {
-                Some((Act::OpenAgentTool, _)) if matches!(hit, Some((_, Slot::Bar(Island::Ai), _))) && self.st.task_rows().len() > 1 && self.panel() != Some(&What::Widget(Island::Ai)) => Some(240),
-                Some((Act::Toggle(What::Music), _)) if self.panel() != Some(&What::Music) => Some(160),
-                Some((Act::Open(What::Shot), _)) if self.panel() != Some(&What::Shot) => Some(140),
-                Some((Act::Toggle(What::Control), _)) if self.panel() != Some(&What::Control) => Some(180),
-                _ => None,
-            };
             let over_it = self.shown.menu.is_some()
                 || switching.is_some()
-                || matches!(hit, Some((_, s, _)) if matches!(s, Slot::Pop | Slot::Menu) || matches!(s, Slot::Bar(i) if self.panel().and_then(crate::overlay::panel_owner) == Some(i)));
+                || matches!(hit, Some((_, s, _)) if matches!(s, Slot::Pop | Slot::Menu) || matches!(s, Slot::Bar(i) if self.shown.panel.as_ref().and_then(|p|p.owner) == Some(i)));
             if over_it {
                 self.cancel(Tick::Unhover);
             } else {
                 self.after(Tick::Unhover, 260);
             }
-            if let Some(delay) = switching {
-                self.after(Tick::Tip, delay);
-            } else if spot.as_ref().is_some_and(|s| s.1.is_some()) {
-                self.after(Tick::Tip, rest);
-            }
-        } else if self.shown.panel.is_none() && matches!(hit, Some((_, Slot::Bar(Island::Ai), _))) && matches!(spot, Some((Act::OpenAgentTool, _))) && self.st.task_rows().len() > 1 {
-            self.after(Tick::Tip, 240);
-        } else if self.shown.panel.is_none() && matches!(spot, Some((Act::Open(What::Shot), _))) {
-            // Long enough for a pointer that only passes by.
-            self.after(Tick::Tip, 140);
-        } else if self.shown.panel.is_none() && matches!(spot, Some((Act::Toggle(What::Music), _))) {
-            self.after(Tick::Tip, 180);
+        }
+        if let Some((_, delay)) = switching.filter(|_| self.soft || self.shown.panel.is_none()) {
+            self.after(Tick::Tip, delay);
         } else if spot.is_some_and(|s| s.1.is_some()) {
             self.after(Tick::Tip, rest);
         }
@@ -200,21 +188,13 @@ impl App {
         }
         let Some((s, r)) = self.screens[n].spot(slot, place).map(|(s, r)| (s.clone(), r)) else { return };
         let mon = self.screens[n].m.id;
-        let can_soft = self.shown.panel.is_none() || self.soft;
-        if can_soft && matches!(slot, Slot::Bar(Island::Ai)) && matches!(s.act, Act::OpenAgentTool) && self.st.task_rows().len() > 1 && self.panel() != Some(&What::Widget(Island::Ai)) {
-            return self.open_soft(What::Widget(Island::Ai), mon, r);
-        }
-        if can_soft && matches!(s.act, Act::Open(What::Shot)) && self.panel() != Some(&What::Shot) {
-            return self.open_soft(What::Shot, mon, r);
-        }
-        if can_soft && matches!(s.act, Act::Toggle(What::Music)) && self.panel() != Some(&What::Music) {
-            return self.open_soft(What::Music, mon, r);
-        }
-        if can_soft && matches!(s.act, Act::Toggle(What::Control)) && self.panel() != Some(&What::Control) && self.soft {
-            return self.open_soft(What::Control, mon, r);
+        if self.shown.panel.is_none() || self.soft {
+            if let Some((what, _)) = hover_preview(slot, &s.act, self.soft).filter(|(w, _)| !self.is_open(w, mon)) {
+                return self.open_soft(what, mon, r);
+            }
         }
         if let Some(t) = s.tip.filter(|t| !t.is_empty()) {
-            self.shown.tip = Some(Panel { what: What::Tip(t), monitor: mon, from: r });
+            self.shown.tip = Some(Panel { owner: None, what: What::Tip(t), monitor: mon, from: r });
             self.dirty |= topic::VIEW;
         }
     }
@@ -235,7 +215,9 @@ impl App {
         let Some((slot, place)) = hit else { return };
         let Some((spot, r)) = place.and_then(|p| self.screens[n].spot(slot, p)).map(|(s, r)| (s.clone(), r)) else {
             // On an empty part of the bar the right button still means the bar's menu.
-            if self.is_island(n, slot) && button == Button::Right {
+            if button == Button::Right && slot == Slot::Bar(Island::Ai) && self.panel() == Some(&What::AiActivity) {
+                self.open(What::Widget(Island::Ai), Some(self.screens[n].m.id), Some(Island::Ai));
+            } else if self.is_island(n, slot) && button == Button::Right {
                 self.open_menu(What::Menu(Menu::Bar), self.screens[n].m.id, x, y);
             } else if self.soft && button == Button::Left && matches!(self.panel(), Some(What::Control | What::Music)) {
                 self.keep_open(h);
@@ -651,15 +633,16 @@ impl App {
     /// An action started from the keyboard happens on the open panel.
     pub fn keyboard(&self) -> At {
         let monitor = self.shown.panel.as_ref().map_or(self.st.monitor, |p| p.monitor);
-        let r = self.screens.iter().find(|s| s.m.id == monitor).and_then(|s| s.island(Island::Pill)).unwrap_or_default();
-        At { monitor, slot: Slot::Pop, from: r, x: r.cx(), y: r.y }
+        let owner = self.shown.panel.as_ref().and_then(|p| p.owner);
+        let r = self.screen(monitor).and_then(|s| s.island(owner.unwrap_or(Island::Pill))).unwrap_or_default();
+        At { monitor, slot: owner.map_or(Slot::Pop, Slot::Bar), from: r, x: r.cx(), y: r.y }
     }
     /// The surface that has the keyboard.
     pub fn front(&self) -> Option<(usize, Slot)> {
         let p = self.shown.menu.as_ref().or(self.shown.panel.as_ref())?;
         let n = self.screens.iter().position(|s| s.m.id == p.monitor)?;
         let slot = [Slot::Menu, Slot::Sheet, Slot::Pop].into_iter().find(|s| self.screens[n].surface(*s).is_some());
-        Some((n, slot.or_else(|| crate::overlay::grows_from(&self.st, &p.what).map(Slot::Bar))?))
+        Some((n, slot.or_else(|| p.owner.map(Slot::Bar))?))
     }
     /// Move the focus along the reading order.
     fn step(&mut self, by: isize) {
@@ -856,8 +839,20 @@ impl App {
         let Some(s) = self.screens.iter().find(|s| s.m.id == id) else { return };
         let (ux, uy) = s.point(x - s.m.x, y - s.m.y);
         let side = if ux + 180.0 > s.ctx.w { -90.0 } else { 90.0 };
-        self.shown.picker = Some(Panel { what: What::Tip(text), monitor: id, from: rect(ux + side - 20.0, uy + 10.0, 40.0, 20.0) });
+        self.shown.picker = Some(Panel { owner: None, what: What::Tip(text), monitor: id, from: rect(ux + side - 20.0, uy + 10.0, 40.0, 20.0) });
         self.dirty |= topic::VIEW;
+    }
+}
+
+// The AI satellite always previews activity, even when only aggregate
+// counters are available. The same action in Control Center is click-only.
+fn hover_preview(slot: Slot, act: &Act, soft: bool) -> Option<(What, u64)> {
+    match (slot, act) {
+        (Slot::Bar(Island::Ai), Act::OpenAgentTool) => Some((What::AiActivity, 240)),
+        (_, Act::Toggle(What::Music)) => Some((What::Music, if soft { 160 } else { 180 })),
+        (_, Act::Open(What::Shot)) => Some((What::Shot, 140)),
+        (_, Act::Toggle(What::Control)) if soft => Some((What::Control, 180)),
+        _ => None,
     }
 }
 
@@ -878,6 +873,15 @@ fn relocate_focus<'a>(current: Place, name: &str, order: impl FnOnce() -> Vec<Pl
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn ai_hover_is_independent_of_task_count_and_never_intercepts_the_control_card() {
+        for soft in [true, false] {
+            assert_eq!(hover_preview(Slot::Bar(Island::Ai), &Act::OpenAgentTool, soft), Some((What::AiActivity, 240)));
+            assert_eq!(hover_preview(Slot::Bar(Island::Pill), &Act::OpenAgentTool, soft), None);
+            assert_eq!(hover_preview(Slot::Bar(Island::Ai), &Act::Agent("row".into()), soft), None);
+        }
+    }
 
     #[test]
     fn focus_tracks_shifted_control_and_clears_removed_control() {

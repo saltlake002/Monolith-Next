@@ -24,24 +24,20 @@ use windows::UI::Composition::*;
 #[derive(Clone, Debug, PartialEq)]
 pub struct Panel {
     pub what: What,
+    /// Resolved once at navigation time, shared by layout, hover and keyboard input.
+    pub owner: Option<Island>,
     pub monitor: isize,
     /// What it belongs to: an island, a button, the point of a click.
     pub from: Rect,
 }
 
-/// Which island a panel grows out of, if it does.
-pub fn grows_from(st: &State, w: &What) -> Option<Island> {
-    let _ = st;
+/// A destination can be reached from more than one island. A change in
+/// live data should never move an open panel to a different island.
+pub fn panel_owner(w: &What, origin: Option<Island>) -> Option<Island> {
     match w {
-        What::Widget(Island::Cpu | Island::Memory | Island::Disk | Island::Network | Island::Ai) => Some(Island::Pill),
-        _ => panel_owner(w),
-    }
-}
-
-/// The island that normally expands, even when the panel is set to float.
-pub fn panel_owner(w: &What) -> Option<Island> {
-    match w {
-        What::Control | What::Code => Some(Island::Pill),
+        What::AiActivity => Some(Island::Ai),
+        What::Widget(Island::Ai) if origin == Some(Island::Ai) => Some(Island::Ai),
+        What::Control | What::Code | What::Widget(Island::Cpu | Island::Memory | Island::Disk | Island::Network | Island::Ai) => Some(Island::Pill),
         What::Music => Some(Island::Music),
         What::Shot => Some(Island::Shot),
         _ => None,
@@ -409,7 +405,7 @@ impl Overlay {
         let sh = self.gfx.shared.clone();
         let mine = |p: &Option<Panel>| p.clone().filter(|p| p.monitor == self.m.id);
         let (panel, menu, tip) = (mine(&shown.panel), mine(&shown.menu), mine(&shown.picker).or_else(|| mine(&shown.tip)));
-        let grown = panel.as_ref().and_then(|p| Some((grows_from(st, &p.what)?, views::size(st, &sh, self.ctx, &p.what))));
+        let grown = panel.as_ref().and_then(|p| Some((p.owner?, views::size(st, &sh, self.ctx, &p.what))));
         let places = layout::islands(st, &sh, self.ctx, grown);
         let edge = (0.5, 0.0);
         let pal = self.pal(st);
@@ -1065,17 +1061,19 @@ mod tests {
     }
 
     #[test]
-    fn panels_grow_from_the_pill() {
-        let look = smooth_platform::util::SystemLook { transparency: true, animations: true, h24: true, locale: smooth_core::i18n::Locale::En };
-        let st = State::new(Default::default(), look);
+    fn panel_ownership_follows_the_entry_point() {
+        let limits = What::Widget(Island::Ai);
+        assert_eq!(panel_owner(&What::AiActivity, None), Some(Island::Ai));
+        assert_eq!(panel_owner(&limits, Some(Island::Ai)), Some(Island::Ai));
+        assert_eq!(panel_owner(&limits, Some(Island::Pill)), Some(Island::Pill));
         for what in [What::Control, What::Code, What::Widget(Island::Cpu), What::Widget(Island::Memory), What::Widget(Island::Disk), What::Widget(Island::Network), What::Widget(Island::Ai)] {
-            assert_eq!(grows_from(&st, &what), Some(Island::Pill));
+            assert_eq!(panel_owner(&what, None), Some(Island::Pill));
         }
-        assert_eq!(grows_from(&st, &What::Music), Some(Island::Music));
-        assert_eq!(grows_from(&st, &What::Shot), Some(Island::Shot));
-        assert_eq!(grows_from(&st, &What::Start), None);
-        assert_eq!(grows_from(&st, &What::Clips), None);
-        assert_eq!(grows_from(&st, &What::Settings(Page::General)), None);
+        assert_eq!(panel_owner(&What::Music, None), Some(Island::Music));
+        assert_eq!(panel_owner(&What::Shot, None), Some(Island::Shot));
+        assert_eq!(panel_owner(&What::Start, None), None);
+        assert_eq!(panel_owner(&What::Clips, None), None);
+        assert_eq!(panel_owner(&What::Settings(Page::General), None), None);
         assert!(in_the_middle(&What::Start) && in_the_middle(&What::Clips) && in_the_middle(&What::Settings(Page::General)));
     }
     #[test]

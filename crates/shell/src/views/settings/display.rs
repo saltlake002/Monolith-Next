@@ -636,7 +636,16 @@ mod tests {
                     [(Phase::Working, "检查硬件采样"), (Phase::Approval, "运行发布测试")]
                         .into_iter()
                         .enumerate()
-                        .map(|(i, (phase, title))| Agent { helper: false, provider: "T3 Code".into(), id: i.to_string(), title: title.into(), project: "Monolith".into(), run: String::new(), phase })
+                        .map(|(i, (phase, title))| Agent {
+                            requested: None,
+                            helper: false,
+                            provider: "T3 Code".into(),
+                            id: i.to_string(),
+                            title: title.into(),
+                            project: "Monolith".into(),
+                            run: String::new(),
+                            phase,
+                        })
                         .collect(),
                 );
                 let now = crate::views::bar::utc(&st);

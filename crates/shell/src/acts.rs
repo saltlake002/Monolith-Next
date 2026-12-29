@@ -1,6 +1,6 @@
 //! Doing what was asked for.
 use crate::app::{App, Tick};
-use crate::overlay::{grows_from, Slot};
+use crate::overlay::Slot;
 use crate::state::*;
 use crate::views::topic;
 use smooth_core::edit::TextBox;
@@ -63,28 +63,32 @@ impl App {
         if at.slot == Slot::Menu {
             self.close_menu();
         }
+        let origin = match at.slot {
+            Slot::Bar(i) => Some(i),
+            _ => None,
+        };
         match a {
             Act::None | Act::Slide(_) => {}
             Act::Open(What::Menu(m)) => {
                 // A menu of the bar has nothing to do with the panel that is open next to it.
-                if matches!(at.slot, Slot::Bar(i) if self.panel().is_some_and(|p| grows_from(&self.st, p) != Some(i))) {
+                if matches!(at.slot, Slot::Bar(i) if self.shown.panel.as_ref().is_some_and(|p| p.owner != Some(i))) {
                     self.close(false);
                 }
                 self.open_menu(What::Menu(m), at.monitor, at.x, at.y)
             }
             // It must not take the keyboard from whatever the screenshot is for.
             Act::Open(What::Shot) => self.open_soft(What::Shot, at.monitor, at.from),
-            Act::Open(w) => self.open(w, Some(at.monitor), None),
+            Act::Open(w) => self.open(w, Some(at.monitor), origin),
             Act::Toggle(w) => {
                 if self.is_open(&w, at.monitor) && !self.soft {
                     self.close(true)
                 } else {
-                    self.open(w, Some(at.monitor), None)
+                    self.open(w, Some(at.monitor), origin)
                 }
             }
             Act::Back => self.go_back(Some(at.monitor)),
             Act::Close => self.close(true),
-            Act::OpenAgentTool => self.open_agent_tool(at.monitor, None),
+            Act::OpenAgentTool => self.open_agent_tool(at.monitor, None, origin),
 
             Act::Launch(id) => self.launch(id, false),
             Act::Admin(id) => self.launch(id, true),
@@ -163,7 +167,7 @@ impl App {
                     self.st.toast = None;
                     self.dirty |= topic::NOTES;
                 }
-                self.open_agent_tool(at.monitor, Some(id));
+                self.open_agent_tool(at.monitor, Some(id), origin);
             }
             Act::NoteOpen(id) => {
                 let note = self.st.notes.iter().find(|n| n.id == id).or(self.st.toast.as_ref().map(|t| &t.note)).cloned();
@@ -265,7 +269,7 @@ impl App {
         }
     }
 
-    fn open_agent_tool(&mut self, monitor: isize, explicit: Option<String>) {
+    fn open_agent_tool(&mut self, monitor: isize, explicit: Option<String>, origin: Option<smooth_core::config::Island>) {
         let T3Target { window, thread, launcher } = T3Target::resolve(&self.st, explicit);
         let window = window.filter(|&h| wins::exists(h));
         let link = thread.and_then(|id| smooth_platform::agents::root().and_then(|r| smooth_platform::agents::link(&r, &id)));
@@ -301,7 +305,7 @@ impl App {
             wins::activate(hwnd);
             return;
         }
-        self.open(What::Widget(smooth_core::config::Island::Ai), Some(monitor), None);
+        self.open(What::Widget(smooth_core::config::Island::Ai), Some(monitor), origin);
     }
 
     /// Pin the newest available screenshot (live RAM capture first, then latest screenshot/image in stash).
@@ -425,7 +429,8 @@ mod tests {
         let look = util::SystemLook { transparency: true, animations: true, h24: true, locale: smooth_core::i18n::Locale::En };
         let mut st = State::new(Default::default(), look);
         st.cfg.alerts.agents = Agents::All;
-        st.agents = Some(vec![Agent { helper: false, provider: "T3 Code".into(), id: "live".into(), title: "Test".into(), project: String::new(), run: "run".into(), phase: Phase::Working }]);
+        st.agents =
+            Some(vec![Agent { requested: None, helper: false, provider: "T3 Code".into(), id: "live".into(), title: "Test".into(), project: String::new(), run: "run".into(), phase: Phase::Working }]);
         st
     }
     fn window(hwnd: isize, exe: &str) -> wins::Win {

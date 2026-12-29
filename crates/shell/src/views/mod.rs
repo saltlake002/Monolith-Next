@@ -41,7 +41,7 @@ pub fn topics(w: &What) -> u32 {
         What::Island(I::Shot) => PILL | LISTS | ICONS | VIEW,
         What::Island(I::Memory | I::Cpu | I::Disk | I::Network) => STATS,
         What::Widget(I::Memory | I::Cpu | I::Disk | I::Network) => STATS | ICONS | VIEW,
-        What::Widget(I::Ai) => LIMITS | STATS | CLOCK | APPS | VIEW,
+        What::AiActivity | What::Widget(I::Ai) => LIMITS | STATS | CLOCK | APPS | VIEW,
         What::Widget(_) => VIEW,
         What::Control => STATS | LIMITS | MEDIA | SOUND | VIEW | CLOCK | ICONS | LISTS | APPS,
         What::Start => SEARCH | ICONS | APPS | EDIT | VIEW,
@@ -106,7 +106,7 @@ pub fn size(st: &State, sh: &Shared, ctx: Ctx, w: &What) -> (f32, f32) {
         What::Code => bar::CODE_SIZE,
         What::Clips => clips::size(ctx),
         What::Shot => clips::shot_size(st),
-        What::Widget(_) => widgets::size(st, ctx, w),
+        What::AiActivity | What::Widget(_) => widgets::size(st, ctx, w),
         What::Menu(m) => menu::size(st, sh, m),
         What::Tip(t) => (sh.measure(t, 12.5, 400, None).0.min(420.0).ceil() + 22.0 + if swatch(t).is_some() { 22.0 } else { 0.0 }, 30.0),
         What::Settings(_) => (settings::W.min(ctx.w - 24.0), settings::H.min(ctx.h - 90.0)),
@@ -155,7 +155,7 @@ pub fn draw(ui: &mut Ui, w: &What) {
         What::Code => bar::code(ui),
         What::Clips => clips::draw(ui),
         What::Shot => clips::shot(ui),
-        What::Widget(_) => widgets::draw(ui, w),
+        What::AiActivity | What::Widget(_) => widgets::draw(ui, w),
         What::Menu(m) => menu::draw(ui, m),
         What::Tip(t) => {
             let mut a = ui.p.area();
@@ -174,7 +174,7 @@ pub fn body(ui: &mut Ui, w: &What) {
     match w {
         What::Clips => clips::body(ui),
         What::Settings(p) => settings::body(ui, *p),
-        What::Widget(_) => widgets::body(ui, w),
+        What::AiActivity | What::Widget(_) => widgets::body(ui, w),
         _ => {}
     }
 }

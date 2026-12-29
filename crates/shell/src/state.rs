@@ -26,6 +26,7 @@ pub enum What {
     Clips,
     /// The screenshot that was just taken.
     Shot,
+    AiActivity,
     Widget(Island),
     Menu(Menu),
     Tip(String),

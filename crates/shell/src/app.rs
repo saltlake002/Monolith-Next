@@ -511,6 +511,7 @@ impl App {
     fn demand(&mut self) {
         let bar = self.visible && !self.game && self.screens.iter().any(|s| s.side.shows_pill());
         let widget = match self.shown.panel.as_ref().map(|p| &p.what) {
+            Some(What::AiActivity) => Some(Island::Ai),
             Some(What::Widget(i)) => Some(*i),
             _ => None,
         };
@@ -631,6 +632,7 @@ impl App {
             Tick::Stats => {
                 let bar = self.visible && !self.game && self.screens.iter().any(|s| s.side.shows_pill());
                 let widget = match self.shown.panel.as_ref().map(|p| &p.what) {
+                    Some(What::AiActivity) => Some(Island::Ai),
                     Some(What::Widget(i)) => Some(*i),
                     _ => None,
                 };
@@ -744,7 +746,9 @@ impl App {
                     let now = smooth_platform::agents::root().and_then(|r| smooth_platform::agents::stamp(&r));
                     // A writer can keep the WAL open without updating its timestamp.
                     // Coalesce reads and bound the delay even if the file size is stable.
-                    if !self.agents_pending && (now != self.agents_at || now.is_some() && (Instant::now() >= self.agents_refresh || self.panel() == Some(&What::Widget(Island::Ai)))) {
+                    if !self.agents_pending
+                        && (now != self.agents_at || now.is_some() && (Instant::now() >= self.agents_refresh || matches!(self.panel(), Some(What::AiActivity | What::Widget(Island::Ai)))))
+                    {
                         self.agents_at = now;
                         self.agents_refresh = Instant::now() + Duration::from_secs(5);
                         self.agents_pending = true;
@@ -1531,14 +1535,15 @@ impl App {
             .and_then(|(idx, s)| Some((idx, s.m.id, s.side, s.point(x - s.m.x, y - s.m.y), s.island(Island::Pill)?)));
         if self.panel().is_some() {
             self.reset_edge(true);
-            if self.soft && matches!(self.panel(), Some(What::Control | What::Music | What::Shot)) {
-                let owner = self.panel().and_then(crate::overlay::panel_owner).unwrap_or(Island::Pill);
+            if let Some(owner) = self.shown.panel.as_ref().filter(|_| self.soft).and_then(|p| p.owner) {
                 let near = self.screens.iter().find(|s| s.m.id == monitor && !self.covered.contains(&monitor)).is_some_and(|s| {
                     let (px, py) = s.point(x - s.m.x, y - s.m.y);
                     let on_panel =
                         self.shown.panel.as_ref().is_some_and(|p| p.monitor == s.m.id) && s.island(owner).is_some_and(|r| px >= r.x - 8. && px <= r.right() + 8. && py >= 0. && py <= r.bottom() + 10.);
-                    let on_neighbor =
-                        s.bar.iter().any(|(i, surf)| *i != owner && matches!(i, Island::Pill | Island::Music | Island::Shot) && s.shows_island(&self.st, *i) && surf.rect.contains(px, py));
+                    let on_neighbor = s
+                        .bar
+                        .iter()
+                        .any(|(i, surf)| *i != owner && matches!(i, Island::Pill | Island::Music | Island::Shot | Island::Ai) && s.shows_island(&self.st, *i) && surf.rect.contains(px, py));
                     on_panel || on_neighbor
                 });
                 if near {
@@ -1639,7 +1644,7 @@ impl App {
     }
 
     /// Open a panel. `from`: what it belongs to; found out when not given.
-    pub fn open(&mut self, what: What, monitor: Option<isize>, from: Option<Rect>) {
+    pub fn open(&mut self, what: What, monitor: Option<isize>, origin: Option<Island>) {
         self.wake_from_game();
         self.reset_edge(true);
         self.close_menu();
@@ -1649,11 +1654,8 @@ impl App {
             Some(p) => p.monitor,
             None => self.here(),
         });
-        let from = from.or_else(|| {
-            let s = self.screen(monitor)?;
-            let owner = crate::overlay::grows_from(&self.st, &what).unwrap_or(Island::Pill);
-            s.island(owner).or_else(|| s.island(Island::Pill))
-        });
+        let owner = crate::overlay::panel_owner(&what, origin);
+        let from = self.screen(monitor).and_then(|s| owner.and_then(|i| s.island(i)).or_else(|| s.island(Island::Pill))).unwrap_or_default();
         let prev = self.shown.panel.as_ref().map(|p| p.what.clone());
         let fresh = prev.as_ref() != Some(&what);
         let was = std::mem::take(&mut self.soft);
@@ -1665,7 +1667,7 @@ impl App {
             }
             self.st.can_back = self.back.is_some();
         }
-        self.shown.panel = Some(Panel { what: what.clone(), monitor, from: from.unwrap_or(rect(0.0, 0.0, 0.0, 0.0)) });
+        self.shown.panel = Some(Panel { what: what.clone(), monitor, from, owner });
         self.passing = None;
         self.shown.tip = None;
         self.st.monitor = monitor;
@@ -1700,7 +1702,9 @@ impl App {
     pub fn open_soft(&mut self, what: What, monitor: isize, from: Rect) {
         self.back = None;
         self.st.can_back = false;
-        self.shown.panel = Some(Panel { what, monitor, from });
+        self.cancel(Tick::Unhover);
+        let owner = crate::overlay::panel_owner(&what, None);
+        self.shown.panel = Some(Panel { what, monitor, from, owner });
         self.shown.tip = None;
         self.st.monitor = monitor;
         self.soft = true;
@@ -1785,7 +1789,7 @@ impl App {
         self.cancel(Tick::Tip);
         self.cancel(Tick::Unhover);
         self.focus = None;
-        self.shown.menu = Some(Panel { what, monitor, from: rect(x, y, 0.0, 0.0) });
+        self.shown.menu = Some(Panel { what, monitor, owner: None, from: rect(x, y, 0.0, 0.0) });
         self.dirty |= topic::VIEW;
         if !self.run.hands_off {
             if let Some(h) = self.screen(monitor).map(|s| s.input) {
@@ -1900,7 +1904,7 @@ impl App {
         } else if had_busy && self.visible && !self.game {
             self.st.ai_hold_until = Some(t_now + Duration::from_millis(2500));
         }
-        if self.panel() == Some(&What::Widget(Island::Ai)) {
+        if matches!(self.panel(), Some(What::AiActivity | What::Widget(Island::Ai))) {
             self.dirty |= topic::LIMITS;
         }
         self.dirty |= topic::APPS | topic::PILL;
@@ -1976,7 +1980,7 @@ impl App {
             self.start_over();
             // Stay in the settings while trying things out.
             if let Some(p) = open {
-                self.open(p.what, Some(p.monitor), None);
+                self.open(p.what, Some(p.monitor), p.owner);
             }
         }
         if was.bar.hide != now.bar.hide {
@@ -2176,6 +2180,7 @@ mod start_tests {
         st.stats.tasks = Some(Tasks { phase: TaskPhase::Idle, codex: 0, gemini: 0, exhausted: 0, low: 0 });
         assert!(!st.ai_attention());
         st.agents = Some(vec![smooth_core::agents::Agent {
+            requested: None,
             provider: "T3 Code".into(),
             helper: false,
             id: "t1".into(),

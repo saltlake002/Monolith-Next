@@ -17,6 +17,11 @@ const HW_TABS: f32 = 38.0;
 pub fn size(st: &State, ctx: Ctx, w: &What) -> (f32, f32) {
     let max = ctx.h - 90.0;
     match w {
+        What::AiActivity => {
+            let rows = live_threads(st).len().clamp(1, 5);
+            let limits = summary_limits(st, utc(st)).count();
+            (356., (2. * PAD + 34. + TASK_H * rows as f32 + quota_height(limits) + 38.).min(max))
+        }
         What::Widget(i) => match i {
             Island::Memory | Island::Cpu => {
                 let rows = if *i == Island::Cpu { hardware_height(st) } else { 0.0 };
@@ -59,6 +64,9 @@ fn hw_tabs(ui: &mut Ui, a: &mut Rect, current: Island) {
 pub fn draw(ui: &mut Ui, w: &What) {
     let (st, c) = (ui.st, ui.c);
     let mut a = ui.p.area().inset(PAD, PAD);
+    if *w == What::AiActivity {
+        return overview(ui, a);
+    }
     let What::Widget(i) = *w else { return };
     match i {
         Island::Memory => {
@@ -271,6 +279,103 @@ const TASK_H: f32 = 50.;
 fn live_threads(st: &State) -> Vec<&Agent> {
     st.task_rows()
 }
+// Use the same account visibility, reset rules and time window as Control Center.
+fn summary_limits(st: &State, now: i64) -> impl Iterator<Item = (&Plan, Window)> {
+    plans(st).filter_map(move |p| super::island::quota_window(st, p, now).map(|w| (p, w.current(now)))).take(3)
+}
+fn quota_height(count: usize) -> f32 {
+    if count == 0 {
+        0.
+    } else {
+        count as f32 * 23. + 12.
+    }
+}
+
+fn overview(ui: &mut Ui, mut a: Rect) {
+    let st = ui.st;
+    let count = live_threads(st).len();
+    let mut header = a.cut_top(30.);
+    a.cut_top(4.);
+    let jump = header.cut_right(30.);
+    let title = tr("AI activity");
+    // Cover the former capsule, including the space above the text.
+    let title_area = rect(0., 0., jump.x, a.y);
+    ui.spot(title_area, title, 16., Act::OpenAgentTool).glow = None;
+    glass_circle_btn(ui, jump, g::WINDOW, 12., tr("Open AI tool"), false, Act::OpenAgentTool);
+    header.cut_right(10.);
+    let head_w = ui.p.measure(title, 15., 600) + 12.;
+    ltext(ui, title, header.cut_left(head_w), 15., 600, INK_PRIMARY);
+    if count > 0 {
+        ltext(ui, &plural(count as u64, "task", "tasks", " 个任务"), header, 12., 500, ink_secondary());
+    }
+
+    let mut foot = a.cut_bottom(32.);
+    a.cut_bottom(6.);
+    let open = foot;
+    platter(ui, open, 16.);
+    foot = foot.inset(12., 0.);
+    licon(ui, g::RIGHT, foot.cut_right(12.), 10., ink_secondary());
+    ltext(ui, tr("View full limits"), foot, 12.5, 600, INK_PRIMARY);
+    ui.spot(open, tr("View full limits"), 16., Act::Open(What::Widget(Island::Ai)));
+
+    let mut limits: Vec<_> = summary_limits(st, utc(st)).collect();
+    while !limits.is_empty() && quota_height(limits.len()) + TASK_H > a.h {
+        limits.pop();
+    }
+    if !limits.is_empty() {
+        let mut quota = a.cut_bottom(quota_height(limits.len())).inset(6., 6.);
+        for (plan, w) in limits {
+            let mut row = quota.cut_top(23.);
+            let tag = super::island::window_tag(&w);
+            ui.spot(row, &format!("{} · {tag}", plan.name), 8., Act::Open(What::Widget(Island::Ai)));
+            let name = if plan.name.is_empty() { &plan.maker } else { &plan.name };
+            let v = (w.used / 100.).clamp(0., 1.);
+            let shown = st.cfg.ai.shown(v).clamp(0., 1.);
+            let color = if v >= 0.9 { ink_warn() } else { ink_live() };
+            lright(ui, &percent(shown), row.cut_right(45.), 12., 600, INK_PRIMARY);
+            let label = row.cut_left((row.w * 0.55).min(150.));
+            ltext(ui, &format!("{name} · {tag}"), label, 11.5, 500, ink_secondary());
+            row.cut_left(8.);
+            let track = row.center(row.w, 4.);
+            ui.p.fill(track, 2., INK_PRIMARY.alpha(0.14));
+            if shown > 0. {
+                ui.p.fill(rect(track.x, track.y, track.w * shown, track.h), 2., color);
+            }
+        }
+        let mode = if st.cfg.ai.count == Count::Left { tr("what is left") } else { tr("what is used") };
+        if ui.p.measure(tr("View full limits"), 12.5, 600) + ui.p.measure(mode, 11.5, 400) + 12. <= foot.w {
+            foot.cut_right(6.);
+            lright(ui, mode, foot, 11.5, 400, ink_secondary());
+        }
+    }
+
+    if count > 0 {
+        ui.out.body = Some((a, TASK_H * count as f32));
+    } else {
+        // Aggregate-only publishers have no navigable thread or per-task title.
+        platter(ui, a, 14.);
+        let mut row = a.inset(12., 0.);
+        let active = st.stats.activity.filter(|b| b.active > 0);
+        let label = task_label(st).unwrap_or_else(|| if active.is_some() { tr("Running") } else { tr("Idle") });
+        if let Some(b) = active {
+            lright(ui, &format!("×{}   {:02}:{:02}", b.active, b.seconds / 60, b.seconds % 60), row.cut_right(106.), 12., 600, ink_live());
+        }
+        ltext(ui, label, row, 13., 500, ink_secondary());
+        ui.spot(a, label, 14., Act::OpenAgentTool);
+    }
+    for spot in &mut ui.out.spots {
+        spot.alt = Act::Open(What::Widget(Island::Ai));
+    }
+}
+
+fn elapsed(thread: &Agent, now: i64) -> Option<String> {
+    let seconds = now.checked_sub(thread.requested?)?;
+    if thread.phase != Phase::Working || seconds < 0 {
+        return None;
+    }
+    Some(if seconds < 3600 { format!("{:02}:{:02}", seconds / 60, seconds % 60) } else { format!("{}:{:02}:{:02}", seconds / 3600, seconds / 60 % 60, seconds % 60) })
+}
+
 fn limits_height(st: &State) -> f32 {
     let plans_h: f32 = plans(st).map(|p| plan_height(p, utc(st))).sum();
     live_threads(st).len() as f32 * TASK_H + if plans_h == 0.0 { 220.0 } else { plans_h }
@@ -364,7 +469,7 @@ fn plan(ui: &mut Ui, r: Rect, p: &Plan) {
 }
 
 pub fn body(ui: &mut Ui, w: &What) {
-    if *w != What::Widget(Island::Ai) {
+    if !matches!(w, What::AiActivity | What::Widget(Island::Ai)) {
         return;
     }
     let st = ui.st;
@@ -381,12 +486,30 @@ pub fn body(ui: &mut Ui, w: &What) {
             Phase::Question => ui.c.accent,
             _ => ui.c.good,
         };
+        if *w == What::AiActivity {
+            let dot = row.cut_left(17.);
+            orb(ui, dot.x + 4., dot.cy(), color, true);
+            let mut top = row.cut_top(20.);
+            let right = elapsed(thread, utc(st)).unwrap_or_else(|| status.into());
+            let width = (ui.p.measure(&right, 12., 600) + 6.).min(top.w * 0.58);
+            lright(ui, &right, top.cut_right(width), 12., 600, color);
+            ltext(ui, &thread.provider, top, 12.5, 600, INK_PRIMARY);
+            let detail = if thread.project.is_empty() { title.to_owned() } else { format!("{} · {title}", thread.project) };
+            ltext(ui, &detail, row, 11.5, 400, ink_secondary());
+            let spot = ui.spot(line, title, 14., Act::Agent(thread.id.clone()));
+            spot.detail = format!("{} · {status} · {detail}", thread.provider);
+            spot.alt = Act::Open(What::Widget(Island::Ai));
+            continue;
+        }
         let width = ui.p.measure(status, 12., 600).min(row.w * 0.50) + 8.;
         ui.right(status, row.cut_right(width), 12., 600, color);
         ui.text(title, row.cut_top(22.), 13., 600, ui.c.text);
         let detail = if thread.project.is_empty() { thread.provider.clone() } else { format!("{} · {}", thread.provider, thread.project) };
         ui.text(&detail, row, 11.5, 400, ui.c.dim);
         ui.spot(line, title, 12., Act::Agent(thread.id.clone())).detail = format!("{detail} · {status}");
+    }
+    if *w == What::AiActivity {
+        return;
     }
     if plans(st).next().is_none() {
         let mut empty = a.cut_top(210.);
@@ -410,6 +533,20 @@ mod tests {
     }
 
     #[test]
+    fn task_timer_only_counts_a_known_running_request() {
+        let mut thread =
+            Agent { requested: Some(100), helper: false, provider: "Codex".into(), id: "live".into(), title: String::new(), project: String::new(), run: "r".into(), phase: Phase::Working };
+        assert_eq!(elapsed(&thread, 223).as_deref(), Some("02:03"));
+        assert_eq!(elapsed(&thread, 3761).as_deref(), Some("1:01:01"));
+        assert_eq!(elapsed(&thread, 99), None);
+        thread.phase = Phase::Approval;
+        assert_eq!(elapsed(&thread, 223), None);
+        thread.phase = Phase::Working;
+        thread.requested = None;
+        assert_eq!(elapsed(&thread, 223), None);
+    }
+
+    #[test]
     fn task_list_prioritizes_requests_and_honors_privacy() {
         let mut st = example();
         use smooth_core::config::Agents;
@@ -418,7 +555,7 @@ mod tests {
             [Phase::Working, Phase::Idle, Phase::Done, Phase::Approval, Phase::Question]
                 .into_iter()
                 .enumerate()
-                .map(|(i, phase)| Agent { helper: false, provider: "T3 Code".into(), id: i.to_string(), title: String::new(), project: String::new(), run: String::new(), phase })
+                .map(|(i, phase)| Agent { requested: None, helper: false, provider: "T3 Code".into(), id: i.to_string(), title: String::new(), project: String::new(), run: String::new(), phase })
                 .collect(),
         );
         assert_eq!(live_threads(&st).iter().map(|a| a.id.as_str()).collect::<Vec<_>>(), ["3", "4", "0"]);

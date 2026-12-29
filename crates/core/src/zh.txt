@@ -634,3 +634,4 @@ Scroll to browse = 滚轮翻阅
 Filter by @app and text = 按 @应用 和文字组合筛选
 For scrolling captures, press L, scroll down half a page and press Space. Enter copies the result. = 框选后按 L 开始长截图。每向下滚动半页按一次空格，按 Enter 复制长图。
 On a pin, Ctrl + click edits the original, middle-click copies and Shift + middle-click saves a PNG. = 贴图上按 Ctrl + 左键编辑原图，中键复制，Shift + 中键保存 PNG 到「图片」里的 Monolith 文件夹。
+View full limits = 查看完整额度

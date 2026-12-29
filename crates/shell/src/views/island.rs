@@ -472,7 +472,7 @@ struct QuotaSnapshot {
     maker: String,
 }
 
-fn window_tag(w: &Window) -> String {
+pub(super) fn window_tag(w: &Window) -> String {
     if !w.label.is_empty() {
         return w.label.clone();
     }
@@ -485,6 +485,13 @@ fn window_tag(w: &Window) -> String {
     }
 }
 
+pub(super) fn quota_window<'a>(st: &State, p: &'a Plan, now: i64) -> Option<&'a Window> {
+    match st.cfg.ai.number {
+        Number::Session => p.windows.iter().find(|w| w.length > 0 && w.length <= DAY).or_else(|| p.windows.first()),
+        Number::Week => p.windows.iter().find(|w| w.length > DAY && w.length <= 10 * DAY).or_else(|| p.windows.last()),
+        Number::Fullest => p.windows.iter().max_by(|a, b| a.current(now).used.total_cmp(&b.current(now).used)),
+    }
+}
 fn pick_quota(st: &State) -> Option<QuotaSnapshot> {
     let now = bar::utc(st);
     let mut best: Option<(&Plan, Window)> = None;
@@ -492,11 +499,7 @@ fn pick_quota(st: &State) -> Option<QuotaSnapshot> {
         if seat == Seat::Hidden || p.windows.is_empty() {
             continue;
         }
-        let chosen = match st.cfg.ai.number {
-            Number::Session => p.windows.iter().find(|w| w.length > 0 && w.length <= DAY).or_else(|| p.windows.first()),
-            Number::Week => p.windows.iter().find(|w| w.length > DAY && w.length <= 10 * DAY).or_else(|| p.windows.last()),
-            Number::Fullest => p.windows.iter().max_by(|a, b| a.current(now).used.total_cmp(&b.current(now).used)),
-        };
+        let chosen = quota_window(st, p, now);
         if let Some(w) = chosen {
             let cur = w.current(now);
             if best.as_ref().is_none_or(|(_, bw)| cur.used > bw.used) {
@@ -862,8 +865,16 @@ mod tests {
 
         // Dedicated satellites: AI (jumps straight to tool), Music (opens mini player), Shot (drags & previews).
         let mut sat = base_state();
-        sat.agents =
-            Some(vec![Agent { helper: false, provider: "T3 Code".into(), id: "thread-1".into(), title: "Fix layout".into(), project: "Monolith".into(), run: "run-1".into(), phase: Phase::Question }]);
+        sat.agents = Some(vec![Agent {
+            requested: None,
+            helper: false,
+            provider: "T3 Code".into(),
+            id: "thread-1".into(),
+            title: "Fix layout".into(),
+            project: "Monolith".into(),
+            run: "run-1".into(),
+            phase: Phase::Question,
+        }]);
         sat.track = Some(mock_track());
         sat.stash.push(StashKind::Image("C:\\shot.png".into()), 0, Some(Picture { w: 160, h: 90, bytes: 1, shot: true }));
         let id = sat.stash.items[0].id;
@@ -895,12 +906,92 @@ mod tests {
     }
 
     #[test]
+    fn ai_preview_grows_in_place_and_keeps_each_thread_clickable() -> windows::core::Result<()> {
+        use crate::{layout, views};
+        let gfx = test_gfx()?;
+        let ctx = Ctx { monitor: 1, w: 1920., h: 1080. };
+        let mut st = base_state();
+        st.cfg.alerts.agents = smooth_core::config::Agents::All;
+        st.track = Some(mock_track());
+        st.accounts = vec![mock_plan(bar::utc(&st))];
+        let what = What::AiActivity;
+        let mut single_height = 0.;
+        for count in [1, 2, 7, 1, 0] {
+            st.agents = Some(
+                (0..count)
+                    .map(|i| Agent {
+                        id: format!("session-{i}"),
+                        run: "run".into(),
+                        requested: Some(bar::utc(&st) - 43),
+                        title: format!("Task {i}"),
+                        project: "Monolith".into(),
+                        helper: i > 0,
+                        provider: if i == 0 { "Codex".into() } else { "Gemini · lys".into() },
+                        phase: Phase::Working,
+                    })
+                    .collect(),
+            );
+            let compact = layout::islands(&st, &gfx.shared, ctx, None);
+            let (w, h) = views::size(&st, &gfx.shared, ctx, &what);
+            let expanded = layout::islands(&st, &gfx.shared, ctx, Some((Island::Ai, (w, h))));
+            let find = |slots: &[(Island, Rect)], id| slots.iter().find(|(i, _)| *i == id).unwrap().1;
+            for id in [Island::Pill, Island::Music] {
+                assert_eq!(find(&expanded, id), find(&compact, id));
+            }
+            if count > 0 {
+                assert_eq!(find(&expanded, Island::Ai).x, find(&compact, Island::Ai).x);
+            }
+            match count {
+                1 if single_height == 0. => single_height = h,
+                0 | 1 => assert_eq!(h, single_height),
+                _ => assert!(h > single_height),
+            }
+            let mut list = None;
+            gfx.offscreen(w as u32, h as u32, 1., |p| {
+                let mut ui = Ui::new(p, &st, ctx);
+                views::draw(&mut ui, &what);
+                let jump = top_at(&ui.out.spots, 70., 12.).unwrap();
+                assert!(matches!(jump.act, Act::OpenAgentTool));
+                assert!(matches!(jump.alt, Act::Open(What::Widget(Island::Ai))));
+                let foot = top_at(&ui.out.spots, w / 2., h - 30.).unwrap();
+                assert!(matches!(foot.act, Act::Open(What::Widget(Island::Ai))));
+                list = ui.out.body;
+            })?;
+            if count == 0 {
+                assert!(list.is_none());
+                continue;
+            }
+            let (area, total) = list.unwrap();
+            assert_eq!(total > area.h, count > 5);
+            gfx.offscreen(area.w as u32, total as u32, 1., |p| {
+                let mut ui = Ui::new(p, &st, ctx);
+                views::body(&mut ui, &what);
+                assert_eq!(ui.out.spots.len(), count);
+                for (i, s) in ui.out.spots.iter().enumerate() {
+                    assert!(matches!(&s.act, Act::Agent(id) if id==&format!("session-{i}")));
+                    assert!(s.r.bottom() <= total);
+                }
+            })?;
+        }
+        Ok(())
+    }
+
+    #[test]
     fn running_agent_is_clickable_on_both_island_and_control_card() -> windows::core::Result<()> {
         let gfx = test_gfx()?;
         let ctx = Ctx { monitor: 0, w: 1920.0, h: 1080.0 };
         let mut st = base_state();
         st.cfg.alerts.agents = smooth_core::config::Agents::All;
-        st.agents = Some(vec![Agent { helper: false, provider: "T3 Code".into(), id: "live".into(), title: "Running task".into(), project: "Test".into(), run: "run".into(), phase: Phase::Working }]);
+        st.agents = Some(vec![Agent {
+            requested: None,
+            helper: false,
+            provider: "T3 Code".into(),
+            id: "live".into(),
+            title: "Running task".into(),
+            project: "Test".into(),
+            run: "run".into(),
+            phase: Phase::Working,
+        }]);
         st.stats.tasks = Some(monolith_bridge::Tasks { phase: monolith_bridge::TaskPhase::Thinking, codex: 1, ..Default::default() });
         let spots = render_island(&gfx, ctx, &st, Island::Ai, 38.0)?;
         let (w, h) = island_size(&st, &gfx.shared, Island::Ai);
@@ -918,8 +1009,16 @@ mod tests {
     #[test]
     fn ai_and_media_split_out_without_hijacking_the_anchor_pill() {
         let mut st = base_state();
-        st.agents =
-            Some(vec![Agent { helper: false, provider: "T3 Code".into(), id: "thread-1".into(), title: "Fix".into(), project: "Monolith".into(), run: "run-1".into(), phase: Phase::Question }]);
+        st.agents = Some(vec![Agent {
+            requested: None,
+            helper: false,
+            provider: "T3 Code".into(),
+            id: "thread-1".into(),
+            title: "Fix".into(),
+            project: "Monolith".into(),
+            run: "run-1".into(),
+            phase: Phase::Question,
+        }]);
         assert!(ai_satellite_active(&st));
         assert_eq!(legacy_state(&st), None, "AI uses its own satellite island instead of hijacking the anchor pill");
 

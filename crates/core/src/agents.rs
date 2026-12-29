@@ -13,6 +13,8 @@ pub struct Row {
     pub provider: String,
     /// The last run that has begun, and how it is going.
     pub run: String,
+    /// Start of the current run request, in UTC seconds when available.
+    pub requested: Option<i64>,
     pub status: String,
     /// Another message is waiting for its turn.
     pub queued: bool,
@@ -56,6 +58,8 @@ pub struct Agent {
     pub title: String,
     pub project: String,
     pub run: String,
+    /// Start of the current run request, in UTC seconds when available.
+    pub requested: Option<i64>,
     pub phase: Phase,
 }
 
@@ -106,6 +110,7 @@ pub fn agents(rows: &[Row]) -> Vec<Agent> {
             title: r.title.trim().into(),
             project: r.project.clone(),
             run: r.run.clone(),
+            requested: r.requested,
             phase: phase(r),
         })
         .collect();

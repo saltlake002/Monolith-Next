@@ -30,7 +30,8 @@ SELECT t.thread_id, t.title,
   (SELECT p.title FROM projection_projects p WHERE p.project_id = t.project_id),
   CASE json_extract(t.payload_json, '$.lineage.relationshipToParent')
     WHEN 'subagent' THEN json_extract(t.payload_json, '$.lineage.parentThreadId') END,
-  r.run_id, CASE WHEN r.status = 'failed' AND COALESCE(r.completed_at,t.updated_at) < strftime('%Y-%m-%dT%H:%M:%fZ','now','-60 seconds') THEN 'idle' ELSE r.status END,
+  r.run_id, CASE WHEN r.status = 'running' THEN strftime('%s', r.requested_at) END,
+  CASE WHEN r.status = 'failed' AND COALESCE(r.completed_at,t.updated_at) < strftime('%Y-%m-%dT%H:%M:%fZ','now','-60 seconds') THEN 'idle' ELSE r.status END,
   COALESCE(json_extract(r.payload_json, '$.providerInstanceId'), json_extract(t.payload_json, '$.providerInstanceId')),
   EXISTS (SELECT 1 FROM orchestration_v2_projection_runs q WHERE q.thread_id = t.thread_id AND q.status = 'queued'),
   (SELECT q.kind FROM orchestration_v2_projection_runtime_requests q
@@ -48,8 +49,8 @@ WHERE t.updated_at > strftime('%Y-%m-%dT%H:%M:%fZ', 'now', '-' || ?1 || ' days')
 pub fn read(root: &Path) -> Option<Vec<Row>> {
     let rows = Db::open(&database(root))?.rows(THREADS, 2)?;
     let row = |v: Vec<String>| {
-        let [id, title, project, parent, run, status, provider, queued, request, background] = <[String; 10]>::try_from(v).ok()?;
-        Some(Row { id, title, project, parent, run, status, provider, queued: queued == "1", request, background })
+        let [id, title, project, parent, run, requested, status, provider, queued, request, background] = <[String; 11]>::try_from(v).ok()?;
+        Some(Row { id, title, project, parent, run, requested: requested.parse().ok(), status, provider, queued: queued == "1", request, background })
     };
     rows.into_iter().map(row).collect()
 }
