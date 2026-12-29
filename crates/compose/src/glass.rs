@@ -118,7 +118,8 @@ pub struct Glass {
     material: Cell<Option<(f32, bool, crate::optics::Tone)>>,
     profile: Cell<Option<(f32, f32, f32, bool)>>,
     light: RefCell<Option<CompositionRadialGradientBrush>>,
-    lit: Cell<bool>,
+    lit: Cell<u8>,
+    nearby: Cell<Option<(f32, f32, u8)>>,
     pull: Cell<(i8, i8)>,
     shadow: SpriteVisual,
     rim: ShapeVisual,
@@ -145,6 +146,22 @@ const NAMES: [&HSTRING; 5] = [h!("px"), h!("py"), h!("w"), h!("h"), h!("r")];
 const PRESS_SCALE: f32 = 0.96;
 const PRESS_DROP: f32 = 1.0;
 
+// Distances are in DIPs. Keep the actual input region and content at their
+// original size. Inside the island the high-rate pointer path owns the sheen.
+fn proximity((x, y, w, h): (f32, f32, f32, f32)) -> Option<(f32, f32, u8)> {
+    if w <= 0. || h <= 0. {
+        return None;
+    }
+    let (px, py) = (x.clamp(0., w), y.clamp(0., h));
+    let d2 = (x - px).powi(2) + (y - py).powi(2);
+    if d2 <= 0. || d2 >= 24. * 24. {
+        return None;
+    }
+    let a = 1. - d2.sqrt() / 24.;
+    let strength = (8. * a * a * (3. - 2. * a)).round() as u8;
+    (strength != 0).then_some((px / w, py / h, strength))
+}
+
 fn can_reverse_pop_in(fade_until: Option<Instant>, now: Instant) -> bool {
     fade_until.is_some_and(|t| now < t)
 }
@@ -160,7 +177,7 @@ impl Glass {
     pub fn new(gfx: &Rc<Gfx>, overlay: (f32, f32)) -> Result<Glass> {
         let c = &gfx.compositor;
         let props = c.CreatePropertySet()?;
-        for n in NAMES.iter().chain(&[h!("ax"), h!("ay")]) {
+        for n in NAMES.iter().chain(&[h!("ax"), h!("ay"), h!("ex"), h!("ey")]) {
             props.InsertScalar(n, 0.0)?;
         }
         let expr = |e: &HSTRING| -> Result<ExpressionAnimation> {
@@ -168,10 +185,10 @@ impl Glass {
             x.SetReferenceParameter(h!("g"), &props)?;
             Ok(x)
         };
-        const POS: &str = "Vector2(g.px - g.w * g.ax, g.py - g.h * g.ay)";
+        const POS: &str = "Vector2(g.px - g.w * g.ax - g.ex, g.py - g.h * g.ay - g.ey)";
         let pos2 = expr(&HSTRING::from(POS))?;
-        let pos3 = expr(&HSTRING::from("Vector3(g.px - g.w * g.ax, g.py - g.h * g.ay, 0)"))?;
-        let size = expr(h!("Vector2(g.w, g.h)"))?;
+        let pos3 = expr(&HSTRING::from("Vector3(g.px - g.w * g.ax - g.ex, g.py - g.h * g.ay - g.ey, 0)"))?;
+        let size = expr(h!("Vector2(g.w + 2 * g.ex, g.h + 2 * g.ey)"))?;
         let radius = expr(h!("Vector2(Min(g.r, g.h / 2), Min(g.r, g.h / 2))"))?;
 
         let geo = c.CreateRoundedRectangleGeometry()?;
@@ -200,16 +217,16 @@ impl Glass {
         let rim = c.CreateShapeVisual()?;
         rim.SetSize(Vector2 { X: overlay.0, Y: overlay.1 })?;
         let line = c.CreateRoundedRectangleGeometry()?;
-        line.StartAnimation(h!("Offset"), &expr(h!("Vector2(g.px - g.w * g.ax + 0.5, g.py - g.h * g.ay + 0.5)"))?)?;
-        line.StartAnimation(h!("Size"), &expr(h!("Vector2(Max(g.w - 1, 0), Max(g.h - 1, 0))"))?)?;
+        line.StartAnimation(h!("Offset"), &expr(h!("Vector2(g.px - g.w * g.ax - g.ex + 0.5, g.py - g.h * g.ay - g.ey + 0.5)"))?)?;
+        line.StartAnimation(h!("Size"), &expr(h!("Vector2(Max(g.w + 2 * g.ex - 1, 0), Max(g.h + 2 * g.ey - 1, 0))"))?)?;
         line.StartAnimation(h!("CornerRadius"), &expr(h!("Vector2(Max(Min(g.r, g.h / 2) - 0.5, 0), Max(Min(g.r, g.h / 2) - 0.5, 0))"))?)?;
         let shape = c.CreateSpriteShapeWithGeometry(&line)?;
         shape.SetStrokeThickness(1.0)?;
         rim.Shapes()?.Append(&shape)?;
         // Contiguous inner meniscus cushion (1.0..2.4px, zero gap so it never reads as a double border).
         let bevel = c.CreateRoundedRectangleGeometry()?;
-        bevel.StartAnimation(h!("Offset"), &expr(h!("Vector2(g.px - g.w * g.ax + 1.4, g.py - g.h * g.ay + 1.4)"))?)?;
-        bevel.StartAnimation(h!("Size"), &expr(h!("Vector2(Max(g.w - 2.8, 0), Max(g.h - 2.8, 0))"))?)?;
+        bevel.StartAnimation(h!("Offset"), &expr(h!("Vector2(g.px - g.w * g.ax - g.ex + 1.4, g.py - g.h * g.ay - g.ey + 1.4)"))?)?;
+        bevel.StartAnimation(h!("Size"), &expr(h!("Vector2(Max(g.w + 2 * g.ex - 2.8, 0), Max(g.h + 2 * g.ey - 2.8, 0))"))?)?;
         bevel.StartAnimation(h!("CornerRadius"), &expr(h!("Vector2(Max(Min(g.r, g.h / 2) - 1.4, 0), Max(Min(g.r, g.h / 2) - 1.4, 0))"))?)?;
         let inner = c.CreateSpriteShapeWithGeometry(&bevel)?;
         inner.SetStrokeThickness(1.4)?;
@@ -237,7 +254,8 @@ impl Glass {
             material: Cell::new(None),
             profile: Cell::new(None),
             light: RefCell::new(None),
-            lit: Cell::new(false),
+            lit: Cell::new(0),
+            nearby: Cell::new(None),
             pull: Cell::new((0, 0)),
             shadow,
             rim,
@@ -352,7 +370,8 @@ impl Glass {
         self.backdrop.SetOpacity(1.)?;
         self.tint.SetOpacity(1.)?;
         self.reflection.SetIsVisible(clear)?;
-        self.lit.set(false);
+        self.lit.set(0);
+        self.nearby.set(None);
         fade(&self.reflection, None, 0., Duration::ZERO, Duration::ZERO)?;
         self.light.replace(None);
         if clear {
@@ -390,11 +409,24 @@ impl Glass {
     }
 
     pub fn reflect(&self, point: Option<(f32, f32)>, compact: bool, spring: Option<Spring>) -> Result<()> {
+        self.nearby.set(None);
+        self.illuminate(point, compact, spring, if point.is_some() { 8 } else { 0 })
+    }
+
+    pub fn approach(&self, local: Option<(f32, f32, f32, f32)>, spring: Option<Spring>) -> Result<()> {
+        let near = local.filter(|_| spring.is_some() && !self.pressed.get()).and_then(proximity);
+        if self.nearby.replace(near) == near {
+            return Ok(());
+        }
+        self.illuminate(near.map(|(x, y, _)| (x, y)), true, spring, near.map_or(0, |p| p.2))
+    }
+
+    fn illuminate(&self, point: Option<(f32, f32)>, compact: bool, spring: Option<Spring>, lit: u8) -> Result<()> {
+        let gain = lit as f32 / 8.;
         if let Some(brush) = self.light.borrow().as_ref() {
-            let lit = point.is_some();
             if self.lit.replace(lit) != lit {
-                let ms = if lit { 85 } else { 155 };
-                fade(&self.reflection, None, if lit { 1. } else { 0. }, if spring.is_some() { Duration::from_millis(ms) } else { Duration::ZERO }, Duration::ZERO)?;
+                let ms = if lit > 0 { 85 } else { 155 };
+                fade(&self.reflection, None, gain, if spring.is_some() { Duration::from_millis(ms) } else { Duration::ZERO }, Duration::ZERO)?;
             }
             if let Some((x, y)) = point {
                 // The reflection travels up the curved sides as it approaches a bevel.
@@ -402,7 +434,7 @@ impl Glass {
                 brush.SetEllipseCenter(Vector2 { X: 0.04 + 0.92 * x, Y: (0.09 + 0.82 * y - 0.16 * edge).max(0.) })?;
             }
         }
-        let pull = point.filter(|_| compact && spring.is_some() && !self.pressed.get()).map_or((0, 0), |(x, y)| (((x - 0.5) * 8.).round() as i8, ((y - 0.5) * 4.).round() as i8));
+        let pull = point.filter(|_| compact && spring.is_some() && !self.pressed.get()).map_or((0, 0), |(x, y)| (((x - 0.5) * 8. * gain).round() as i8, ((y - 0.5) * 4. * gain).round() as i8));
         self.magnet(pull, spring)
     }
 
@@ -411,6 +443,14 @@ impl Glass {
     fn magnet(&self, pull: (i8, i8), spring: Option<Spring>) -> Result<()> {
         let was = self.pull.replace(pull);
         let k = self.material.get().map_or(1., |m| m.0);
+        // Stretch the clip, rim and refracted bitmap together, leaving text sharp.
+        // No lens map, texture or layout is invalidated by the displacement.
+        if pull.0.abs() != was.0.abs() {
+            go(&self.props, h!("ex"), None, pull.0.abs() as f32 * 0.22 * k, spring, Duration::ZERO)?;
+        }
+        if pull.1.abs() != was.1.abs() {
+            go(&self.props, h!("ey"), None, pull.1.abs() as f32 * 0.24 * k, spring, Duration::ZERO)?;
+        }
         if pull.0 != was.0 {
             go(&self.root, h!("Offset.X"), None, pull.0 as f32 * 0.40 * k, spring, Duration::ZERO)?;
         }
@@ -680,10 +720,8 @@ impl Glass {
         let r = self.target().rect;
         self.root.SetCenterPoint(Vector3 { X: r.cx(), Y: r.cy(), Z: 0.0 })?;
         if down {
-            let was = self.pull.replace((0, 0));
-            if was.0 != 0 {
-                go(&self.root, h!("Offset.X"), None, 0.0, on, Duration::ZERO)?;
-            }
+            self.nearby.set(None);
+            self.magnet((0, 0), on)?;
             let drop = PRESS_DROP * k;
             self.press_from.set(on.is_none().then_some((PRESS_SCALE, drop)));
             go(&self.root, h!("Offset.Y"), None, drop, on, Duration::ZERO)?;
@@ -875,6 +913,19 @@ mod tests {
         assert!(is_shrinking(shape(179.0, 38.5), shape(178.0, 38.0)));
         assert!(!is_shrinking(shape(178.0, 38.0), shape(178.0, 38.0)));
         assert!(!is_shrinking(shape(178.0, 38.0), shape(420.0, 428.0)));
+    }
+
+    #[test]
+    fn halo_is_bounded_monotone_and_yields_to_real_hover() {
+        let p = |d| proximity((100. + d, 15., 100., 30.));
+        assert_eq!(p(-1.), None);
+        assert_eq!(p(0.), None);
+        assert_eq!(p(1.), Some((1., 0.5, 8)));
+        assert_eq!(p(12.), Some((1., 0.5, 4)));
+        assert_eq!(p(24.), None);
+        assert_eq!(proximity((-18., -18., 100., 30.)), None);
+        let levels: Vec<_> = (1..=25).map(|i| p(i as f32).map_or(0, |p| p.2)).collect();
+        assert!(levels.windows(2).all(|w| w[0] >= w[1]));
     }
 
     #[test]

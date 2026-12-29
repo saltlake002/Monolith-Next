@@ -68,6 +68,7 @@ pub enum Tick {
     Display,
     Trim,
     PinHud,
+    AutoScroll,
 }
 
 /// After this many failures the taskbar comes back while we keep trying.
@@ -433,6 +434,9 @@ impl App {
             self.st.capture_key = key;
             self.dirty |= topic::VIEW;
         }
+        if !self.capture.scrolling() || !self.desktop().active {
+            self.cancel(Tick::AutoScroll);
+        }
         if available && !self.capture.editing() {
             let cadence = if self.panel().is_some() || self.shown.menu.is_some() || self.edge.is_dwelling() { 33 } else { 65 };
             self.after(Tick::IslandEdge, cadence);
@@ -720,6 +724,16 @@ impl App {
             Tick::Unhover => {
                 if self.soft {
                     self.close(false);
+                }
+            }
+            Tick::AutoScroll => {
+                if self.capture.scrolling() {
+                    if let Some(ms) = self.auto_scroll_tick() {
+                        self.after(Tick::AutoScroll, ms);
+                    } else if !self.capture.editing() {
+                        self.dirty |= topic::VIEW;
+                        self.after(Tick::Look, 0);
+                    }
                 }
             }
             Tick::IslandEdge => self.island_edge(),
@@ -1510,6 +1524,7 @@ impl App {
         self.edge.reset();
         for s in &mut self.screens {
             s.edge_dwell_end(self.motion, gentle);
+            s.approach(None, self.motion);
         }
     }
     // Observe the pointer instead of covering the title bar with an input window.
@@ -1520,8 +1535,7 @@ impl App {
             self.reset_edge(false);
             return;
         }
-        use windows::Win32::UI::Input::KeyboardAndMouse::VK_LBUTTON;
-        if !self.desktop().active || !matches!(self.grab, crate::input::Grab::None) || self.shown.menu.is_some() || win::held(VK_LBUTTON) {
+        if !self.desktop().active || !matches!(self.grab, crate::input::Grab::None) || self.shown.menu.is_some() || win::pointer_busy() {
             self.reset_edge(false);
             return;
         }
@@ -1559,6 +1573,9 @@ impl App {
             return;
         };
         let now = Instant::now();
+        for (n, screen) in self.screens.iter().enumerate() {
+            screen.approach((n == idx).then_some((x, y)), self.motion);
+        }
         let was_hidden = !side.shows_pill();
         let pill_visible = self.screens[idx].shows_island(&self.st, Island::Pill);
         let in_reveal = (0.0..=6.0).contains(&y);
@@ -2189,6 +2206,8 @@ mod start_tests {
             run: "r1".into(),
             phase: smooth_core::agents::Phase::Approval,
         }]);
+        assert!(!st.ai_attention(), "disabled thread alerts must ignore stale rows");
+        st.cfg.alerts.agents = smooth_core::config::Agents::Needed;
         assert!(st.ai_attention());
     }
 }

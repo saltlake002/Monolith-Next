@@ -88,13 +88,41 @@ impl Desktop<'_> {
     }
 }
 
-const TRAIL_CAP: usize = 8;
+const TRAIL_CAP: usize = 32;
 
 #[derive(Clone, Copy)]
 struct Point {
     at: Instant,
     x: f32,
     y: f32,
+}
+
+struct PauseTracker {
+    end: Instant,
+    min: f32,
+    max: f32,
+    min_speed: f32,
+}
+
+impl PauseTracker {
+    fn new(at: Instant, coord: f32, min_speed: f32) -> Self {
+        Self { end: at, min: coord, max: coord, min_speed }
+    }
+
+    fn paused(&mut self, at: Instant, coord: f32) -> bool {
+        self.min = self.min.min(coord);
+        self.max = self.max.max(coord);
+        let dt = self.end.saturating_duration_since(at);
+        let span = self.max - self.min;
+        if span > 1.0 && span / dt.as_secs_f32().max(0.008) > self.min_speed {
+            self.end = at;
+            self.min = coord;
+            self.max = coord;
+            false
+        } else {
+            dt >= Edge::PAUSE_GAP
+        }
+    }
 }
 
 #[derive(Clone, Copy)]
@@ -156,6 +184,8 @@ impl Edge {
     const RELAX: Duration = Duration::from_millis(140);
     const MOTION_WINDOW: Duration = Duration::from_millis(160);
     const SAMPLE_GAP: Duration = Duration::from_millis(180);
+    const LOCAL_STEP: Duration = Duration::from_millis(24);
+    const PAUSE_GAP: Duration = Duration::from_millis(30);
     const ANCHOR_RADIUS_X: f32 = 16.0;
     const ANCHOR_RADIUS_Y: f32 = 26.0;
     const LEAVE_RADIUS_X: f32 = 24.0;
@@ -193,6 +223,24 @@ impl Edge {
         }
     }
 
+    fn local_ref(&self, now: Instant, last: Point) -> Point {
+        let mut reference = last;
+        if now.saturating_duration_since(last.at) < Self::LOCAL_STEP {
+            for i in (0..self.trail_len.saturating_sub(1)).rev() {
+                let Some(p) = self.trail[i] else { break };
+                let age = now.saturating_duration_since(p.at);
+                if age >= Self::SAMPLE_GAP {
+                    break;
+                }
+                reference = p;
+                if age >= Self::LOCAL_STEP {
+                    break;
+                }
+            }
+        }
+        reference
+    }
+
     pub fn reset(&mut self) {
         self.monitor = None;
         self.grace_until = None;
@@ -228,7 +276,7 @@ impl Edge {
         self.monitor = Some(monitor);
 
         let mut dx = 0.0_f32;
-        let mut vx = 0.0_f32;
+        let mut local_vx = 0.0_f32;
         let mut sweeping = false;
         let mut impact = 0.0_f32;
         let mut escaping_down = false;
@@ -239,57 +287,83 @@ impl Edge {
             let dt = now.saturating_duration_since(last.at).as_secs_f32().max(0.008);
             dx = x - last.x;
             let up = last.y - y;
-            vx = dx.abs() / dt;
-            escaping_down = -up > 16.0 && (-up) / dt > 280.0;
+            let vx = dx.abs() / dt;
 
-            let fast_sweep = dx.abs() > 8.0 && vx > 300.0 && dx.abs() >= up.max(0.0) * 0.75;
-            let sustained_sweep = if !fast_sweep && dx.abs() > 1.5 && vx > 80.0 {
-                let mut start = last;
-                let mut cur = last;
-                for i in (0..self.trail_len.saturating_sub(1)).rev() {
-                    let Some(prev) = self.trail[i] else { break };
-                    if now.saturating_duration_since(prev.at) > Self::MOTION_WINDOW {
+            let lref = self.local_ref(now, last);
+            let local_dt = now.saturating_duration_since(lref.at).as_secs_f32().max(0.008);
+            let local_dx = x - lref.x;
+            let local_up = lref.y - y;
+            local_vx = local_dx.abs() / local_dt;
+
+            escaping_down = -up > 16.0 && (-up) / dt > 280.0;
+            if !escaping_down && ((-up > 1.5 && (-up) / dt > 120.0) || (-local_up > 1.5 && (-local_up) / local_dt > 120.0)) {
+                let mut cur = Point { at: now, x, y };
+                let mut pause = PauseTracker::new(now, y, 100.0);
+                for i in (0..self.trail_len).rev() {
+                    let Some(p) = self.trail[i] else { break };
+                    if now.saturating_duration_since(p.at) > Self::MOTION_WINDOW || p.y > cur.y + 2.0 || pause.paused(p.at, p.y) {
                         break;
                     }
-                    let step_dt = cur.at.saturating_duration_since(prev.at).as_secs_f32().max(0.008);
-                    let step_dx = cur.x - prev.x;
-                    if step_dx * dx <= 0.0 || step_dx.abs() / step_dt <= 70.0 {
+                    cur = p;
+                    let w_down = y - p.y;
+                    let w_dt = now.saturating_duration_since(p.at).as_secs_f32().max(0.008);
+                    if w_down > 16.0 && w_down / w_dt > 280.0 {
+                        escaping_down = true;
                         break;
                     }
-                    start = prev;
-                    cur = prev;
                 }
-                let w_dt = now.saturating_duration_since(start.at).as_secs_f32().max(0.008);
-                let w_dx = x - start.x;
-                let w_up = start.y - y;
-                let w_vx = w_dx.abs() / w_dt;
-                w_dx.abs() > 14.0 && w_vx > 110.0 && w_dx.abs() >= w_up.max(0.0) * 0.75
-            } else {
-                false
-            };
+            }
+
+            let fast_sweep = (dx.abs() > 8.0 && vx > 300.0 && dx.abs() >= up.max(0.0) * 0.75) || (local_dx.abs() > 8.0 && local_vx > 300.0 && local_dx.abs() >= local_up.max(0.0) * 0.75);
+            let lateral_active = (dx.abs() > 1.5 && vx > 80.0 && dx.abs() >= up.max(0.0) * 0.75) || (local_dx.abs() > 1.5 && local_vx > 80.0 && local_dx.abs() >= local_up.max(0.0) * 0.75);
+            let mut sustained_sweep = false;
+            if !fast_sweep && lateral_active {
+                let mut cur = Point { at: now, x, y };
+                let mut min_x = x;
+                let mut max_x = x;
+                let mut path_x = 0.0_f32;
+                let mut pause = PauseTracker::new(now, x, 70.0);
+                for i in (0..self.trail_len).rev() {
+                    let Some(p) = self.trail[i] else { break };
+                    if now.saturating_duration_since(p.at) > Self::MOTION_WINDOW || pause.paused(p.at, p.x) {
+                        break;
+                    }
+                    path_x += (cur.x - p.x).abs();
+                    min_x = min_x.min(p.x);
+                    max_x = max_x.max(p.x);
+                    cur = p;
+                    let w_dt = now.saturating_duration_since(p.at).as_secs_f32().max(0.008);
+                    let w_up = (p.y - y).max(0.0);
+                    if max_x - min_x > 14.0 && path_x / w_dt > 110.0 && path_x >= w_up * 0.75 {
+                        sustained_sweep = true;
+                        break;
+                    }
+                }
+            }
 
             sweeping = fast_sweep || sustained_sweep;
 
-            if !sweeping {
-                let step_impact = vertical_impact(dx, up, dt, 6.0);
-                let win_impact = if up >= -2.0 {
-                    let mut start = last;
-                    let mut cur = last;
-                    for i in (0..self.trail_len.saturating_sub(1)).rev() {
-                        let Some(prev) = self.trail[i] else { break };
-                        if now.saturating_duration_since(prev.at) > Self::MOTION_WINDOW {
+            if !sweeping && !escaping_down {
+                let step_impact = vertical_impact(dx, up, dt, 6.0).max(vertical_impact(local_dx, local_up, local_dt, 6.0));
+                let win_impact = if up >= -2.0 && (up > 1.0 || local_up > 1.0) {
+                    let mut best = 0.0_f32;
+                    let mut cur = Point { at: now, x, y };
+                    let mut pause = PauseTracker::new(now, y, 30.0);
+                    for i in (0..self.trail_len).rev() {
+                        let Some(p) = self.trail[i] else { break };
+                        if now.saturating_duration_since(p.at) > Self::MOTION_WINDOW {
                             break;
                         }
-                        let step_dx = cur.x - prev.x;
-                        let step_up = prev.y - cur.y;
-                        if step_up <= 1.0 || step_dx.abs() > step_up * 0.75 + 4.0 {
+                        let step_dx = cur.x - p.x;
+                        let step_up = p.y - cur.y;
+                        if step_up < -2.0 || step_dx.abs() > step_up.max(0.0) * 0.75 + 4.0 || pause.paused(p.at, p.y) {
                             break;
                         }
-                        start = prev;
-                        cur = prev;
+                        cur = p;
+                        let w_dt = now.saturating_duration_since(p.at).as_secs_f32().max(0.008);
+                        best = best.max(vertical_impact(x - p.x, p.y - y, w_dt, 18.0));
                     }
-                    let w_dt = now.saturating_duration_since(start.at).as_secs_f32().max(0.008);
-                    vertical_impact(x - start.x, start.y - y, w_dt, 18.0)
+                    best
                 } else {
                     0.0
                 };
@@ -308,9 +382,13 @@ impl Edge {
             self.dwell = None;
             self.impact = impact;
             Intent { reveal: in_reveal, preview: false, dwelling: false }
+        } else if escaping_down {
+            self.dwell = None;
+            self.impact = 0.0;
+            Intent::default()
         } else if !in_preview {
             if let Some(mut d) = self.dwell {
-                self.dwell = if d.monitor != monitor || escaping_down || (x - d.anchor_x).abs() > Self::LEAVE_RADIUS_X || (y - d.anchor_y).abs() > Self::LEAVE_RADIUS_Y {
+                self.dwell = if d.monitor != monitor || (x - d.anchor_x).abs() > Self::LEAVE_RADIUS_X || (y - d.anchor_y).abs() > Self::LEAVE_RADIUS_Y {
                     None
                 } else if let Some((left_at, peak)) = d.relaxing {
                     let away = now.saturating_duration_since(left_at);
@@ -353,7 +431,7 @@ impl Edge {
                             Some(Dwell::new(monitor, now, x, y, impact))
                         }
                     } else if (x - d.anchor_x).abs() > Self::ANCHOR_RADIUS_X || (y - d.anchor_y).abs() > Self::ANCHOR_RADIUS_Y {
-                        if vx > 60.0 {
+                        if local_vx > 60.0 {
                             None
                         } else {
                             Some(Dwell::new(monitor, now, x, y, impact))
@@ -788,6 +866,159 @@ mod tests {
         assert!(locked.track_zone(at(200), 1, 502., 0., true, true).dwelling);
         assert!(!locked.track_zone(at(389), 1, 502., 0., true, true).preview);
         assert!(locked.track_zone(at(390), 1, 502., 0., true, true).preview);
+    }
+
+    #[test]
+    fn rapid_reversals_and_curved_tab_arcs_do_not_false_trigger() {
+        let t = Instant::now();
+        let at = |ms| t + Duration::from_millis(ms);
+
+        // Fast horizontal sweep followed by a sharp turnaround back across the top edge.
+        let mut rev = Edge::default();
+        assert_eq!(rev.track_zone(at(0), 1, 320., 2., true, false), Intent { reveal: true, preview: false, dwelling: false });
+        for (ms, x, in_preview) in [(33, 390., false), (66, 460., true), (99, 500., true), (132, 494., true), (165, 440., true), (198, 370., false)] {
+            assert_eq!(rev.track_zone(at(ms), 1, x, 2., true, in_preview), Intent::default());
+        }
+
+        // Moderate tab sweep reversing across the preview zone and back-and-forth scrubbing.
+        let mut scrub = Edge::default();
+        assert!(scrub.track_zone(at(0), 1, 480., 2., true, true).dwelling);
+        for (ms, x) in [(33, 490.), (66, 500.), (99, 493.), (132, 485.), (165, 494.), (198, 502.), (231, 493.), (264, 485.)] {
+            assert_eq!(scrub.track_zone(at(ms), 1, x, 2., true, true), Intent::default());
+        }
+
+        // Diagonal-in then reverse-diagonal-out V-bounce across the top edge.
+        let mut vbounce = Edge::default();
+        for (ms, x, y, in_reveal, in_preview) in [(0, 380., 60., false, false), (33, 410., 30., false, false), (66, 440., 2., true, true), (99, 434., 8., false, true), (132, 405., 35., false, false)]
+        {
+            assert_eq!(vbounce.track_zone(at(ms), 1, x, y, in_reveal, in_preview), Intent::default());
+        }
+
+        // Curved climb from page into horizontal tab-bar sweep must not stay masked by earlier vertical rise.
+        let mut arc = Edge::default();
+        assert_eq!(arc.track_zone(at(0), 1, 370., 120., false, false), Intent::default());
+        assert_eq!(arc.track_zone(at(33), 1, 378., 22., false, false), Intent::default());
+        assert_eq!(arc.track_zone(at(66), 1, 386., 2., true, false), Intent { reveal: true, preview: false, dwelling: false });
+        for (ms, x, y) in [(99, 394., 1.), (132, 402., 1.), (165, 410., 1.), (198, 418., 2.)] {
+            assert_eq!(arc.track_zone(at(ms), 1, x, y, true, true), Intent::default());
+        }
+
+        // Vertical overshoot to y=0 followed by rapid downward bounce-back inside pill body cancels push dwell;
+        // only a subsequent calm rest opens preview after a full calm dwell.
+        let mut bounce = Edge::default();
+        assert_eq!(bounce.track_zone(at(0), 1, 500., 140., false, false), Intent::default());
+        assert!(bounce.track_zone(at(33), 1, 501., 20., false, true).dwelling);
+        assert!(bounce.track_zone(at(66), 1, 502., 0., true, true).dwelling);
+        assert_eq!(bounce.track_zone(at(99), 1, 502., 20., false, true), Intent::default());
+        assert!(!bounce.is_dwelling());
+        assert_eq!(bounce.impact(), 0.0);
+        assert!(bounce.track_zone(at(132), 1, 502., 22., false, true).dwelling);
+        assert_eq!(bounce.impact(), 0.0);
+        assert!(!bounce.track_zone(at(321), 1, 502., 22., false, true).preview);
+        assert!(bounce.track_zone(at(322), 1, 502., 22., false, true).preview);
+
+        // Multi-step downward pull-back cancels dwell instead of relaxing with stale push momentum.
+        let mut pullback = Edge::default();
+        assert_eq!(pullback.track_zone(at(0), 1, 500., 140., false, false), Intent::default());
+        assert!(pullback.track_zone(at(33), 1, 501., 0., true, true).dwelling);
+        assert!(pullback.track_zone(at(66), 1, 501., 1., true, true).dwelling);
+        assert_eq!(pullback.track_zone(at(99), 1, 501., 12., false, false), Intent::default());
+        assert_eq!(pullback.track_zone(at(132), 1, 501., 24., false, false), Intent::default());
+        assert_eq!(pullback.dwell_progress(at(132)), 0.0);
+    }
+
+    #[test]
+    fn uneven_frame_intervals_stay_robust_across_sweeps_pushes_and_jitter() {
+        let t = Instant::now();
+        let at = |ms| t + Duration::from_millis(ms);
+
+        // Uneven cadence (mixed 4-6ms bursts and 27-33ms ticks, integer-quantized pixels) moderate tab sweep.
+        let mut sweep = Edge::default();
+        let mut ms = 0u64;
+        let mut x = 300.0_f32;
+        assert_eq!(sweep.track_zone(at(ms), 1, x, 2., true, false), Intent { reveal: true, preview: false, dwelling: false });
+        for (idx, dt) in [33u64, 33, 33, 5, 28, 33, 4, 29, 33, 6, 27, 33].into_iter().enumerate() {
+            ms += dt;
+            x += (0.18 * dt as f32).round();
+            let in_preview = (320.0..=420.0).contains(&x);
+            let intent = sweep.track_zone(at(ms), 1, x, 2., true, in_preview);
+            assert!(!intent.preview);
+            if idx >= 2 {
+                assert_eq!(intent, Intent::default());
+            }
+        }
+
+        // High-frequency (10ms) moderate horizontal sweep (140 DIP/s) stays suppressed past the 14-DIP threshold.
+        let mut high_hz = Edge::default();
+        for i in 0..35u64 {
+            let x = 300.0 + 1.4 * i as f32;
+            let in_preview = (320.0..=440.0).contains(&x);
+            let intent = high_hz.track_zone(at(10 * i), 1, x, 2., true, in_preview);
+            assert!(!intent.preview);
+            if i >= 11 {
+                assert_eq!(intent, Intent::default());
+            }
+        }
+
+        // Uneven moderate diagonal graze with a short 6ms tick right when entering the top edge.
+        let mut diag = Edge::default();
+        for (ms, x, y, in_top) in [
+            (0, 400., 42., false),
+            (33, 407., 35., false),
+            (66, 414., 28., false),
+            (99, 421., 21., false),
+            (132, 428., 14., false),
+            (165, 435., 7., false),
+            (171, 436.2, 5.0, true),
+            (198, 442., 0., true),
+            (231, 449., 3., true),
+            (264, 456., 12., false),
+        ] {
+            assert_eq!(diag.track_zone(at(ms), 1, x, y, in_top, in_top), Intent::default());
+        }
+
+        // Vertical push with a 4ms quantized duplicate tick preserves full push impact and quick preview.
+        let mut push = Edge::default();
+        assert_eq!(push.track_zone(at(0), 1, 500., 160., false, false), Intent::default());
+        assert_eq!(push.track_zone(at(33), 1, 501., 80., false, false), Intent::default());
+        assert_eq!(push.track_zone(at(66), 1, 502., 14., false, false), Intent::default());
+        assert_eq!(push.track_zone(at(70), 1, 502., 14., false, false), Intent::default());
+        assert_eq!(push.track_zone(at(99), 1, 503., 0., true, true), Intent { reveal: true, preview: false, dwelling: true });
+        assert!(push.impact() > 0.9);
+        assert!(push.track_zone(at(224), 1, 503., 0., true, true).preview);
+
+        // Vertical push finishing with a 2-DIP clamp against y=0 preserves full push impact.
+        let mut clamp_push = Edge::default();
+        assert_eq!(clamp_push.track_zone(at(0), 1, 500., 150., false, false), Intent::default());
+        assert_eq!(clamp_push.track_zone(at(33), 1, 502., 2., true, false), Intent { reveal: true, preview: false, dwelling: false });
+        assert_eq!(clamp_push.track_zone(at(66), 1, 503., 0., true, true), Intent { reveal: true, preview: false, dwelling: true });
+        assert!(clamp_push.impact() > 0.9);
+
+        // Horizontal sweep followed by a sharp vertical push still responds with full push impact.
+        let mut turn_up = Edge::default();
+        for (ms, x) in [(0, 350.), (33, 430.), (66, 500.)] {
+            assert_eq!(turn_up.track_zone(at(ms), 1, x, 120., false, false), Intent::default());
+        }
+        assert_eq!(turn_up.track_zone(at(130), 1, 504., 0., true, true), Intent { reveal: true, preview: false, dwelling: true });
+        assert!(turn_up.impact() > 0.9);
+
+        // Sweep -> calm dwell -> tiny 3-DIP twitch does not falsely cancel dwell via stale sweep history.
+        let mut settled = Edge::default();
+        assert_eq!(settled.track_zone(at(0), 1, 400., 2., true, false), Intent { reveal: true, preview: false, dwelling: false });
+        assert_eq!(settled.track_zone(at(33), 1, 500., 2., true, true), Intent::default());
+        assert!(settled.track_zone(at(77), 1, 500., 2., true, true).dwelling);
+        assert!(settled.track_zone(at(110), 1, 500., 2., true, true).dwelling);
+        assert!(settled.track_zone(at(143), 1, 503., 2., true, true).dwelling);
+        assert!(settled.track_zone(at(267), 1, 503., 2., true, true).preview);
+
+        // Uneven cadence hand jitter keeps dwell progress continuous and opens at 190ms.
+        let mut jitter = Edge::default();
+        assert!(jitter.track_zone(at(0), 1, 500., 20., false, true).dwelling);
+        for (ms, x, y) in [(12, 502., 19.), (33, 505., 18.), (45, 501., 20.), (66, 496., 22.), (78, 500., 20.), (99, 504., 19.), (132, 497., 21.), (165, 503., 20.)] {
+            let intent = jitter.track_zone(at(ms), 1, x, y, false, true);
+            assert!(intent.dwelling && !intent.preview);
+        }
+        assert!(jitter.track_zone(at(190), 1, 501., 20., false, true).preview);
     }
 
     #[test]

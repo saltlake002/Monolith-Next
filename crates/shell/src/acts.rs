@@ -46,7 +46,7 @@ impl T3Target {
             .map(|w| w.hwnd)
             .collect();
         let window = smooth_core::tasks::to_show(&windows, st.active);
-        let thread = explicit.or_else(|| st.task_rows().first().map(|a| a.id.clone()));
+        let thread = explicit.or_else(|| st.lead_task().map(|a| a.id.clone()));
         Self { window, thread, launcher }
     }
 }

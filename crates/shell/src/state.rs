@@ -527,25 +527,31 @@ impl State {
     pub fn t3(&self) -> Option<&os::apps::App> {
         self.apps.iter().find(|a| a.name.starts_with("T3 Code"))
     }
-    pub fn task_rows(&self) -> Vec<&Agent> {
-        if self.cfg.alerts.agents == Agents::Off {
-            return vec![];
+    pub fn tasks(&self) -> impl Iterator<Item = &Agent> {
+        self.agents.iter().filter(|_| self.cfg.alerts.agents != Agents::Off).flatten().filter(|a| !a.id.is_empty() && (a.phase.waits() || matches!(a.phase, Phase::Working | Phase::Failed)))
+    }
+    fn priority(a: &Agent) -> u8 {
+        if a.phase.waits() {
+            0
+        } else if a.phase == Phase::Failed {
+            1
+        } else {
+            2
         }
-        let mut rows: Vec<_> = self.agents.iter().flatten().filter(|a| !a.id.is_empty() && (a.phase.waits() || matches!(a.phase, Phase::Working | Phase::Failed))).collect();
-        rows.sort_by_key(|a| {
-            if a.phase.waits() {
-                0
-            } else if a.phase == Phase::Failed {
-                1
-            } else {
-                2
-            }
-        });
+    }
+    /// The compact label, click destination and expanded list agree even when
+    /// a new background task starts while another one is asking for approval.
+    pub fn lead_task(&self) -> Option<&Agent> {
+        self.tasks().min_by_key(|a| Self::priority(a))
+    }
+    pub fn task_rows(&self) -> Vec<&Agent> {
+        let mut rows: Vec<_> = self.tasks().collect();
+        rows.sort_by_key(|a| Self::priority(a));
         rows
     }
     /// The agents that wait for the user, or else those at work, if that is of interest.
     pub fn busy_agents(&self) -> Vec<&Agent> {
-        let all = || self.agents.iter().flatten();
+        let all = || self.tasks();
         let waiting: Vec<_> = all().filter(|a| a.phase.waits()).collect();
         if waiting.is_empty() && self.cfg.alerts.agents == Agents::All {
             all().filter(|a| a.phase == Phase::Working).collect()
@@ -557,7 +563,7 @@ impl State {
     /// notice, or a waiting agent thread). Passive low-quota-only flags published by older
     /// background agents while `TaskPhase::Idle` are suppressed so idle sessions stay calm.
     pub fn ai_attention(&self) -> bool {
-        if self.busy_agents().iter().any(|a| a.phase.waits()) {
+        if self.tasks().any(|a| a.phase.waits() || a.phase == Phase::Failed) {
             return true;
         }
         let Some(a) = self.stats.activity else {

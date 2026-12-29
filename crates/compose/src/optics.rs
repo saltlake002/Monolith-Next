@@ -49,13 +49,19 @@ impl Tone {
         let mut light = 0.;
         let mut detail = 0.;
         let mut highlights = 0.;
+        let mut vivid = 0.;
         let pixels = raw.as_chunks::<4>().0;
         let luma = |p: [u8; 4]| (p[2] as f32 * 0.2126 + p[1] as f32 * 0.7152 + p[0] as f32 * 0.0722) / 255.;
         for y in 0..12 {
             let row = ((y * 2 + 1) * height / 24) * stride;
             for x in 0..24 {
                 let col = (x * 2 + 1) * stride / 48;
-                let l = luma(pixels[row + col]);
+                let p = pixels[row + col];
+                let l = luma(p);
+                // Use channel range, not HSV saturation: near-black colours
+                // should stay luminous even if their saturation is high.
+                let span = p[0].max(p[1]).max(p[2]) - p[0].min(p[1]).min(p[2]);
+                vivid += smooth((span as f32 - 118.) / 117.);
                 light += l;
                 let dx = (l - luma(pixels[row + (col + 3).min(stride - 1)])).abs();
                 let dy = (l - luma(pixels[(row + 3 * stride).min((height - 1) * stride) + col])).abs();
@@ -67,7 +73,11 @@ impl Tone {
         let busy = smooth((detail / 288. - 0.025) / 0.18);
         self.scale *= 1. - 0.095 * bright - 0.065 * busy;
         self.ceiling -= 0.095 * bright + 0.045 * busy;
-        self.sat *= 1. - 0.06 * busy;
+        // Roll back the saturation boost only on large vivid backdrops. An
+        // isolated accent or a neutral document must not tint the whole lens.
+        let colour = smooth((vivid / 288. - 0.28) / 0.60);
+        self.sat *= 1. - 0.06 * busy - 0.15 * colour;
+        self.scale *= 1. - 0.035 * colour * bright;
         self
     }
 
@@ -1239,6 +1249,22 @@ mod tests {
         assert_eq!(dark.scale, t.scale);
         assert!(bright.ceiling < t.ceiling && bright.scale < t.scale);
         assert!(busy.sat < t.sat && busy.scale < t.scale);
+    }
+
+    #[test]
+    fn vivid_backgrounds_keep_colour_without_amplifying_neon_or_dimming_shadows() {
+        let t = Tone::new(true, 0.6);
+        let sample = |p: [u8; 4]| t.adapted(&p.repeat(64 * 32), 64, 32);
+        let saturated = sample([250, 245, 16, 255]);
+        assert!(saturated.sat > 1. && saturated.sat < t.sat);
+        assert_eq!(saturated.sat, sample([16, 245, 250, 255]).sat);
+        assert_eq!(sample([0, 24, 0, 255]), t);
+        assert_eq!(sample([192, 192, 192, 255]).sat, t.sat);
+        let mut raw = [64u8; 64 * 32 * 4];
+        for p in raw[..64 * 4 * 3].as_chunks_mut::<4>().0 {
+            p.copy_from_slice(&[255, 0, 0, 255]);
+        }
+        assert_eq!(t.adapted(&raw, 64, 32).sat, t.sat);
     }
 
     #[test]

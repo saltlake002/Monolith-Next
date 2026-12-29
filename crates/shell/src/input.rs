@@ -178,7 +178,7 @@ impl App {
     }
     /// The pointer has rested on something long enough.
     pub fn show_tip(&mut self) {
-        if self.capture.editing() {
+        if self.capture.editing() || win::pointer_busy() {
             return;
         }
         let Some((win, slot, Some(place))) = self.hover else { return };
@@ -256,7 +256,7 @@ impl App {
                     label: spot.label.clone(),
                     thread: match &spot.act {
                         Act::Agent(id) => Some(id.clone()),
-                        Act::OpenAgentTool => self.st.task_rows().first().map(|a| a.id.clone()),
+                        Act::OpenAgentTool => self.st.lead_task().map(|a| a.id.clone()),
                         _ => None,
                     },
                     button,

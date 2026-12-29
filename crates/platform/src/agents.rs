@@ -43,7 +43,7 @@ LEFT JOIN orchestration_v2_projection_runs r ON r.run_id = (
   SELECT l.run_id FROM orchestration_v2_projection_runs l
   WHERE l.thread_id = t.thread_id AND l.status <> 'queued' ORDER BY l.ordinal DESC LIMIT 1)
 WHERE t.updated_at > strftime('%Y-%m-%dT%H:%M:%fZ', 'now', '-' || ?1 || ' days')
-  AND t.archived_at IS NULL AND t.deleted_at IS NULL ORDER BY r.requested_at DESC, t.thread_id";
+  AND t.archived_at IS NULL AND t.deleted_at IS NULL ORDER BY COALESCE(r.completed_at,r.requested_at) DESC, t.thread_id";
 
 /// `None` when there is no such database, or one of a version this does not understand.
 pub fn read(root: &Path) -> Option<Vec<Row>> {

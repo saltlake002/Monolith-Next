@@ -17,6 +17,9 @@ const MAX_DIM: u32 = 16_384;
 const MIN_WIDTH: u32 = 16;
 const MIN_HEIGHT: u32 = 24;
 const MIN_VIEWPORT_H: usize = 24;
+const MAX_UNDO_STEPS: usize = 8;
+const MAX_UNDO_BYTES: usize = 24 * 1024 * 1024;
+const AUTO_MIN_ADDED: u32 = 4;
 
 const COARSE_BINS: usize = 48;
 const COARSE_MAX_ROWS: usize = 48;
@@ -32,19 +35,40 @@ const EDGE_TOL: u16 = 20;
 const CLAMP_CAP: u16 = 64;
 const MAX_STATIC_BRIDGE: usize = 48;
 
+struct UndoStep {
+    prev_h: u32,
+    bottom_rows: Vec<u8>,
+    prev_frame: Option<Pixels>,
+}
+
+impl UndoStep {
+    fn bytes(&self) -> usize {
+        self.bottom_rows.len() + self.prev_frame.as_ref().map_or(0, |p| p.bgra.len())
+    }
+}
+
 pub(super) struct Stitch {
     out: Pixels,
     prev: Option<Pixels>,
+    undo: Vec<UndoStep>,
     valid: bool,
 }
 
 impl Stitch {
     pub(super) fn new(first: Pixels) -> Self {
         let valid = validate_frame(&first).is_ok();
-        Self { out: first, prev: None, valid }
+        Self { out: first, prev: None, undo: Vec::new(), valid }
     }
 
     pub(super) fn push(&mut self, next: Pixels) -> Result<u32, &'static str> {
+        self.push_with_mode(next, false)
+    }
+
+    pub(super) fn push_auto(&mut self, next: Pixels) -> Result<u32, &'static str> {
+        self.push_with_mode(next, true)
+    }
+
+    fn push_with_mode(&mut self, next: Pixels, strict: bool) -> Result<u32, &'static str> {
         if !self.valid {
             return Err("initial frame is invalid or exceeds limits");
         }
@@ -54,7 +78,7 @@ impl Stitch {
         }
 
         let prev = self.prev.as_ref().unwrap_or(&self.out);
-        let outcome = match_frames(prev, &next)?;
+        let outcome = match_frames(prev, &next, strict)?;
         let MatchOutcome::Stitched { top, bottom, overlap, added } = outcome else {
             return Ok(0);
         };
@@ -73,12 +97,56 @@ impl Stitch {
         let add_bytes = (added as usize).checked_mul(stride).ok_or("output byte size overflow")?;
         self.out.bgra.try_reserve(add_bytes).map_err(|_| "out of memory")?;
 
+        let bottom_bytes = bottom * stride;
+        let undo_step = if bottom_bytes + self.prev.as_ref().map_or(0, |p| p.bgra.len()) <= MAX_UNDO_BYTES {
+            let mut bottom_rows = Vec::new();
+            if bottom_rows.try_reserve_exact(bottom_bytes).is_ok() {
+                bottom_rows.extend_from_slice(&self.out.bgra[(out_h - bottom) * stride..out_h * stride]);
+                Some(UndoStep { prev_h: self.out.h, bottom_rows, prev_frame: None })
+            } else {
+                None
+            }
+        } else {
+            None
+        };
+
         // All checks and allocations have succeeded; commit atomically without modifying BGRA bytes.
         self.out.bgra.truncate((out_h - bottom) * stride);
         self.out.bgra.extend_from_slice(&next.bgra[append_start * stride..hn * stride]);
         self.out.h = new_h;
-        self.prev = Some(next);
+        let old_prev = self.prev.replace(next);
+        if let Some(mut step) = undo_step {
+            step.prev_frame = old_prev;
+            self.record_undo(step);
+        } else {
+            self.undo.clear();
+        }
         Ok(added)
+    }
+
+    fn record_undo(&mut self, step: UndoStep) {
+        self.undo.push(step);
+        let mut total: usize = self.undo.iter().map(UndoStep::bytes).sum();
+        while self.undo.len() > MAX_UNDO_STEPS || total > MAX_UNDO_BYTES {
+            total = total.saturating_sub(self.undo.remove(0).bytes());
+        }
+    }
+
+    pub(super) fn undo(&mut self) -> Option<u32> {
+        let step = self.undo.pop()?;
+        let stride = self.out.w as usize * 4;
+        let removed = self.out.h.saturating_sub(step.prev_h);
+        let bottom_h = step.bottom_rows.len().checked_div(stride)?;
+        let keep_rows = (step.prev_h as usize).saturating_sub(bottom_h);
+        self.out.bgra.truncate(keep_rows * stride);
+        self.out.bgra.extend_from_slice(&step.bottom_rows);
+        self.out.h = step.prev_h;
+        self.prev = step.prev_frame;
+        Some(removed)
+    }
+
+    pub(super) fn thumbnail(&self, max_w: u32, max_h: u32) -> Pixels {
+        thumbnail(&self.out, max_w, max_h)
     }
 
     pub(super) fn finish(self) -> Pixels {
@@ -88,6 +156,67 @@ impl Stitch {
     pub(super) fn height(&self) -> u32 {
         self.out.h
     }
+}
+
+/// Fast aspect-preserving live preview thumbnail anchored to the newly stitched bottom tail.
+pub(super) fn thumbnail(src: &Pixels, max_w: u32, max_h: u32) -> Pixels {
+    let Some(expected) = (src.w as usize).checked_mul(src.h as usize).and_then(|n| n.checked_mul(4)) else {
+        return Pixels { w: 0, h: 0, bgra: Vec::new() };
+    };
+    if src.w == 0 || src.h == 0 || max_w == 0 || max_h == 0 || src.bgra.len() < expected {
+        return Pixels { w: 0, h: 0, bgra: Vec::new() };
+    }
+    let sw = src.w as u64;
+    let sh = src.h as u64;
+    let mw = max_w as u64;
+    let mh = max_h as u64;
+
+    let (y_start, slice_h, dw, dh) = if sh * mw >= sw * mh {
+        let slice_h = ((sw * mh + mw / 2) / mw).clamp(1, sh);
+        (sh - slice_h, slice_h, mw.min(sw), mh.min(slice_h))
+    } else {
+        let dw = mw.min(sw);
+        let dh = ((sh * dw + sw / 2) / sw).clamp(1, mh.min(sh));
+        (0, sh, dw, dh)
+    };
+
+    let (dw_usize, dh_usize) = (dw as usize, dh as usize);
+    let stride = src.w as usize * 4;
+    let mut bgra = Vec::with_capacity(dw_usize * dh_usize * 4);
+
+    for dy in 0..dh {
+        let sy0 = (y_start + (dy * slice_h) / dh) as usize;
+        let sy1 = (y_start + ((dy + 1) * slice_h) / dh).max(sy0 as u64 + 1).min(sh) as usize;
+        let y_span = sy1 - sy0;
+        let y_steps = y_span.min(4);
+        for dx in 0..dw {
+            let sx0 = ((dx * sw) / dw) as usize;
+            let sx1 = (((dx + 1) * sw) / dw).max(sx0 as u64 + 1).min(sw) as usize;
+            let x_span = sx1 - sx0;
+            let x_steps = x_span.min(4);
+
+            let mut sum = [0u32; 3];
+            let mut count = 0u32;
+            for yi in 0..y_steps {
+                let yy = sy0 + (yi * y_span) / y_steps;
+                let row = yy * stride;
+                for xi in 0..x_steps {
+                    let xx = sx0 + (xi * x_span) / x_steps;
+                    let o = row + xx * 4;
+                    sum[0] += src.bgra[o] as u32;
+                    sum[1] += src.bgra[o + 1] as u32;
+                    sum[2] += src.bgra[o + 2] as u32;
+                    count += 1;
+                }
+            }
+            let denom = count.max(1);
+            bgra.push((sum[0] / denom) as u8);
+            bgra.push((sum[1] / denom) as u8);
+            bgra.push((sum[2] / denom) as u8);
+            bgra.push(255);
+        }
+    }
+    Pixels { w: dw as u32, h: dh as u32, bgra }
 }
 
 enum MatchOutcome {
@@ -397,7 +526,7 @@ impl RowStrip {
         let mut active_rows = 0usize;
 
         for i in 0..n_rows {
-            let r = if n_rows == 1 { 0 } else { (i * (ov - 1)) / (n_rows - 1) };
+            let r = sample_row(i, n_rows, ov);
             let pr = p_base + r;
             let nr = r;
             let prow = &self.data[pr * bins..(pr + 1) * bins];
@@ -423,6 +552,21 @@ impl RowStrip {
             base
         }
     }
+}
+
+// Uniform strides can miss every horizontal edge in a grid or line of text.
+// Take one sample per band with a deterministic scrambled offset. Both
+// images use the same row, and small overlaps still inspect every row.
+#[inline]
+fn sample_row(i: usize, count: usize, height: usize) -> usize {
+    if height == count {
+        return i;
+    }
+    let lo = i * height / count;
+    let width = (i + 1) * height / count - lo;
+    let n = (i as u32).wrapping_mul(0x9e37_79b9);
+    let fraction = (n ^ (n >> 16)).wrapping_mul(0x85eb_ca6b) >> 16;
+    lo + ((width * fraction as usize) >> 16)
 }
 
 /// Finds diverse candidate overlaps using a bounded coarse pyramid followed by 1px basin refinement.
@@ -563,7 +707,7 @@ fn eval_fine_pair(prev: &Pixels, next: &Pixels, prev_y0: usize, next_y0: usize, 
     let row_vedge_min = (n_cols / 64).max(2);
 
     for i in 0..n_rows {
-        let dy = if n_rows <= 1 { 0 } else { (i * (ov - 1)) / (n_rows - 1) };
+        let dy = sample_row(i, n_rows, ov);
         let yp = prev_y0 + dy;
         let yn = next_y0 + dy;
         let rp = &prev.bgra[yp * stride..(yp + 1) * stride];
@@ -623,7 +767,25 @@ fn eval_fine_pair(prev: &Pixels, next: &Pixels, prev_y0: usize, next_y0: usize, 
     FineScore { ov, total_px, inlier_rate, clamped_err, vedge_count, vedge_rows, vedge_inlier_rate, vedge_clamped_err, good_row_rate, score }
 }
 
-fn match_frames(prev: &Pixels, next: &Pixels) -> Result<MatchOutcome, &'static str> {
+fn looks_scrolled_upward((prev, prev_strip): (&Pixels, &RowStrip), (next, next_strip): (&Pixels, &RowStrip), top: usize, bottom: usize, min_ov: usize, fine_cols: &[usize], dy0: FineScore) -> bool {
+    let vp = prev_strip.rows;
+    let vn = next_strip.rows;
+    let max_ov = vn.min(vp.saturating_sub(1));
+    if max_ov < min_ov {
+        return false;
+    }
+    let hn = next.h as usize;
+    let candidates = find_candidate_overlaps(next_strip, prev_strip, min_ov, max_ov);
+    let Some(best) = candidates.into_iter().map(|ov| eval_fine_pair(next, prev, hn - bottom - ov, top, ov, fine_cols)).min_by(|a, b| a.score.total_cmp(&b.score)) else {
+        return false;
+    };
+    let min_vedge_rows = if best.ov < 20 { 3 } else { 4 };
+    let min_vedge_px = (best.total_px / 1000).max(24);
+    let beats_dy0 = dy0.score >= best.score + 4.0 || (best.vedge_inlier_rate >= dy0.vedge_inlier_rate + 0.12 && dy0.score >= best.score + 2.0);
+    best.vedge_rows >= min_vedge_rows && best.vedge_count >= min_vedge_px && best.inlier_rate >= 0.84 && best.vedge_inlier_rate >= 0.78 && best.good_row_rate >= 0.80 && best.score <= 9.5 && beats_dy0
+}
+
+fn match_frames(prev: &Pixels, next: &Pixels, strict: bool) -> Result<MatchOutcome, &'static str> {
     let w = prev.w as usize;
     let hp = prev.h as usize;
     let hn = next.h as usize;
@@ -708,11 +870,24 @@ fn match_frames(prev: &Pixels, next: &Pixels) -> Result<MatchOutcome, &'static s
     let min_vedge_rows = if best.ov < 20 { 3 } else { 4 };
     let min_vedge_px = (best.total_px / 1000).max(24);
     if best.vedge_rows < min_vedge_rows || best.vedge_count < min_vedge_px {
+        if looks_scrolled_upward((prev, &prev_strip), (next, &next_strip), top, bottom, min_ov, &fine_cols, dy0) {
+            return Err("scrolled upward");
+        }
         return Err("insufficient vertical texture in overlap");
     }
 
     // 2. Match quality (tolerates small localized dynamic regions & minor AA jitter).
-    if best.inlier_rate < 0.80 || best.vedge_inlier_rate < 0.72 || best.good_row_rate < 0.75 || best.clamped_err > 10.0 || best.vedge_clamped_err > 14.0 || best.score > 12.0 {
+    let (min_inlier, min_vedge_inlier, min_good_row, max_clamped, max_vedge_clamped, max_score) = if strict { (0.84, 0.78, 0.80, 8.5, 11.5, 9.5) } else { (0.80, 0.72, 0.75, 10.0, 14.0, 12.0) };
+    if best.inlier_rate < min_inlier
+        || best.vedge_inlier_rate < min_vedge_inlier
+        || best.good_row_rate < min_good_row
+        || best.clamped_err > max_clamped
+        || best.vedge_clamped_err > max_vedge_clamped
+        || best.score > max_score
+    {
+        if looks_scrolled_upward((prev, &prev_strip), (next, &next_strip), top, bottom, min_ov, &fine_cols, dy0) {
+            return Err("scrolled upward");
+        }
         return Err("low overlap confidence");
     }
 
@@ -758,6 +933,9 @@ fn match_frames(prev: &Pixels, next: &Pixels) -> Result<MatchOutcome, &'static s
         return Ok(MatchOutcome::Unchanged);
     }
     let added = u32::try_from(added).map_err(|_| "added row count overflow")?;
+    if strict && added < AUTO_MIN_ADDED {
+        return Ok(MatchOutcome::Unchanged);
+    }
 
     Ok(MatchOutcome::Stitched { top, bottom, overlap: best.ov, added })
 }
@@ -1271,5 +1449,102 @@ mod tests {
         assert_eq!(s.push(crop_rows(&doc, 140, 220)), Ok(60));
         assert_eq!(s.height(), 360);
         assert_eq!(s.finish().bgra, crop_rows(&doc, 0, 360).bgra);
+    }
+
+    #[test]
+    fn regular_tile_edges_do_not_fall_between_all_sample_rows() {
+        let mut doc = make_solid(192, 610, [40, 27, 22, 255]);
+        for y in (0..610u32).step_by(13) {
+            for x in (0..192u32).step_by(22) {
+                let [b, g, r, _] = (x + y * 192).wrapping_mul(2654435761).to_le_bytes();
+                fill_rect(&mut doc, x, y, 21, 12, [b, g, r, 255]);
+            }
+        }
+        for delta in [10, 12, 31, 113, 114, 116, 165, 166] {
+            let mut s = Stitch::new(crop_rows(&doc, 303 % 13, 320));
+            assert_eq!(s.push_auto(crop_rows(&doc, 303 % 13 + delta, 320)), Ok(delta), "step {delta}");
+            assert_eq!(s.finish().bgra, crop_rows(&doc, 303 % 13, 320 + delta).bgra);
+        }
+    }
+
+    #[test]
+    fn auto_push_stitches_deduplicates_micro_nudge_and_flags_upward_without_pollution() {
+        let doc = make_synthetic_doc(340, 900);
+        let header = make_header(340, 40);
+        let footer = make_footer(340, 48);
+        let view_h = 220;
+
+        let mut s = Stitch::new(compose_chrome_frame(&doc, 100, view_h, &header, &footer));
+        // Micro 2px nudge is treated as unchanged in auto mode to avoid bounce spam.
+        assert_eq!(s.push_auto(compose_chrome_frame(&doc, 102, view_h, &header, &footer)), Ok(0));
+        assert_eq!(s.height(), 40 + view_h + 48);
+
+        // Natural downward scroll stitches accurately.
+        assert_eq!(s.push_auto(compose_chrome_frame(&doc, 180, view_h, &header, &footer)), Ok(80));
+        assert_eq!(s.height(), 40 + view_h + 80 + 48);
+
+        // Duplicate settled frame deduplicates to 0.
+        assert_eq!(s.push_auto(compose_chrome_frame(&doc, 180, view_h, &header, &footer)), Ok(0));
+        assert_eq!(s.height(), 40 + view_h + 80 + 48);
+
+        // Upward scroll is explicitly detected and does not pollute state.
+        assert_eq!(s.push_auto(compose_chrome_frame(&doc, 120, view_h, &header, &footer)), Err("scrolled upward"));
+        assert_eq!(s.height(), 40 + view_h + 80 + 48);
+
+        // Resuming downward scroll past previous tail stitches cleanly.
+        assert_eq!(s.push_auto(compose_chrome_frame(&doc, 260, view_h, &header, &footer)), Ok(80));
+        assert_eq!(s.finish().bgra, compose_chrome_frame(&doc, 100, view_h + 160, &header, &footer).bgra);
+    }
+
+    #[test]
+    fn undo_restores_exact_pixels_and_allows_clean_re_stitch() {
+        let doc = make_synthetic_doc(320, 900);
+        let header = make_header(320, 36);
+        let footer = make_footer(320, 44);
+        let view_h = 220;
+
+        let f0 = compose_chrome_frame(&doc, 0, view_h, &header, &footer);
+        let f1 = compose_chrome_frame(&doc, 72, view_h, &header, &footer);
+        let f2 = compose_chrome_frame(&doc, 150, view_h, &header, &footer);
+
+        let mut s = Stitch::new(f0.clone());
+        assert_eq!(s.undo(), None);
+
+        assert_eq!(s.push_auto(f1), Ok(72));
+        assert_eq!(s.push_auto(f2), Ok(78));
+        assert_eq!(s.height(), 36 + view_h + 150 + 44);
+
+        assert_eq!(s.undo(), Some(78));
+        assert_eq!(s.height(), 36 + view_h + 72 + 44);
+
+        // Re-stitching a different scroll offset from f1 succeeds cleanly.
+        let f2_alt = compose_chrome_frame(&doc, 132, view_h, &header, &footer);
+        assert_eq!(s.push_auto(f2_alt), Ok(60));
+        assert_eq!(s.height(), 36 + view_h + 132 + 44);
+
+        // Undoing back to initial frame restores exact initial bytes.
+        assert_eq!(s.undo(), Some(60));
+        assert_eq!(s.undo(), Some(72));
+        assert_eq!(s.undo(), None);
+        assert_eq!(s.finish().bgra, f0.bgra);
+    }
+
+    #[test]
+    fn thumbnail_anchors_to_bottom_tail_and_preserves_short_aspect() {
+        // Tall canvas: top half red, bottom half blue -> bottom-anchored thumbnail must reflect bottom tail.
+        let mut tall = make_solid(200, 600, [0x10, 0x10, 0xe0, 0xff]);
+        fill_rect(&mut tall, 0, 400, 200, 200, [0xe0, 0x20, 0x10, 0xff]);
+        let t = thumbnail(&tall, 48, 36);
+        assert_eq!((t.w, t.h), (48, 36));
+        assert_eq!(t.bgra.len(), 48 * 36 * 4);
+        assert_eq!(&t.bgra[..4], &[0xe0, 0x20, 0x10, 0xff]);
+
+        // Wide short strip preserves aspect ratio without vertical stretching.
+        let wide = make_solid(400, 100, [0x40, 0x80, 0xc0, 0xff]);
+        let tw = thumbnail(&wide, 48, 36);
+        assert_eq!(tw.w, 48);
+        assert_eq!(tw.h, 12);
+        assert_eq!(tw.bgra.len(), 48 * 12 * 4);
+        assert_eq!(&tw.bgra[..4], &[0x40, 0x80, 0xc0, 0xff]);
     }
 }

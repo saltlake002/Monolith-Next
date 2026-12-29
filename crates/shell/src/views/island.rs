@@ -115,12 +115,12 @@ fn live(st: &State) -> bool {
 
 /// Whether the dedicated right-hand AI satellite island should split out.
 pub fn ai_satellite_active(st: &State) -> bool {
-    live(st) || !st.busy_agents().is_empty() || st.task_rows().iter().any(|a| a.phase == smooth_core::agents::Phase::Failed)
+    live(st) || (st.cfg.alerts.agents == smooth_core::config::Agents::All && st.tasks().next().is_some())
 }
 
 fn task_color(st: &State, attention: bool) -> Color {
     use smooth_core::agents::Phase;
-    match st.task_rows().first().map(|a| a.phase) {
+    match st.lead_task().map(|a| a.phase) {
         Some(Phase::Failed) => smooth_core::color::rgb(0xff726a),
         Some(Phase::Question) => smooth_core::color::rgb(0x75caff),
         Some(Phase::Approval) => ink_warn(),
@@ -129,12 +129,12 @@ fn task_color(st: &State, attention: bool) -> Color {
     }
 }
 fn agent(st: &State) -> &str {
-    let tasks = st.task_rows();
-    if let Some(first) = tasks.first() {
-        if tasks.len() == 1 {
+    let mut tasks = st.tasks();
+    if let Some(first) = tasks.next() {
+        let Some(second) = tasks.next() else {
             return &first.provider;
-        }
-        if tasks.iter().all(|a| a.provider.starts_with("Gemini")) {
+        };
+        if [first, second].into_iter().chain(tasks).all(|a| a.provider.starts_with("Gemini")) {
             return "Gemini";
         }
         return "AI";
@@ -149,7 +149,7 @@ fn agent(st: &State) -> &str {
 }
 
 fn phase(st: &State) -> &'static str {
-    if let Some(a) = st.task_rows().first() {
+    if let Some(a) = st.lead_task() {
         if a.phase.waits() || a.phase == smooth_core::agents::Phase::Failed {
             return bar::doing(a.phase);
         }
@@ -164,15 +164,23 @@ fn phase(st: &State) -> &'static str {
 }
 
 fn elapsed(st: &State) -> String {
-    let rows = st.task_rows();
-    if rows.len() > 1 {
-        return format!("×{}", rows.len());
+    let mut rows = st.tasks();
+    if let Some(first) = rows.next() {
+        let count = 1 + rows.count();
+        if count > 1 {
+            return format!("×{count}");
+        }
+        if first.phase != smooth_core::agents::Phase::Working {
+            return String::new();
+        }
+        if let Some(secs) = first.requested.and_then(|start| bar::utc(st).checked_sub(start)).filter(|s| *s >= 0) {
+            return task_time(secs as u64);
+        }
     }
-    if rows.first().is_some_and(|a| a.phase.waits() || a.phase == smooth_core::agents::Phase::Failed) {
-        return String::new();
-    }
-    let Some(a) = st.stats.activity.filter(|a| a.active > 0) else { return String::new() };
-    let s = a.seconds;
+    st.stats.activity.filter(|a| a.active > 0).map_or_else(String::new, |a| task_time(a.seconds as u64))
+}
+
+fn task_time(s: u64) -> String {
     if s < 3600 {
         format!("{:02}:{:02}", s / 60, s % 60)
     } else {
@@ -301,7 +309,7 @@ fn draw_ai_island(ui: &mut Ui) {
     let (st, r) = (ui.st, ui.p.area());
     let who = agent(st);
     let mut tip_parts: Vec<String> = Vec::new();
-    if let Some(thread) = st.task_rows().first().filter(|t| !t.title.is_empty()) {
+    if let Some(thread) = st.lead_task().filter(|t| !t.title.is_empty()) {
         tip_parts.push(thread.title.clone());
     } else {
         tip_parts.push(format!("{who} · {}", phase(st)));
@@ -541,7 +549,7 @@ fn ai_cards(ui: &mut Ui, status_r: Rect, quota_r: Rect) {
     let mid = a.cut_top(18.0);
     ltext(ui, phase(st), mid, 12.0, 500, if hot { ink_warn() } else { dim_txt });
 
-    let bottom_text = if let Some(thread) = st.task_rows().first().filter(|t| !t.title.is_empty()) {
+    let bottom_text = if let Some(thread) = st.lead_task().filter(|t| !t.title.is_empty()) {
         thread.title.clone()
     } else if let Some(n) = st.stats.activity.and_then(|act| act.tokens) {
         let value = if n >= 1_000_000 {
@@ -977,6 +985,40 @@ mod tests {
     }
 
     #[test]
+    fn ai_priorities_and_timer_follow_the_same_thread_as_the_click() {
+        let mut st = base_state();
+        st.cfg.alerts.agents = smooth_core::config::Agents::All;
+        let make = |id: &str, phase| Agent {
+            requested: Some(bar::utc(&st) - 70),
+            helper: false,
+            provider: "Codex".into(),
+            id: id.into(),
+            title: "Task".into(),
+            project: "Test".into(),
+            run: id.into(),
+            phase,
+        };
+        let mut rows = vec![make("running", Phase::Working), make("failed", Phase::Failed), make("ask", Phase::Question)];
+        st.agents = Some(rows.clone());
+        assert_eq!(st.lead_task(), st.task_rows().first().copied());
+        assert_eq!(st.lead_task().unwrap().id, "ask");
+        assert_eq!(elapsed(&st), "×3");
+        rows.pop();
+        st.agents = Some(rows.clone());
+        assert!(st.ai_attention());
+        assert_eq!(st.lead_task().unwrap().id, "failed");
+        assert_eq!(phase(&st), bar::doing(Phase::Failed));
+        rows.pop();
+        st.agents = Some(rows);
+        assert!(!st.ai_attention());
+        assert!(elapsed(&st).starts_with("01:"));
+        assert_eq!(task_time(3601), "1:00:01");
+        st.cfg.alerts.agents = smooth_core::config::Agents::Off;
+        assert!(st.lead_task().is_none() && st.busy_agents().is_empty());
+        assert!(elapsed(&st).is_empty());
+    }
+
+    #[test]
     fn running_agent_is_clickable_on_both_island_and_control_card() -> windows::core::Result<()> {
         let gfx = test_gfx()?;
         let ctx = Ctx { monitor: 0, w: 1920.0, h: 1080.0 };
@@ -1009,6 +1051,7 @@ mod tests {
     #[test]
     fn ai_and_media_split_out_without_hijacking_the_anchor_pill() {
         let mut st = base_state();
+        st.cfg.alerts.agents = smooth_core::config::Agents::Needed;
         st.agents = Some(vec![Agent {
             requested: None,
             helper: false,

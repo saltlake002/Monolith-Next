@@ -295,6 +295,17 @@ impl Overlay {
         }
     }
 
+    /// The visual halo is outside our input region. Never synthesize a hover or
+    /// change hit testing: clicks on title bars and tabs still reach the app.
+    pub fn approach(&self, at: Option<(f32, f32)>, motion: Motion) {
+        let at = at.filter(|_| !motion.reduced && self.side == Side::Here && !self.capture_hidden);
+        for (i, s) in &self.bar {
+            let r = s.rect;
+            let local = at.filter(|_| self.visible_bar.contains(i) && matches!(s.what, What::Island(_))).map(|(x, y)| (x - r.x, y - r.y, r.w, r.h));
+            let _ = s.glass.approach(local, motion.follow());
+        }
+    }
+
     fn sync_bar_visibility(&mut self, st: &State, motion: Motion, from: Option<f32>) -> Duration {
         let mut next = Vec::with_capacity(self.bar.len());
         for (i, _) in &self.bar {
@@ -416,6 +427,33 @@ impl Overlay {
         let fluid = !first && self.side == Side::Here && !motion.reduced && !self.capture_hidden && grown.is_none() && old.iter().all(|(_, s)| matches!(s.what, What::Island(_)));
         self.prune_bridges(now, fluid);
         let anchor = places.iter().find(|(i, _)| *i == Island::Pill).map(|(_, r)| *r);
+        // A different source can take the same side of the pill. Keep its glass,
+        // carrier and springs in flight; Surface::update cross-fades the content.
+        // Leave genuine moves (e.g. Shot crossing the pill) with their own carrier.
+        if let Some(pill) = anchor.filter(|_| fluid) {
+            let old_center = old.iter().find(|(i, _)| *i == Island::Pill).map(|(_, s)| s.rect.cx());
+            for &(into, r) in &places {
+                if into == Island::Pill || old.iter().any(|(i, _)| *i == into) {
+                    continue;
+                }
+                let Some((from, surface)) = old
+                    .iter_mut()
+                    .find(|(i, s)| *i != Island::Pill && self.visible_bar.contains(i) && !places.iter().any(|(j, _)| j == i) && old_center.is_some_and(|x| (s.rect.cx() < x) == (r.cx() < pill.cx())))
+                else {
+                    continue;
+                };
+                self.retire_leaving_island(into);
+                self.remove_bridges_on(if r.cx() < pill.cx() { (into, Island::Pill) } else { (Island::Pill, into) });
+                surface.glass.reflect(None, false, motion.follow())?;
+                surface.glass.press(false, motion.feedback())?;
+                for key in self.visible_bar.iter_mut().chain(self.carriers.iter_mut().map(|(k, _)| k)) {
+                    if *key == *from {
+                        *key = into;
+                    }
+                }
+                *from = into;
+            }
+        }
         if fluid && (places.len() != old.len() || places.iter().zip(&old).any(|(a, b)| a.0 != b.0)) {
             let before: Vec<_> = old.iter().map(|(i, s)| (*i, s.rect)).collect();
             for (from, to, arriving) in [(&places, &before, true), (&before, &places, false)] {
@@ -1139,6 +1177,330 @@ mod tests {
         glass.show()?;
         glass.press(true, None)?;
         glass.press(false, motion.bounce())?;
+        Ok(())
+    }
+}
+
+#[cfg(test)]
+mod swap_tests {
+    use super::*;
+
+    fn ensure_window_class() {
+        static REGISTER: std::sync::Once = std::sync::Once::new();
+        REGISTER.call_once(|| {
+            let _ = win::register();
+        });
+    }
+
+    fn fixture_state() -> State {
+        let look = smooth_platform::util::SystemLook { transparency: true, animations: true, h24: true, locale: smooth_core::i18n::Locale::En };
+        State::new(Default::default(), look)
+    }
+
+    fn playing_track(title: &str) -> smooth_platform::media::Track {
+        smooth_platform::media::Track {
+            app: "Spotify".into(),
+            title: title.into(),
+            artist: "M83".into(),
+            cover: None,
+            playing: true,
+            position: 0.0,
+            duration: 180.0,
+            at: Instant::now(),
+            can_next: true,
+            can_prev: true,
+            sources: 1,
+        }
+    }
+
+    fn active_ai() -> monolith_bridge::Activity {
+        monolith_bridge::Activity { active: 1, attention: false, seconds: 42, tokens: Some(1200) }
+    }
+
+    fn active_shot(id: u64) -> Shot {
+        Shot { id, until: Instant::now() + Duration::from_secs(10), away: false }
+    }
+
+    fn test_overlay(st: &State) -> Result<Overlay> {
+        ensure_window_class();
+        let gfx = crate::test_gfx()?;
+        let monitor = Monitor { id: 1, name: String::new(), x: -4000, y: -4000, w: 1920, h: 1080, scale: 1.0, primary: true };
+        Overlay::new(&gfx, st, &monitor, false)
+    }
+
+    fn bar_islands(o: &Overlay) -> Vec<Island> {
+        o.bar.iter().map(|(i, _)| *i).collect()
+    }
+
+    fn com_id(v: &ContainerVisual) -> usize {
+        v.cast::<IUnknown>().expect("COM IUnknown identity").as_raw() as usize
+    }
+
+    /// Holds strong COM references so neither carrier nor glass can be freed and reallocated
+    /// at the same address across refreshes.
+    struct SlotCom {
+        carrier: ContainerVisual,
+        glass: ContainerVisual,
+    }
+
+    impl SlotCom {
+        fn of(o: &Overlay, island: Island) -> Self {
+            let carrier = o.carriers.iter().find(|(i, _)| *i == island).unwrap_or_else(|| panic!("missing carrier for {island:?}")).1.visual.clone();
+            let glass = o.bar.iter().find(|(i, _)| *i == island).unwrap_or_else(|| panic!("missing surface for {island:?}")).1.glass.root.clone();
+            Self { carrier, glass }
+        }
+
+        fn carrier_id(&self) -> usize {
+            com_id(&self.carrier)
+        }
+
+        fn glass_id(&self) -> usize {
+            com_id(&self.glass)
+        }
+
+        fn assert_same(&self, other: &Self, label: &str) {
+            assert_eq!(self.carrier_id(), other.carrier_id(), "{label}: Carrier COM identity changed");
+            assert_eq!(self.glass_id(), other.glass_id(), "{label}: Glass COM identity changed");
+        }
+    }
+
+    fn assert_left_input_targets(o: &Overlay, st: &State, expected: Island) {
+        let rect = o.island(expected).unwrap_or_else(|| panic!("missing rect for {expected:?}"));
+        let (slot, place) = o.hit(st, rect.cx(), rect.cy()).expect("left island should hit");
+        assert_eq!(slot, Slot::Bar(expected));
+        let (spot, _) = o.spot(slot, place.expect("island should have clickable spot")).expect("missing spot");
+        match expected {
+            Island::Music => assert!(matches!(spot.act, Act::Toggle(What::Music))),
+            Island::Shot => assert!(matches!(spot.act, Act::Open(What::Shot))),
+            other => panic!("unexpected left island {other:?}"),
+        }
+    }
+
+    #[test]
+    fn same_side_fluid_swap_reuses_carrier_and_glass_in_place() -> Result<()> {
+        let mut st = fixture_state();
+        st.track = Some(playing_track("Midnight City"));
+        st.stats.activity = Some(active_ai());
+        let motion = Motion::default();
+        let shown = Shown::default();
+        let mut o = test_overlay(&st)?;
+
+        // Initial 3-island bar: [Music, Pill, Ai].
+        o.refresh(&st, motion, &shown, views::topic::ALL)?;
+        assert_eq!(bar_islands(&o), [Island::Music, Island::Pill, Island::Ai]);
+        let left_com = SlotCom::of(&o, Island::Music);
+        let pill_com = SlotCom::of(&o, Island::Pill);
+        let right_com = SlotCom::of(&o, Island::Ai);
+
+        // Left-side compact swap: [Music, Pill, Ai] -> [Shot, Pill, Ai] reuses left Carrier & Glass.
+        st.shot = Some(active_shot(1));
+        o.refresh(&st, motion, &shown, views::topic::ALL)?;
+        assert_eq!(bar_islands(&o), [Island::Shot, Island::Pill, Island::Ai]);
+        SlotCom::of(&o, Island::Shot).assert_same(&left_com, "left swap Music -> Shot");
+        SlotCom::of(&o, Island::Pill).assert_same(&pill_com, "Pill during left swap");
+        SlotCom::of(&o, Island::Ai).assert_same(&right_com, "Ai during left swap");
+        assert!(o.leaving.is_empty());
+        assert!(o.bridges.is_empty());
+        assert_eq!(o.carriers.len(), 3);
+        assert_eq!(o.visible_bar.len(), 3);
+        assert!(o.visible_bar.contains(&Island::Shot) && !o.visible_bar.contains(&Island::Music));
+        assert_eq!(o.region.len(), 3);
+        assert_eq!(o.bars.Children()?.Count()?, 3);
+        assert_eq!(o.surface(Slot::Bar(Island::Shot)).unwrap().what, What::Island(Island::Shot));
+        assert_left_input_targets(&o, &st, Island::Shot);
+
+        // Right-side compact swap: lower AI priority to a hold so Shot claims right slot [Music, Pill, Shot].
+        st.shot = None;
+        o.refresh(&st, motion, &shown, views::topic::ALL)?;
+        assert_eq!(bar_islands(&o), [Island::Music, Island::Pill, Island::Ai]);
+        SlotCom::of(&o, Island::Music).assert_same(&left_com, "left swap Shot -> Music");
+
+        st.stats.activity = None;
+        st.ai_hold_until = Some(Instant::now() + Duration::from_secs(10));
+        o.refresh(&st, motion, &shown, views::topic::ALL)?;
+        assert_eq!(bar_islands(&o), [Island::Music, Island::Pill, Island::Ai]);
+
+        st.shot = Some(active_shot(2));
+        o.refresh(&st, motion, &shown, views::topic::ALL)?;
+        assert_eq!(bar_islands(&o), [Island::Music, Island::Pill, Island::Shot]);
+        SlotCom::of(&o, Island::Shot).assert_same(&right_com, "right swap Ai -> Shot");
+        SlotCom::of(&o, Island::Music).assert_same(&left_com, "Music during right swap");
+        SlotCom::of(&o, Island::Pill).assert_same(&pill_com, "Pill during right swap");
+        assert!(o.leaving.is_empty());
+        assert!(o.bridges.is_empty());
+        assert_eq!(o.bars.Children()?.Count()?, 3);
+
+        // Opposite-side replacement ([Music, Pill] -> [Pill, Ai]) must NOT steal the other side's Carrier/Glass.
+        st.shot = None;
+        st.ai_hold_until = None;
+        o.refresh(&st, motion, &shown, views::topic::ALL)?;
+        assert_eq!(bar_islands(&o), [Island::Music, Island::Pill]);
+        let settled = Instant::now() + Duration::from_secs(2);
+        assert_eq!(o.tick(settled, true, false), None);
+
+        let music_only_com = SlotCom::of(&o, Island::Music);
+        st.track = None;
+        st.stats.activity = Some(active_ai());
+        o.refresh(&st, motion, &shown, views::topic::ALL)?;
+        assert_eq!(bar_islands(&o), [Island::Pill, Island::Ai]);
+        let new_ai_com = SlotCom::of(&o, Island::Ai);
+        assert_ne!(new_ai_com.carrier_id(), music_only_com.carrier_id(), "opposite-side island must not reuse left Carrier");
+        assert_ne!(new_ai_com.glass_id(), music_only_com.glass_id(), "opposite-side island must not reuse left Glass");
+        Ok(())
+    }
+
+    #[test]
+    fn repeated_reverse_swaps_avoid_stale_input_leaving_or_bridges_and_settle_idle() -> Result<()> {
+        let mut st = fixture_state();
+        st.stats.activity = Some(active_ai());
+        let motion = Motion::default();
+        let shown = Shown::default();
+        let mut o = test_overlay(&st)?;
+
+        // Seed a departing Shot in `leaving` and a live left-seam bridge before the first swap.
+        o.refresh(&st, motion, &shown, views::topic::ALL)?;
+        assert_eq!(bar_islands(&o), [Island::Pill, Island::Ai]);
+
+        st.shot = Some(active_shot(1));
+        o.refresh(&st, motion, &shown, views::topic::ALL)?;
+        assert_eq!(bar_islands(&o), [Island::Shot, Island::Pill, Island::Ai]);
+
+        st.shot = None;
+        o.refresh(&st, motion, &shown, views::topic::ALL)?;
+        assert_eq!(bar_islands(&o), [Island::Pill, Island::Ai]);
+        assert!(o.leaving.iter().any(|entry| entry.island == Some(Island::Shot)));
+
+        st.track = Some(playing_track("Midnight City"));
+        o.refresh(&st, motion, &shown, views::topic::ALL)?;
+        assert_eq!(bar_islands(&o), [Island::Music, Island::Pill, Island::Ai]);
+        assert!(!o.bridges.is_empty(), "expected active left-seam bridge before swap");
+        assert!(o.leaving.iter().any(|entry| entry.island == Some(Island::Shot)), "expected in-flight leaving Shot before swap");
+
+        let left_com = SlotCom::of(&o, Island::Music);
+        let pill_com = SlotCom::of(&o, Island::Pill);
+        let right_com = SlotCom::of(&o, Island::Ai);
+
+        // Continuously reverse the left slot 6 times mid-flight, with hover/press input primed beforehand.
+        for step in 0..6 {
+            let current_left = bar_islands(&o)[0];
+            if let Some(surface) = o.surface(Slot::Bar(current_left)) {
+                let pt = px(surface.rect, o.scale).center_point();
+                surface.glass.reflect(Some(pt), true, motion.follow())?;
+                surface.glass.press(true, None)?;
+            }
+
+            let want_shot = step % 2 == 0;
+            st.shot = want_shot.then(|| active_shot(10 + step as u64));
+            o.refresh(&st, motion, &shown, views::topic::ALL)?;
+
+            let expected_left = if want_shot { Island::Shot } else { Island::Music };
+            assert_eq!(bar_islands(&o), [expected_left, Island::Pill, Island::Ai]);
+            SlotCom::of(&o, expected_left).assert_same(&left_com, "left slot across reverse swaps");
+            SlotCom::of(&o, Island::Pill).assert_same(&pill_com, "Pill across reverse swaps");
+            SlotCom::of(&o, Island::Ai).assert_same(&right_com, "Ai across reverse swaps");
+
+            assert!(o.leaving.is_empty(), "stale leaving entries must not accumulate at step {step}");
+            assert!(o.bridges.is_empty(), "stale bridges must not accumulate at step {step}");
+            assert_eq!(o.carriers.len(), 3);
+            assert_eq!(o.visible_bar.len(), 3);
+            assert_eq!(o.region.len(), 3);
+            assert_eq!(o.bars.Children()?.Count()?, 3);
+            let s = o.surface(Slot::Bar(expected_left)).unwrap();
+            assert_eq!(s.what, What::Island(expected_left));
+            assert!(s.glass.visible() && !s.glass.leaving());
+            assert_left_input_targets(&o, &st, expected_left);
+        }
+
+        // After settling, all cross-fade pages and springs complete and `tick` returns None (idle).
+        let settled = Instant::now() + Duration::from_secs(2);
+        assert_eq!(o.tick(settled, true, false), None);
+        assert!(o.island_at_rest(settled));
+        assert!(o.leaving.is_empty());
+        assert!(o.bridges.is_empty());
+        assert_eq!(o.bars.Children()?.Count()?, 3);
+        for (_, s) in &o.bar {
+            assert!(s.glass.visible() && !s.glass.leaving() && s.glass.settled(settled));
+            assert_eq!(s.glass.content.Children()?.Count()?, 1);
+            assert_eq!(s.glass.above.Children()?.Count()?, 1);
+        }
+        assert_eq!(o.tick(settled + Duration::from_secs(1), true, false), None);
+        Ok(())
+    }
+
+    #[test]
+    fn reduced_motion_swaps_leave_no_residual_motion_or_timers() -> Result<()> {
+        let mut st = fixture_state();
+        st.track = Some(playing_track("Midnight City"));
+        st.stats.activity = Some(active_ai());
+        let normal = Motion::default();
+        let reduced = Motion { reduced: true, ..Default::default() };
+        let shown = Shown::default();
+        let mut o = test_overlay(&st)?;
+
+        // Pure reduced-motion swaps settle immediately with zero leaving, bridges, or tick deadlines.
+        o.refresh(&st, reduced, &shown, views::topic::ALL)?;
+        assert_eq!(bar_islands(&o), [Island::Music, Island::Pill, Island::Ai]);
+
+        for want_shot in [true, false] {
+            st.shot = want_shot.then(|| active_shot(20));
+            o.refresh(&st, reduced, &shown, views::topic::ALL)?;
+            let expected_left = if want_shot { Island::Shot } else { Island::Music };
+            assert_eq!(bar_islands(&o), [expected_left, Island::Pill, Island::Ai]);
+
+            let now = Instant::now();
+            assert!(o.leaving.is_empty());
+            assert!(o.bridges.is_empty());
+            assert_eq!(o.bars.Children()?.Count()?, 3);
+            assert!(o.island_at_rest(now));
+            assert_eq!(o.tick(now, true, false), None);
+            for (_, s) in &o.bar {
+                assert!(s.glass.visible() && !s.glass.leaving() && s.glass.settled(now));
+                assert_eq!(s.glass.content.Children()?.Count()?, 1);
+                assert_eq!(s.glass.above.Children()?.Count()?, 1);
+            }
+            assert_left_input_targets(&o, &st, expected_left);
+        }
+
+        // Switching from active fluid motion (bridge + in-flight swap) into reduced motion clears all residual motion immediately.
+        st.track = None;
+        st.shot = None;
+        o.refresh(&st, reduced, &shown, views::topic::ALL)?;
+        assert_eq!(bar_islands(&o), [Island::Pill, Island::Ai]);
+
+        st.track = Some(playing_track("Midnight City"));
+        o.refresh(&st, normal, &shown, views::topic::ALL)?;
+        assert_eq!(bar_islands(&o), [Island::Music, Island::Pill, Island::Ai]);
+        assert!(!o.bridges.is_empty());
+
+        st.shot = Some(active_shot(21));
+        o.refresh(&st, reduced, &shown, views::topic::ALL)?;
+        assert_eq!(bar_islands(&o), [Island::Shot, Island::Pill, Island::Ai]);
+        let now = Instant::now();
+        assert!(o.leaving.is_empty());
+        assert!(o.bridges.is_empty());
+        assert_eq!(o.bars.Children()?.Count()?, 3);
+        assert!(o.island_at_rest(now));
+        assert_eq!(o.tick(now, true, false), None);
+
+        // Also verify mid-flight fluid swap (active spring + cross-fade) followed immediately by reduced-motion swap.
+        st.shot = None;
+        o.refresh(&st, normal, &shown, views::topic::ALL)?;
+        assert_eq!(bar_islands(&o), [Island::Music, Island::Pill, Island::Ai]);
+
+        st.shot = Some(active_shot(22));
+        o.refresh(&st, reduced, &shown, views::topic::ALL)?;
+        assert_eq!(bar_islands(&o), [Island::Shot, Island::Pill, Island::Ai]);
+        let now = Instant::now();
+        assert!(o.leaving.is_empty());
+        assert!(o.bridges.is_empty());
+        assert_eq!(o.bars.Children()?.Count()?, 3);
+        assert!(o.island_at_rest(now));
+        assert_eq!(o.tick(now, true, false), None);
+        for (_, s) in &o.bar {
+            assert!(s.glass.visible() && !s.glass.leaving() && s.glass.settled(now));
+            assert_eq!(s.glass.content.Children()?.Count()?, 1);
+            assert_eq!(s.glass.above.Children()?.Count()?, 1);
+        }
         Ok(())
     }
 }

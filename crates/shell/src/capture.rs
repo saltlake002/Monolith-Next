@@ -186,6 +186,9 @@ fn load_pin(path: &str) -> windows::core::Result<CommittedImage> {
 }
 
 impl Capture {
+    pub fn scrolling(&self) -> bool {
+        self.scroll.is_some()
+    }
     pub fn editing(&self) -> bool {
         self.editor.is_some() || self.scroll.is_some()
     }
@@ -558,7 +561,11 @@ impl App {
         }
         let source = (self.st.cfg.feeds.clipboard && self.st.cfg.feeds.screenshot_index).then(|| ed.source_label()).flatten();
         if action == Action::Scroll {
-            return self.begin_scroll(source);
+            self.begin_scroll(source);
+            if self.capture.scrolling() {
+                self.later(crate::app::Tick::AutoScroll, 120);
+            }
+            return;
         }
         let Some(image) = ed.finish().map(Arc::new) else { return };
         let at = (ed.layout.bounds.x + ed.selection.x, ed.layout.bounds.y + ed.selection.y);

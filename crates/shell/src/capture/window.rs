@@ -884,7 +884,7 @@ impl Editor {
                 return match act {
                     Action::Ocr => "OCR 识别文字 (O)".into(),
                     Action::Scroll if self.snap_gen == 0 => "贴图编辑不支持长截图".into(),
-                    Action::Scroll => "长截图 (L) · 向下滚动后按空格拼接".into(),
+                    Action::Scroll => "长截图 (L) · 下滚停稳后自动拼接".into(),
                     Action::Pin => "贴到桌面 (F3 / Ctrl+X)".into(),
                     Action::Copy => "复制到剪贴板 (Enter)".into(),
                     _ => (*label).to_string(),
@@ -1066,19 +1066,80 @@ impl Window {
             true
         }
     }
-    pub(super) fn scroll_bar(&self, bar: Area, glass: &Pixels, status: &str, height: u32, err: bool) {
+    pub(super) fn scroll_bar(&self, hud: &scroll::ScrollHud<'_>) {
+        let bar = hud.bar;
         let Ok(dc) = Dc::get(Some(hwnd(self.0))) else { return };
         let Ok(buf) = Buffer::new(dc.1, bar.w, bar.h) else { return };
-        let bounds = Area { x: 0, y: 0, ..bar };
         unsafe {
             let dc0 = buf.dc;
-            paint_image(dc0, glass, bar.w, bar.h);
+            paint_image(dc0, hud.glass, bar.w, bar.h);
             SetBkMode(dc0, TRANSPARENT);
-            let font = CreateFontW(-((bar.h * 3 / 10).max(12)), 0, 0, 0, 500, 0, 0, 0, DEFAULT_CHARSET, OUT_DEFAULT_PRECIS, CLIP_DEFAULT_PRECIS, CLEARTYPE_QUALITY, 0, w!("Microsoft YaHei UI"));
-            let old = SelectObject(dc0, font.into());
             let unit = bar.w / 6;
-            text(dc0, Area { w: unit, ..bounds }, &format!("{} px", height), 0xb2eb71);
-            text(dc0, Area { x: unit, w: bar.w - 3 * unit, ..bounds }, status, if err { 0x8e9eff } else { 0xfafafa });
+            let pad_y = (bar.h / 7).max(4);
+            let has_thumb = bar.w >= 260 && bar.h >= 24;
+            let thumb_x = (bar.h * 3 / 10).max(8);
+            let thumb_h = (bar.h - pad_y * 2).max(8);
+            let thumb_w = (thumb_h * 4 / 3).min(bar.w / 8).max(18);
+            if has_thumb {
+                let box_r = Area { x: thumb_x, y: pad_y, w: thumb_w, h: thumb_h };
+                SetDCBrushColor(dc0, COLORREF(0x181615));
+                FillRect(dc0, &rect(box_r), HBRUSH(GetStockObject(DC_BRUSH).0));
+                let track_w = if thumb_w >= 22 { 3 } else { 0 };
+                let img_w = (box_r.w - 2 - track_w).max(4);
+                let img_h = (box_r.h - 2).max(4);
+                if let Some(t) = hud.thumb.filter(|t| t.w > 0 && t.h > 0) {
+                    let s = (img_w as f32 / t.w as f32).min(img_h as f32 / t.h as f32);
+                    let dw = ((t.w as f32 * s).round() as i32).clamp(1, img_w);
+                    let dh = ((t.h as f32 * s).round() as i32).clamp(1, img_h);
+                    let dx = box_r.x + 1 + (img_w - dw) / 2;
+                    let dy = box_r.y + 1 + (img_h - dh);
+                    paint_at(dc0, t, Area { x: dx, y: dy, w: dw, h: dh });
+                }
+                if track_w > 0 {
+                    let tx = box_r.x + box_r.w - 1 - track_w;
+                    let ty = box_r.y + 1;
+                    SetDCBrushColor(dc0, COLORREF(0x2a2826));
+                    FillRect(dc0, &rect(Area { x: tx, y: ty, w: track_w, h: img_h }), HBRUSH(GetStockObject(DC_BRUSH).0));
+                    let total_h = hud.height.max(hud.base_height).max(1) as u64;
+                    let base_h = hud.base_height.max(1).min(total_h as u32) as u64;
+                    let ind_h = (((img_h as u64 * base_h) / total_h) as i32).clamp(4_i32.min(img_h), img_h);
+                    let ind_y = ty + img_h - ind_h;
+                    SetDCBrushColor(dc0, COLORREF(0xb2eb71));
+                    FillRect(dc0, &rect(Area { x: tx, y: ind_y, w: track_w, h: ind_h }), HBRUSH(GetStockObject(DC_BRUSH).0));
+                }
+                SetDCBrushColor(dc0, COLORREF(0x52504e));
+                FrameRect(dc0, &rect(box_r), HBRUSH(GetStockObject(DC_BRUSH).0));
+            }
+            let info_x = if has_thumb { thumb_x + thumb_w + (bar.h / 5).max(8) } else { (bar.h * 3 / 10).max(10) };
+            let info_w = (bar.w - 2 * unit - info_x - 4).max(0);
+            let font_main = CreateFontW(-((bar.h * 13 / 48).max(12)), 0, 0, 0, 600, 0, 0, 0, DEFAULT_CHARSET, OUT_DEFAULT_PRECIS, CLIP_DEFAULT_PRECIS, CLEARTYPE_QUALITY, 0, w!("Microsoft YaHei UI"));
+            let font_sub = CreateFontW(-((bar.h * 11 / 48).max(11)), 0, 0, 0, 400, 0, 0, 0, DEFAULT_CHARSET, OUT_DEFAULT_PRECIS, CLIP_DEFAULT_PRECIS, CLEARTYPE_QUALITY, 0, w!("Microsoft YaHei UI"));
+            let old = SelectObject(dc0, font_main.into());
+            let draw_left = |a: Area, s: &str, c: u32| {
+                if a.w <= 0 || a.h <= 0 {
+                    return;
+                }
+                SetTextColor(dc0, COLORREF(c));
+                DrawTextW(dc0, &mut s.encode_utf16().collect::<Vec<_>>(), &mut rect(a), DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_NOPREFIX | DT_END_ELLIPSIS);
+            };
+            let dot_col = match hud.tone {
+                scroll::ScrollTone::Ready => 0x90e87e,
+                scroll::ScrollTone::Busy => 0x40c4ff,
+                scroll::ScrollTone::Error => 0x8e9eff,
+            };
+            let top_y = (pad_y - 1).max(2);
+            let top_h = ((bar.h - pad_y * 2) / 2).max(12);
+            let dot_d = (bar.h / 7).clamp(5, 8);
+            if info_w > dot_d + 8 {
+                pill(dc0, Area { x: info_x, y: top_y + (top_h - dot_d) / 2, w: dot_d, h: dot_d }, dot_col);
+                draw_left(Area { x: info_x + dot_d + 6, y: top_y, w: info_w - dot_d - 6, h: top_h }, hud.headline, 0xfafafa);
+                let sub_y = top_y + top_h;
+                let sub_h = (bar.h - pad_y - sub_y + 2).max(12);
+                SelectObject(dc0, font_sub.into());
+                let sub_col = if hud.tone == scroll::ScrollTone::Error { 0x8e9eff } else { 0xd0d0d6 };
+                draw_left(Area { x: info_x, y: sub_y, w: info_w, h: sub_h }, hud.status, sub_col);
+                SelectObject(dc0, font_main.into());
+            }
             for (i, label) in [(2, "完成 ↵"), (1, "取消 Esc")] {
                 let pad = (bar.h / 8).max(1);
                 let b = Area { x: bar.w - i * unit + pad, y: pad, w: unit - pad * 2, h: bar.h - pad * 2 };
@@ -1086,7 +1147,8 @@ impl Window {
                 text(dc0, b, label, if i == 2 { 0x181414 } else { 0xffffff });
             }
             SelectObject(dc0, old);
-            let _ = DeleteObject(font.into());
+            let _ = DeleteObject(font_main.into());
+            let _ = DeleteObject(font_sub.into());
             let _ = BitBlt(dc.1, 0, 0, bar.w, bar.h, Some(dc0), 0, 0, SRCCOPY);
         }
     }
