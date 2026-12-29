@@ -384,6 +384,7 @@ fn text(dc: HDC, a: Area, s: &str, c: u32) {
 }
 // Cache only the optical background; hover and tool changes paint over it.
 pub(super) struct Glass {
+    bar: Area,
     region: Area,
     pixels: Pixels,
     badge: Option<(Area, Area, Pixels)>,
@@ -573,7 +574,39 @@ impl Editor {
 
     fn glass_background(&self, bar: Area) -> Glass {
         let (region, pixels) = self.liquid_capsule(bar);
-        Glass { region, pixels, badge: None }
+        Glass { bar, region, pixels, badge: None }
+    }
+
+    fn active_bar(&self) -> Area {
+        self.words.as_ref().map_or_else(|| self.toolbar(), |read| read.bar(self))
+    }
+
+    fn word_status(&self, p: &smooth_compose::Painter, read: &words::Reading, slot: smooth_core::Rect) {
+        use smooth_compose::Align;
+        use smooth_core::{
+            color::{rgb, Color},
+            rect,
+        };
+        let white = Color::WHITE;
+        let cy = slot.cy();
+        p.fill(rect(slot.x, cy - 8., 1., 16.), 0.5, white.alpha(0.15));
+        let text_area = slot.inset(12., 0.);
+        if read.busy || read.words.is_empty() {
+            let (msg, col) = if read.busy { ("剪贴板繁忙，请重试", rgb(0xfbbf24)) } else { ("正在识别文字…", white) };
+            p.circle(text_area.x + 3., cy, 3., col.alpha(0.88));
+            gtext(p, msg, rect(text_area.x + 13., 0., (text_area.w - 13.).max(1.), slot.h), 12., 500, Align::Left, col);
+            return;
+        }
+        let count = format!("{} / {}", read.chosen.len(), read.words.len());
+        let w = (p.measure(&count, 11.5, 600).ceil() + 18.).min(text_area.w);
+        let cap = rect(text_area.x + text_area.w - w, cy - 11., w, 22.);
+        p.fill(cap, 11., white.alpha(0.10));
+        p.stroke_gradient(cap, 11., 0.8, &[(0., white.alpha(0.24)), (1., white.alpha(0.07))], false);
+        gtext(p, &count, cap, 11.5, 600, Align::Center, white.alpha(0.94));
+        let room = cap.x - text_area.x - 8.;
+        if let Some(label) = ["拖选文字 · 双击选行", "拖选文字", "已选"].into_iter().find(|s| p.measure(s, 12., 500) <= room) {
+            gtext(p, label, rect(text_area.x, 0., room, slot.h), 12., 500, Align::Left, white.alpha(0.88));
+        }
     }
 
     fn controls(&self, bar: Area) -> Result<Vec<u8>> {
@@ -583,7 +616,7 @@ impl Editor {
             color::{rgb, Color},
             rect,
         };
-        let k = self.scale().min(bar.w as f32 / edit::width() as f32);
+        let k = if self.words.is_some() { (bar.h as f32 / 46.).min(bar.w as f32 / 266.) } else { self.scale().min(bar.w as f32 / edit::width() as f32) };
         let white = Color::WHITE;
         let obsidian = rgb(0x090b10);
         let amber = rgb(0xfbbf24);
@@ -644,11 +677,14 @@ impl Editor {
             let next_num = self.next_number();
             let pill_h = (area.h - 10.0).clamp(16.0, 36.0);
             let inset_y = ((area.h - pill_h) * 0.5).max(2.0);
-            for (act, label, r) in bar.buttons() {
+            let draw_button = |act: Action, label: &str, r: Area| {
                 let selected = act == Action::Pick(self.tool);
                 let hover = self.hover == Some(act);
-                let off = (act == Action::Scroll && (self.snap_gen == 0 || !self.marks.is_empty())) || (act == Action::Undo && self.marks.is_empty()) || (act == Action::Redo && self.redo.is_empty());
-                let primary = act == Action::Copy;
+                let off = (self.words.as_ref().is_some_and(|r| r.words.is_empty()) && matches!(act, Action::Copy | Action::All))
+                    || (act == Action::Scroll && (self.snap_gen == 0 || !self.marks.is_empty()))
+                    || (act == Action::Undo && self.marks.is_empty())
+                    || (act == Action::Redo && self.redo.is_empty());
+                let primary = act == Action::Copy && !off;
                 let cell = rect((r.x - bar.x) as f32 / k, 0., r.w as f32 / k, area.h);
                 let has_div = matches!(act, Action::Undo | Action::Scroll);
                 if has_div {
@@ -701,7 +737,8 @@ impl Editor {
                     }
                     Action::Undo => gicon(p, '\u{E7A7}', inner, 13.5, fg),
                     Action::Redo => gicon(p, '\u{E7A6}', inner, 13.5, fg),
-                    Action::Close(_) => gicon(p, g::CLOSE, inner, 11.5, fg),
+                    Action::Close(false) => gicon(p, g::BACK, inner, 14., fg),
+                    Action::Close(true) => gicon(p, g::CLOSE, inner, 11.5, fg),
                     Action::Ocr => {
                         let tw = p.measure("OCR", 11.5, 600);
                         let total = 12.0 + 3.0 + tw;
@@ -716,7 +753,7 @@ impl Editor {
                         gicon(p, g::PIN, rect(x0, inner.y, 12.0, inner.h), 11.5, fg);
                         gtext(p, label, rect(x0 + 15.0, inner.y, tw + 2.0, inner.h), 11.5, 500, Align::Left, fg);
                     }
-                    Action::Copy => {
+                    Action::Copy if !off => {
                         let tw = p.measure(label, 12.0, 600);
                         let total = 12.5 + 3.5 + tw;
                         let x0 = inner.cx() - total * 0.5;
@@ -725,13 +762,38 @@ impl Editor {
                     }
                     _ => gtext(p, label, inner, 11.5, 500, Align::Center, fg),
                 }
+            };
+            if let Some(read) = &self.words {
+                let buttons = words::Reading::buttons(bar);
+                let back = buttons[0].2;
+                self.word_status(p, read, rect((back.x + back.w - bar.x) as f32 / k, 0., (buttons[1].2.x - back.x - back.w) as f32 / k, area.h));
+                for (act, label, r) in buttons {
+                    draw_button(act, label, r);
+                }
+            } else {
+                for (act, label, r) in bar.buttons() {
+                    draw_button(act, label, r);
+                }
             }
         })
     }
 
+    // Hovering a control never changes the frozen frame or OCR selection.
+    pub(super) fn paint_toolbar(&self) {
+        let Ok(dc) = Dc::get(Some(hwnd(self.window.0))) else { return };
+        let bar = self.active_bar();
+        self.draw_bar(self.canvas.dc);
+        unsafe {
+            let _ = BitBlt(dc.1, bar.x, bar.y, bar.w, bar.h, Some(self.canvas.dc), bar.x, bar.y, SRCCOPY);
+        }
+    }
+
     fn draw_bar(&self, dc: HDC) {
-        let bar = self.toolbar();
+        let bar = self.active_bar();
         let mut cache = self.glass.borrow_mut();
+        if cache.as_ref().is_some_and(|cached| cached.bar != bar) {
+            *cache = None;
+        }
         let glass = cache.get_or_insert_with(|| self.glass_background(bar));
         if let Ok(labels) = self.controls(bar) {
             let mut display = glass.pixels.clone();
@@ -739,7 +801,22 @@ impl Editor {
             paint_at(dc, &display, glass.region);
         } else {
             paint_at(dc, &glass.pixels, glass.region);
-            if self.selection.valid() {
+            if let Some(read) = &self.words {
+                let [(.., back), (.., all), (.., copy)] = words::Reading::buttons(bar);
+                text(dc, back, "返回", 0xffffff);
+                let status = if read.busy {
+                    "剪贴板繁忙".into()
+                } else if read.words.is_empty() {
+                    "识别中…".into()
+                } else {
+                    format!("已选 {}/{}", read.chosen.len(), read.words.len())
+                };
+                text(dc, Area { x: back.x + back.w, w: all.x - back.x - back.w, ..bar }, &status, 0xffffff);
+                if !read.words.is_empty() {
+                    text(dc, all, "全选", 0xffffff);
+                    text(dc, copy, "复制", 0xffffff);
+                }
+            } else if self.selection.valid() {
                 for (act, label, r) in bar.buttons() {
                     text(dc, r, label, if act == Action::Pick(self.tool) { 0xffffff } else { 0xd4d4d8 });
                 }
@@ -942,38 +1019,16 @@ impl Editor {
                 let _ = SetPixelV(src.dc, 0, 0, COLORREF(0xff9933));
             }
             let brush = HBRUSH(GetStockObject(DC_BRUSH).0);
-            for (i, w) in read.words.iter().enumerate() {
-                if w.w == 0 || w.h == 0 {
-                    continue;
-                }
-                let (x, y) = (a.x + w.x, a.y + w.y);
-                let chosen = read.chosen.contains(&i);
+            for (run, chosen) in read.runs() {
+                let (x, y) = (a.x + run.x, a.y + run.y);
                 if let Some(src) = tint.as_ref().filter(|_| chosen) {
-                    let _ = AlphaBlend(dc, x, y, w.w, w.h, src.dc, 0, 0, 1, 1, BLENDFUNCTION { SourceConstantAlpha: 88, ..Default::default() });
+                    let _ = AlphaBlend(dc, x, y, run.w, run.h, src.dc, 0, 0, 1, 1, BLENDFUNCTION { SourceConstantAlpha: 64, ..Default::default() });
                 }
-                SetDCBrushColor(dc, COLORREF(if chosen { 0xff9933 } else { 0x998b80 }));
-                let h = if chosen { (k * 2.).round() as i32 } else { 1 };
-                FillRect(dc, &rect(Area { x, y: y + w.h - h, w: w.w, h }), brush);
+                SetDCBrushColor(dc, COLORREF(if chosen { 0xff9933 } else { 0xad9d91 }));
+                let h = if chosen { (k * 1.5).round() as i32 } else { 1 }.clamp(1, run.h);
+                FillRect(dc, &rect(Area { x, y: y + run.h - h, w: run.w, h }), brush);
             }
         }
-        let [bar, copy, back] = read.bar(self);
-        let inset = (5. * k) as i32;
-        let status = if read.busy {
-            "剪贴板繁忙，请重试".into()
-        } else if read.words.is_empty() {
-            "正在本地识别文字…".into()
-        } else if bar.w as f32 / k < 385. {
-            format!("已选 {}/{}", read.chosen.len(), read.words.len())
-        } else {
-            format!("拖选文字 · 双击选行   {}/{}", read.chosen.len(), read.words.len())
-        };
-        pill(dc, bar, 0x29241f);
-        text(dc, Area { w: copy.x - bar.x, ..bar }, &status, 0xffffff);
-        if !read.words.is_empty() {
-            pill(dc, Area { x: copy.x + inset, y: copy.y + inset, w: copy.w - 2 * inset, h: copy.h - 2 * inset }, 0xf6b16b);
-            text(dc, copy, "复制", 0x231810);
-        }
-        text(dc, back, "返回", 0xffffff);
     }
     fn draw_selection(&self, dc: HDC) {
         let a = self.selection;
@@ -1082,13 +1137,13 @@ impl Editor {
             SetBkMode(dc, TRANSPARENT);
             let font = CreateFontW(-(14. * self.scale()) as i32, 0, 0, 0, 500, 0, 0, 0, DEFAULT_CHARSET, OUT_DEFAULT_PRECIS, CLIP_DEFAULT_PRECIS, CLEARTYPE_QUALITY, 0, w!("Microsoft YaHei UI"));
             let old = SelectObject(dc, font.into());
-            if self.drag.is_none() && self.words.is_none() {
+            if self.drag.is_none() {
                 self.draw_bar(dc);
             }
             if self.selection.valid() {
                 let saved = SaveDC(dc);
-                if self.drag.is_none() && self.words.is_none() {
-                    let a = self.toolbar();
+                if self.drag.is_none() {
+                    let a = self.active_bar();
                     ExcludeClipRect(dc, a.x, a.y, a.x + a.w, a.y + a.h);
                 }
                 self.draw_selection(dc);
@@ -1465,6 +1520,54 @@ mod tests {
         assert!(!unsafe { IsWindow(Some(hw)) }.as_bool());
         assert_eq!(Arc::strong_count(&image), 1);
         assert_eq!(image.pixels(), &snapshot);
+        Ok(())
+    }
+
+    #[test]
+    fn ocr_reuses_glass_across_hover_and_rebuilds_it_on_move_and_return() -> Result<()> {
+        for (width, k) in [(860, 1.5), (400, 1.75)] {
+            let monitor = Monitor { id: 1, name: "ocr".into(), x: 0, y: 0, w: width, h: 560, scale: k, primary: true };
+            let layout = Layout::new(vec![monitor]).unwrap();
+            let frame = FrozenFrame(Pixels { w: width as u32, h: 560, bgra: [210, 155, 68, 255].repeat(width as usize * 560) });
+            let mut ed = Editor::new(Window::new(layout.bounds, false)?, layout, frame, 0, crate::test_gfx()?)?;
+            ed.selection = Area { x: 30, y: 95, w: width - 60, h: 300 };
+            let original = ed.finish().unwrap();
+            ed.draw(ed.canvas.dc);
+            let normal = ed.active_bar();
+            ed.words = Some(words::Reading::new(1));
+            let bar = ed.active_bar();
+            let pending = ed.controls(bar)?;
+            ed.draw(ed.canvas.dc);
+            let cache = || ed.glass.borrow().as_ref().unwrap().pixels.bgra.as_ptr();
+            let ptr = cache();
+            let sample = |i| smooth_platform::ocr::Word { text: "Word".into(), x: i * 72, y: 70, w: 65, h: 27, line: 0, space_before: i > 0 };
+            ed.words.as_mut().unwrap().accept(1, (0..4).map(sample).collect());
+            let ready = ed.controls(bar)?;
+            assert_ne!(pending, ready);
+            ed.hover = Some(Action::All);
+            assert_ne!(ready, ed.controls(bar)?);
+            ed.draw(ed.canvas.dc);
+            assert_eq!(ptr, cache());
+            assert_eq!(ed.glass.borrow().as_ref().unwrap().bar, bar);
+            if let Some(path) = std::env::var_os("MONOLITH_EXPORT_CAPTURE") {
+                let dir = std::path::PathBuf::from(path);
+                std::fs::create_dir_all(&dir).unwrap();
+                let cached = ed.glass.borrow();
+                let glass = cached.as_ref().unwrap();
+                let mut pixels = glass.pixels.clone();
+                blend_over(&mut pixels, (glass.region.x, glass.region.y), bar, &ready);
+                smooth_platform::image::save_png(&dir.join(format!("ocr-{width}.png")), &pixels)?;
+            }
+            ed.words.as_mut().unwrap().opposite = true;
+            ed.draw(ed.canvas.dc);
+            assert_ne!(ed.active_bar(), bar);
+            assert_eq!(ed.glass.borrow().as_ref().unwrap().bar, ed.active_bar());
+            ed.words = None;
+            ed.hover = None;
+            ed.draw(ed.canvas.dc);
+            assert_eq!(ed.glass.borrow().as_ref().unwrap().bar, normal);
+            assert_eq!(ed.finish().unwrap().pixels(), original.pixels());
+        }
         Ok(())
     }
 
