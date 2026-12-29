@@ -30,7 +30,8 @@ SELECT t.thread_id, t.title,
   (SELECT p.title FROM projection_projects p WHERE p.project_id = t.project_id),
   CASE json_extract(t.payload_json, '$.lineage.relationshipToParent')
     WHEN 'subagent' THEN json_extract(t.payload_json, '$.lineage.parentThreadId') END,
-  r.run_id, r.status,
+  r.run_id, CASE WHEN r.status = 'failed' AND COALESCE(r.completed_at,t.updated_at) < strftime('%Y-%m-%dT%H:%M:%fZ','now','-60 seconds') THEN 'idle' ELSE r.status END,
+  COALESCE(json_extract(r.payload_json, '$.providerInstanceId'), json_extract(t.payload_json, '$.providerInstanceId')),
   EXISTS (SELECT 1 FROM orchestration_v2_projection_runs q WHERE q.thread_id = t.thread_id AND q.status = 'queued'),
   (SELECT q.kind FROM orchestration_v2_projection_runtime_requests q
     WHERE q.thread_id = t.thread_id AND q.status = 'pending' ORDER BY q.created_at DESC LIMIT 1),
@@ -41,14 +42,14 @@ LEFT JOIN orchestration_v2_projection_runs r ON r.run_id = (
   SELECT l.run_id FROM orchestration_v2_projection_runs l
   WHERE l.thread_id = t.thread_id AND l.status <> 'queued' ORDER BY l.ordinal DESC LIMIT 1)
 WHERE t.updated_at > strftime('%Y-%m-%dT%H:%M:%fZ', 'now', '-' || ?1 || ' days')
-  AND t.archived_at IS NULL AND t.deleted_at IS NULL";
+  AND t.archived_at IS NULL AND t.deleted_at IS NULL ORDER BY r.requested_at DESC, t.thread_id";
 
 /// `None` when there is no such database, or one of a version this does not understand.
 pub fn read(root: &Path) -> Option<Vec<Row>> {
     let rows = Db::open(&database(root))?.rows(THREADS, 2)?;
     let row = |v: Vec<String>| {
-        let [id, title, project, parent, run, status, queued, request, background] = <[String; 9]>::try_from(v).ok()?;
-        Some(Row { id, title, project, parent, run, status, queued: queued == "1", request, background })
+        let [id, title, project, parent, run, status, provider, queued, request, background] = <[String; 10]>::try_from(v).ok()?;
+        Some(Row { id, title, project, parent, run, status, provider, queued: queued == "1", request, background })
     };
     rows.into_iter().map(row).collect()
 }

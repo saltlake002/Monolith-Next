@@ -32,6 +32,7 @@ pub enum Msg {
     Dragged,
     /// It has been let go; `true` when somebody took it.
     Taken(bool),
+    PinSaved(Result<PathBuf, String>),
     Icon(String, Option<Pixels>),
     Apps(Vec<os::apps::App>),
     /// Installed apps changed on this computer.

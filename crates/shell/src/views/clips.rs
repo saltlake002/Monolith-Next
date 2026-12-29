@@ -10,7 +10,7 @@ use crate::state::*;
 use crate::ui::*;
 use smooth_compose::{Align, Shape, TextStyle};
 use smooth_core::i18n::{plural, tr};
-use smooth_core::stash::{Sort, StashItem, StashKind};
+use smooth_core::stash::{Query, Sort, StashItem, StashKind};
 use smooth_core::{rect, Rect};
 
 const PAD: f32 = 18.0;
@@ -51,6 +51,9 @@ pub fn draw(ui: &mut Ui) {
     ui.segments(top.cut_right(w.min(top.w * 0.56)), &sorts);
     top.cut_right(10.0);
     ui.field(top, Field::Clips, tr("Search screenshots and clipboard"), Some(g::SEARCH), 15.0);
+    if let Some(spot) = ui.out.spots.last_mut() {
+        spot.tip = Some(tr("Filter by @app and text").into());
+    }
     a.cut_top(12.0);
 
     let mut foot = a.cut_bottom(20.0);
@@ -67,9 +70,29 @@ pub fn draw(ui: &mut Ui) {
         ui.text(what, foot.cut_left(w), 11.5, 400, c.faint);
     }
 
+    let raw_query = st.draft(Field::Clips);
+    let query = Query::parse(raw_query);
+    let mut sources = st.stash.sources(st.sort);
+    if sources.is_empty() && query.pending_source {
+        sources = st.stash.sources(Sort::All);
+    }
+    let show_bar = preview::filter_bar_visible(&query, &sources, st.sort);
+
     if st.clips.is_empty() {
-        if !st.draft(Field::Clips).trim().is_empty() {
-            return ui.empty(a, g::SEARCH, tr("Nothing found"), st.draft(Field::Clips));
+        if !raw_query.trim().is_empty() {
+            if show_bar {
+                filter_bar(ui, a.cut_top(26.0), &query, &sources);
+                a.cut_top(8.0);
+            }
+            let sub = preview::empty_hint(raw_query, &query, &sources);
+            if let Some(alt) = preview::fallback_sort(&st.stash, raw_query, st.sort) {
+                ui.empty(rect(a.x, a.y, a.w, a.h - 40.0), g::SEARCH, tr("Nothing found"), &sub);
+                let label = sort_name(alt);
+                let bw = (ui.p.measure(label, 13.0, 600) + 34.0).clamp(110.0, 200.0);
+                ui.button(rect(a.cx() - bw * 0.5, a.cy() + 26.0, bw, 32.0), None, label, Kind::Normal, Act::Sort(alt));
+                return;
+            }
+            return ui.empty(a, g::SEARCH, tr("Nothing found"), &sub);
         }
         if !st.cfg.feeds.clipboard {
             ui.empty(rect(a.x, a.y, a.w, a.h - 40.0), g::STASH, tr("What you copy is not remembered"), tr("You decide that in the settings, under Privacy"));
@@ -80,6 +103,10 @@ pub fn draw(ui: &mut Ui) {
     }
     let side = a.cut_right(a.w * 0.42);
     a.cut_right(14.0);
+    if show_bar {
+        filter_bar(ui, a.cut_top(26.0), &query, &sources);
+        a.cut_top(8.0);
+    }
     if grid(st) {
         ui.out.body = Some((a, st.clips.len().div_ceil(COLS) as f32 * CELL));
     } else {
@@ -87,7 +114,74 @@ pub fn draw(ui: &mut Ui) {
         ui.out.body = Some((a, st.clips.len() as f32 * ROW + if pins > 0 { HEAD * if pins < st.clips.len() { 2.0 } else { 1.0 } } else { 0.0 }));
     }
     if let Some(i) = st.clips.get(st.selected).and_then(|id| st.stash.get(*id)) {
-        closer(ui, i, side);
+        closer(ui, i, side, &query);
+    }
+}
+
+fn filter_bar(ui: &mut Ui, bar: Rect, query: &Query, sources: &[String]) {
+    let c = ui.c;
+    let mut r = bar;
+    let hint = tr("Filter by @app and text");
+    if query.has_source() {
+        for src in &query.sources {
+            if r.w < 36.0 {
+                break;
+            }
+            let label = Query::format_source(src);
+            let w = (ui.p.measure(&label, 11.5, 600) + 45.0).min(r.w);
+            let pill = r.cut_left(w);
+            let rad = pill.h * 0.5;
+            ui.p.fill(pill, rad, c.accent.alpha(0.22));
+            ui.p.stroke(pill, rad, 0.9, c.accent.alpha(0.45));
+            let mut inner = pill.inset(8.0, 0.0);
+            ui.p.icon(g::APPS, inner.cut_left(13.0), 11.0, c.accent);
+            inner.cut_left(4.0);
+            ui.p.icon(g::CLOSE, inner.cut_right(14.), 9., c.accent);
+            ui.text(&label, inner, 11.5, 600, c.text);
+            ui.spot(pill, &label, rad, Act::ClipSource(label.clone())).tip = Some(hint.into());
+            r.cut_left(6.0);
+        }
+        if !query.terms.is_empty() && r.w >= 48.0 {
+            let kw = query.terms.join(" ");
+            let w = (ui.p.measure(&kw, 11.5, 400) + 28.0).min(r.w);
+            let pill = r.cut_left(w);
+            recessed_well(ui, pill, pill.h * 0.5);
+            let mut inner = pill.inset(8.0, 0.0);
+            ui.p.icon(g::TEXT, inner.cut_left(13.0), 11.0, c.dim);
+            inner.cut_left(4.0);
+            ui.text(&kw, inner, 11.5, 400, c.dim);
+        }
+    } else {
+        ui.p.icon(g::APPS, r.cut_left(16.0), 12.0, if query.pending_source { c.accent } else { c.faint });
+        r.cut_left(6.0);
+        let chips = preview::source_chips(sources, 4);
+        if chips.is_empty() {
+            ui.text(hint, r, 11.5, 400, c.faint);
+            ui.spot(bar, hint, 12., Act::Field(Field::Clips));
+        } else {
+            for (idx, chip) in chips.iter().enumerate() {
+                let need = ui.p.measure(chip, 11.5, 500) + 16.0;
+                if idx > 0 && need > r.w {
+                    break;
+                }
+                let pill = r.cut_left(need.min(r.w));
+                let rad = pill.h * 0.5;
+                ui.spot(pill, chip, rad, Act::ClipSource(chip.clone())).tip = Some(hint.into());
+                if query.pending_source {
+                    ui.p.fill(pill, rad, c.accent.alpha(0.16));
+                    ui.p.stroke(pill, rad, 0.85, c.accent.alpha(0.36));
+                    ui.center(chip, pill.inset(6.0, 0.0), 11.5, 500, c.text);
+                } else {
+                    ui.p.fill(pill, rad, c.well);
+                    ui.p.stroke(pill, rad, 0.8, c.line);
+                    ui.center(chip, pill.inset(6.0, 0.0), 11.5, 500, c.dim);
+                }
+                r.cut_left(6.0);
+                if r.w < 32.0 {
+                    break;
+                }
+            }
+        }
     }
 }
 
@@ -107,12 +201,13 @@ fn pins(st: &State) -> usize {
 
 pub fn body(ui: &mut Ui) {
     let (st, c) = (ui.st, ui.c);
+    let query = Query::parse(st.draft(Field::Clips));
     let mut a = ui.p.area();
     if grid(st) {
         for (n, row) in st.clips.chunks(COLS).enumerate() {
             for (k, (id, r)) in row.iter().zip(a.cut_top(CELL).columns(COLS, 10.0)).enumerate() {
                 if let Some(i) = st.stash.get(*id) {
-                    cell(ui, i, r, n * COLS + k);
+                    cell(ui, i, r, n * COLS + k, &query);
                 }
             }
         }
@@ -125,7 +220,7 @@ pub fn body(ui: &mut Ui) {
         }
         let r = a.cut_top(ROW);
         if let Some(i) = st.stash.get(*id) {
-            row(ui, i, r, n);
+            row(ui, i, r, n, &query);
         }
     }
 }
@@ -142,7 +237,7 @@ fn choice(ui: &mut Ui, i: &StashItem, q: Rect, radius: f32, n: usize) {
     s.alt = Act::Open(What::Menu(Menu::Stash(i.id)));
     s.take = Some(i.id);
 }
-fn row(ui: &mut Ui, i: &StashItem, r: Rect, n: usize) {
+fn row(ui: &mut Ui, i: &StashItem, r: Rect, n: usize, query: &Query) {
     let (st, c) = (ui.st, ui.c);
     let q = r.inset(2.0, 1.5);
     choice(ui, i, q, 14.0, n);
@@ -156,11 +251,12 @@ fn row(ui: &mut Ui, i: &StashItem, r: Rect, n: usize) {
     if i.pinned {
         ui.p.icon(g::PIN, r.cut_right(18.0), 12.0, c.accent);
     }
-    ui.text(&title(i), rect(r.x, r.y + 8.0, r.w, 20.0), 13.0, if matches!(i.kind, StashKind::Text(_)) { 400 } else { 600 }, c.text);
-    let sub = [ago(st, i.at), about(i)].into_iter().filter(|s| !s.is_empty()).collect::<Vec<_>>().join(" · ");
+    let shown = preview::item_title(i, &query.terms);
+    ui.text(&shown, rect(r.x, r.y + 8.0, r.w, 20.0), 13.0, if matches!(i.kind, StashKind::Text(_)) { 400 } else { 600 }, c.text);
+    let sub = preview::row_subtitle(ago(st, i.at), about(i), i, &shown);
     ui.text(&sub, rect(r.x, r.y + 28.0, r.w, 17.0), 11.5, 400, c.dim);
 }
-fn cell(ui: &mut Ui, i: &StashItem, r: Rect, n: usize) {
+fn cell(ui: &mut Ui, i: &StashItem, r: Rect, n: usize, query: &Query) {
     let (st, c) = (ui.st, ui.c);
     let q = rect(r.x + 2.0, r.y + 2.0, r.w - 4.0, r.h - 6.0);
     choice(ui, i, q, 15.0, n);
@@ -170,6 +266,16 @@ fn cell(ui: &mut Ui, i: &StashItem, r: Rect, n: usize) {
     let mut a = q.inset(5.0, 5.0);
     let line = a.cut_bottom(20.0);
     tile(ui, i, a, 11.0);
+    if let Some(app) = i.source_app() {
+        let max_w = (a.w - if i.pinned { 36.0 } else { 10.0 }).min(116.0);
+        if max_w >= 34.0 {
+            let bw = (ui.p.measure(app, 10.5, 600) + 12.0).min(max_w);
+            let badge = rect(a.x + 5.0, a.y + 5.0, bw, 18.0);
+            ui.p.fill(badge, 9.0, smooth_core::color::Color::BLACK.alpha(0.58));
+            ui.p.stroke(badge, 9.0, 0.75, smooth_core::color::Color::WHITE.alpha(0.18));
+            ui.text(app, badge.inset(6.0, 0.0), 10.5, 600, smooth_core::color::Color::WHITE.alpha(0.92));
+        }
+    }
     if i.pinned {
         let b = rect(a.right() - 25.0, a.y + 5.0, 20.0, 20.0);
         ui.p.fill(b, 10.0, c.accent);
@@ -179,7 +285,7 @@ fn cell(ui: &mut Ui, i: &StashItem, r: Rect, n: usize) {
     let w = ui.p.measure(&when, 11.0, 400) + 3.0;
     let mut line = line.inset(4.0, 0.0);
     ui.right(&when, line.cut_right(w), 11.0, 400, c.faint);
-    ui.text(&title(i), line, 11.5, 400, c.dim);
+    ui.text(&preview::item_title(i, &query.terms), line, 11.5, 400, c.dim);
 }
 
 fn base(path: &str) -> &str {
@@ -200,17 +306,18 @@ pub fn title(i: &StashItem) -> String {
                 first.to_string()
             }
         }
-        StashKind::Image(_) if i.shot() => {
+        StashKind::Image(_) => {
             let excerpt = i.ocr_line();
             if !excerpt.is_empty() {
                 excerpt
             } else if let Some(src) = &i.source {
                 src.clone()
-            } else {
+            } else if i.shot() {
                 tr("Screenshot").into()
+            } else {
+                tr("Picture").into()
             }
         }
-        StashKind::Image(_) => tr("Picture").into(),
         StashKind::Code { code, .. } => super::bar::spaced(code),
     }
 }
@@ -260,7 +367,7 @@ pub fn tile(ui: &Ui, i: &StashItem, r: Rect, radius: f32) {
 }
 
 /// A closer look at what is selected, and all that can be done with it.
-fn closer(ui: &mut Ui, i: &StashItem, a: Rect) {
+fn closer(ui: &mut Ui, i: &StashItem, a: Rect, query: &Query) {
     let (st, c) = (ui.st, ui.c);
     platter(ui, a, R_PLATTER);
     let mut a = a.inset(12.0, 12.0);
@@ -296,12 +403,12 @@ fn closer(ui: &mut Ui, i: &StashItem, a: Rect) {
     facts.retain(|f| !f.is_empty());
     ui.center(&facts.join(" · "), a.cut_bottom(18.0), 11.5, 400, c.dim);
     if !matches!(i.kind, StashKind::Text(_)) {
-        ui.center(&title(i), a.cut_bottom(22.0), 14.0, 600, c.text);
+        ui.center(&preview::item_title(i, &query.terms), a.cut_bottom(22.0), 14.0, 600, c.text);
     }
     a.cut_bottom(8.0);
 
     if let Some(p) = i.face() {
-        let ocr_excerpt = i.ocr_line();
+        let ocr_excerpt = i.ocr_excerpt(&query.terms);
         if !ocr_excerpt.is_empty() && a.h > 130.0 {
             let bar = a.cut_bottom(30.0);
             a.cut_bottom(8.0);
@@ -394,9 +501,12 @@ pub fn shot(ui: &mut Ui) {
     let mut a = ui.p.area().inset(SHOT_PAD, SHOT_PAD);
     let foot_box = a.cut_bottom(SHOT_FOOT);
     let mut foot = foot_box.inset(6.0, 0.0);
+    platter(ui, foot_box, 14.0);
+    if let Some(page) = st.deck.counter() {
+        ui.text(&page, foot.cut_left(32.), 11., 600, c.dim);
+    }
     a.cut_bottom(8.0);
     recessed_well(ui, a, 18.0);
-    platter(ui, foot_box, 14.0);
     if let Some((_, b)) = &st.native {
         if let Some((w, h)) = preview::fit_size((b.w, b.h), (a.w, a.h)) {
             ui.p.image(b, a.center(w, h), 6., 1.);
@@ -407,15 +517,14 @@ pub fn shot(ui: &mut Ui) {
         foot.cut_left(6.0);
         // Never swap Dismiss for Delete or desktop pin for history pin under
         // the pointer when the optional PNG archive finishes.
+        let spot = ui.spot(a, tr("Drag it anywhere"), 18., Act::None);
+        spot.take = Some(0);
+        spot.glow = None;
         if let Some(i) = shot_item(st) {
-            let spot = ui.spot(a, tr("Drag it anywhere"), 18., Act::None);
             spot.take = Some(i.id);
             spot.alt = Act::Open(What::Menu(Menu::Stash(i.id)));
-            spot.glow = None;
-            ui.text(tr("Drag it anywhere"), foot, 13., 600, c.text);
-        } else {
-            ui.text(tr("Copied"), foot, 13., 600, c.text);
         }
+        ui.text(tr("Drag it anywhere"), foot, 13., 600, c.text);
         return;
     }
     let Some(i) = shot_item(st) else { return };

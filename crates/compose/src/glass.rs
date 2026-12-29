@@ -130,6 +130,9 @@ pub struct Glass {
     values: RefCell<[Animated; 5]>,
     visible: Cell<bool>,
     pressed: Cell<bool>,
+    /// Exact `(scale, offset_y)` snapped by a synchronous `press(true, None)` so an immediate
+    /// `press(false, Some(_))` in the same frame seeds the release spring cleanly.
+    press_from: Cell<Option<(f32, f32)>>,
     fade_until: Cell<Option<Instant>>,
     /// The current target is a smaller outline than the previous one (the island closing into
     /// its pill), so its optical bitmap would not fit the still larger live glass.
@@ -139,6 +142,19 @@ pub struct Glass {
 }
 
 const NAMES: [&HSTRING; 5] = [h!("px"), h!("py"), h!("w"), h!("h"), h!("r")];
+const PRESS_SCALE: f32 = 0.96;
+const PRESS_DROP: f32 = 1.0;
+
+fn can_reverse_pop_in(fade_until: Option<Instant>, now: Instant) -> bool {
+    fade_until.is_some_and(|t| now < t)
+}
+
+fn press_release_from(from: Option<(f32, f32)>, on: Option<Spring>) -> (Option<f32>, Option<f32>) {
+    match from {
+        Some((s, y)) if on.is_some() => (Some(s), Some(y)),
+        _ => (None, None),
+    }
+}
 
 impl Glass {
     pub fn new(gfx: &Rc<Gfx>, overlay: (f32, f32)) -> Result<Glass> {
@@ -231,6 +247,7 @@ impl Glass {
             values: RefCell::new([Animated::new(0.0); 5]),
             visible: Cell::new(false),
             pressed: Cell::new(false),
+            press_from: Cell::new(None),
             fade_until: Cell::new(None),
             shrinking: Cell::new(false),
             frost: RefCell::new(None),
@@ -628,14 +645,24 @@ impl Glass {
         if self.leaving() {
             self.clear_refraction();
         }
+        let was_pressed = self.pressed.replace(false);
+        self.press_from.set(None);
         self.visible.set(true);
         self.fade_until.set(None);
         self.root.SetIsVisible(true)?;
+        if was_pressed {
+            go(&self.root, h!("Offset.Y"), None, 0.0, None, Duration::ZERO)?;
+        }
         fade(&self.root, None, 1.0, Duration::ZERO, Duration::ZERO)?;
         scale(&self.root, None, 1.0, None, Duration::ZERO)
     }
     pub fn hide(&self) -> Result<()> {
+        let was_pressed = self.pressed.replace(false);
+        self.press_from.set(None);
         self.reflect(None, false, None)?;
+        if was_pressed {
+            go(&self.root, h!("Offset.Y"), None, 0.0, None, Duration::ZERO)?;
+        }
         self.clear_refraction();
         self.visible.set(false);
         self.fade_until.set(None);
@@ -643,15 +670,30 @@ impl Glass {
     }
     /// Give way a little under the finger.
     pub fn press(&self, down: bool, on: Option<Spring>) -> Result<()> {
-        if down {
-            self.magnet((0, 0), on)?;
-        }
         if self.pressed.replace(down) == down {
+            if down {
+                self.magnet((0, 0), on)?;
+            }
             return Ok(());
         }
+        let k = self.material.get().map_or(1., |m| m.0);
         let r = self.target().rect;
         self.root.SetCenterPoint(Vector3 { X: r.cx(), Y: r.cy(), Z: 0.0 })?;
-        scale(&self.root, None, if down { 0.955 } else { 1.0 }, on, Duration::ZERO)
+        if down {
+            let was = self.pull.replace((0, 0));
+            if was.0 != 0 {
+                go(&self.root, h!("Offset.X"), None, 0.0, on, Duration::ZERO)?;
+            }
+            let drop = PRESS_DROP * k;
+            self.press_from.set(on.is_none().then_some((PRESS_SCALE, drop)));
+            go(&self.root, h!("Offset.Y"), None, drop, on, Duration::ZERO)?;
+            scale(&self.root, None, PRESS_SCALE, on, Duration::ZERO)
+        } else {
+            let (scale_from, y_from) = press_release_from(self.press_from.take(), on);
+            let target_y = self.pull.get().1 as f32 * 0.36 * k;
+            go(&self.root, h!("Offset.Y"), y_from, target_y, on, Duration::ZERO)?;
+            scale(&self.root, scale_from, 1.0, on, Duration::ZERO)
+        }
     }
     /// The point that stays while the glass grows, for expressions about it.
     pub(crate) fn rest(&self, v: &Visual) -> Result<()> {
@@ -662,12 +704,25 @@ impl Glass {
     pub fn anchor(&self) -> (f32, f32) {
         self.anchor.get()
     }
-    /// Fade and scale in from the point nearest its owner.
+    /// Fade and scale in from the point nearest its owner, or reverse an in-flight `pop_out`.
     pub fn pop_in(&self, from: (f32, f32), time: Duration) -> Result<()> {
-        self.show()?;
         if time.is_zero() {
-            return Ok(());
+            return self.show();
         }
+        if can_reverse_pop_in(self.fade_until.get(), Instant::now()) {
+            self.clear_refraction();
+            let was_pressed = self.pressed.replace(false);
+            self.press_from.set(None);
+            self.visible.set(true);
+            self.fade_until.set(None);
+            self.root.SetIsVisible(true)?;
+            if was_pressed {
+                go(&self.root, h!("Offset.Y"), None, 0.0, None, Duration::ZERO)?;
+            }
+            fade(&self.root, None, 1.0, time, Duration::ZERO)?;
+            return zoom(&self.root, None, 1.0, time);
+        }
+        self.show()?;
         self.root.SetCenterPoint(Vector3 { X: from.0, Y: from.1, Z: 0.0 })?;
         fade(&self.root, Some(0.0), 1.0, time, Duration::ZERO)?;
         zoom(&self.root, Some(0.93), 1.0, time)
@@ -675,6 +730,10 @@ impl Glass {
     pub fn pop_out(&self, time: Duration) -> Result<()> {
         if time.is_zero() || !self.visible() {
             return self.hide();
+        }
+        if self.pressed.replace(false) {
+            self.press_from.set(None);
+            go(&self.root, h!("Offset.Y"), None, 0.0, None, Duration::ZERO)?;
         }
         self.visible.set(false);
         // The composition layer can fade on its own. Revoke the capture immediately.
@@ -816,5 +875,23 @@ mod tests {
         assert!(is_shrinking(shape(179.0, 38.5), shape(178.0, 38.0)));
         assert!(!is_shrinking(shape(178.0, 38.0), shape(178.0, 38.0)));
         assert!(!is_shrinking(shape(178.0, 38.0), shape(420.0, 428.0)));
+    }
+
+    #[test]
+    fn pop_in_reverses_only_while_fade_out_is_still_in_flight() {
+        let t0 = Instant::now();
+        let t1 = t0 + Duration::from_millis(40);
+        assert!(can_reverse_pop_in(Some(t1 + Duration::from_millis(80)), t1));
+        assert!(!can_reverse_pop_in(Some(t1), t1));
+        assert!(!can_reverse_pop_in(Some(t0), t1));
+        assert!(!can_reverse_pop_in(None, t1));
+    }
+
+    #[test]
+    fn sync_press_seeds_immediate_release_spring_unless_reduced_motion() {
+        let spring = Some(Spring::new(28.0, 0.64));
+        assert_eq!(press_release_from(Some((PRESS_SCALE, 1.5)), spring), (Some(PRESS_SCALE), Some(1.5)));
+        assert_eq!(press_release_from(Some((PRESS_SCALE, 1.5)), None), (None, None));
+        assert_eq!(press_release_from(None, spring), (None, None));
     }
 }

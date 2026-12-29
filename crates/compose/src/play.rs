@@ -29,6 +29,16 @@ pub struct Carrier {
     gone: Cell<Option<Instant>>,
 }
 
+/// Pure transition plan for `Carrier::enter`: only reset to `from` and honour `after` once
+/// the carrier is completely out of sight; mid-exit reversals turn around from live state.
+fn enter_plan(gone: Option<Instant>, now: Instant, from: Away, after: Duration) -> (Option<Away>, Duration) {
+    if gone.is_some_and(|t| now >= t) {
+        (Some(from), after)
+    } else {
+        (None, Duration::ZERO)
+    }
+}
+
 impl Carrier {
     pub fn new(gfx: &Gfx, glass: &Glass) -> Result<Carrier> {
         let visual = gfx.compositor.CreateContainerVisual()?;
@@ -43,13 +53,11 @@ impl Carrier {
     }
     /// Come from there to where it belongs. If it has not quite left yet, it just turns around.
     pub fn enter(&self, from: Away, on: Option<Spring>, after: Duration, time: Duration) -> Result<()> {
-        let hidden = self.gone.take().is_some_and(|t| Instant::now() >= t);
-        let start = |v| hidden.then_some(v);
-        let after = if hidden { after } else { Duration::ZERO };
-        go(&self.visual, h!("Offset.X"), start(from.x), 0.0, on, after)?;
-        go(&self.visual, h!("Offset.Y"), start(from.y), 0.0, on, after)?;
-        scale(&self.visual, start(from.scale), 1.0, on, after)?;
-        fade(&self.visual, start(0.0), 1.0, time, after)
+        let (start, after) = enter_plan(self.gone.take(), Instant::now(), from, after);
+        go(&self.visual, h!("Offset.X"), start.map(|a| a.x), 0.0, on, after)?;
+        go(&self.visual, h!("Offset.Y"), start.map(|a| a.y), 0.0, on, after)?;
+        scale(&self.visual, start.map(|a| a.scale), 1.0, on, after)?;
+        fade(&self.visual, start.map(|_| 0.0), 1.0, time, after)
     }
     /// Go there and disappear.
     pub fn leave(&self, to: Away, on: Option<Spring>, after: Duration, time: Duration) -> Result<()> {
@@ -232,10 +240,11 @@ pub fn join(gfx: &Rc<Gfx>, left: Rect, right: Rect, arriving: bool, time: Durati
     v.SetCenterPoint(mid)?;
     v.SetOffset(Vector3 { X: (left.right() + right.x) * 0.5 - mid.X, Y: (left.cy() + right.cy()) * 0.5 - mid.Y, Z: 0. })?;
     let peak = if arriving { 0.32 } else { 0.56 };
+    let soft = crate::glass::ease(&gfx.compositor)?;
     let a = gfx.compositor.CreateScalarKeyFrameAnimation()?;
     a.InsertKeyFrame(0., if arriving { 0.72 } else { 0.08 })?;
-    a.InsertKeyFrame(peak, 1.)?;
-    a.InsertKeyFrame(1., 0.04)?;
+    a.InsertKeyFrameWithEasingFunction(peak, 1., &soft)?;
+    a.InsertKeyFrameWithEasingFunction(1., 0.04, &soft)?;
     a.SetDuration(span(time))?;
     v.StartAnimation(h!("Scale.Y"), &a)?;
     shine(&layer.visual, &[(0., 0.), (peak, 0.92), (0.76, 0.64), (1., 0.)], time)?;
@@ -258,4 +267,16 @@ fn liquid_neck_is_symmetric_premultiplied_and_feathered() {
             }
         }
     }
+}
+
+#[test]
+fn carrier_reverses_mid_exit_without_resetting_to_away() {
+    let t0 = Instant::now();
+    let t1 = t0 + Duration::from_millis(20);
+    let from = Away { x: 12.0, y: -76.0, scale: 0.72 };
+    let delay = Duration::from_millis(45);
+    assert_eq!(enter_plan(Some(t1 + Duration::from_millis(80)), t1, from, delay), (None, Duration::ZERO));
+    assert_eq!(enter_plan(None, t1, from, delay), (None, Duration::ZERO));
+    assert_eq!(enter_plan(Some(t1), t1, from, delay), (Some(from), delay));
+    assert_eq!(enter_plan(Some(t0), t1, from, delay), (Some(from), delay));
 }

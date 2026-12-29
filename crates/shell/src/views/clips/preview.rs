@@ -1,6 +1,7 @@
 //! Lightweight previews for clipboard text.
 
 use super::{BIG, SHOT_FOOT, SHOT_PAD, SHOT_W};
+use smooth_core::stash::{Query, Sort, Stash, StashItem, StashKind};
 
 pub(super) fn short_text(text: &str) -> bool {
     let text = text.trim();
@@ -54,6 +55,51 @@ pub(super) fn select_image<T>(path: &str, mut load: impl FnMut(&str) -> Option<T
         w > 0 && h > 0
     };
     load(&format!("{BIG}{path}")).filter(&valid).or_else(|| load(&format!("preview:{path}")).filter(&valid))
+}
+
+pub(super) fn item_title(item: &StashItem, terms: &[String]) -> String {
+    if matches!(item.kind, StashKind::Image(_)) && !terms.is_empty() {
+        let excerpt = item.ocr_excerpt(terms);
+        if !excerpt.is_empty() {
+            return excerpt;
+        }
+    }
+    super::title(item)
+}
+
+pub(super) fn source_chips(sources: &[String], max: usize) -> Vec<String> {
+    sources.iter().take(max).map(|s| Query::format_source(s)).filter(|s| !s.is_empty()).collect()
+}
+
+pub(super) fn filter_bar_visible(query: &Query, sources: &[String], sort: Sort) -> bool {
+    query.has_source() || query.pending_source || (!sources.is_empty() && matches!(sort, Sort::All | Sort::Shots | Sort::Pictures))
+}
+
+pub(super) fn empty_hint(raw_query: &str, query: &Query, sources: &[String]) -> String {
+    if (query.has_source() || query.pending_source) && !sources.is_empty() {
+        let chips = source_chips(sources, 3);
+        if !chips.is_empty() {
+            return chips.join(" · ");
+        }
+    }
+    raw_query.trim().to_string()
+}
+
+pub(super) fn fallback_sort(stash: &Stash, query: &str, current: Sort) -> Option<Sort> {
+    if current == Sort::All || query.trim().is_empty() {
+        return None;
+    }
+    let parsed = Query::parse(query);
+    if parsed.has_source() {
+        [Sort::Shots, Sort::Pictures, Sort::All].into_iter().find(|&s| s != current && !stash.find(query, s).is_empty())
+    } else {
+        (!stash.find(query, Sort::All).is_empty()).then_some(Sort::All)
+    }
+}
+
+pub(super) fn row_subtitle(when: String, about: String, item: &StashItem, shown_title: &str) -> String {
+    let app = item.source_app().filter(|a| *a != shown_title).unwrap_or_default().to_string();
+    [when, app, about].into_iter().filter(|s| !s.is_empty()).collect::<Vec<_>>().join(" · ")
 }
 
 #[cfg(test)]
@@ -236,5 +282,84 @@ mod tests {
         images.insert(0, ("big:fake.png".to_owned(), (720, 480)));
         assert_eq!(select(&images, "fake.png", &mut calls), Some((720, 480)));
         assert_eq!(calls, ["big:fake.png"]);
+    }
+
+    #[test]
+    fn source_filter_helpers_format_chips_visibility_and_empty_hints() {
+        use super::{empty_hint, filter_bar_visible, source_chips};
+        use smooth_core::stash::{Query, Sort};
+
+        let sources = vec!["Chrome".into(), "Visual Studio Code".into(), "Terminal".into(), "Edge".into(), "Notes".into()];
+        assert_eq!(source_chips(&sources, 3), vec!["@Chrome", "@\"Visual Studio Code\"", "@Terminal"]);
+
+        let empty_q = Query::default();
+        assert!(filter_bar_visible(&empty_q, &sources, Sort::All));
+        assert!(filter_bar_visible(&empty_q, &sources, Sort::Shots));
+        assert!(filter_bar_visible(&empty_q, &sources, Sort::Pictures));
+        assert!(!filter_bar_visible(&empty_q, &sources, Sort::Texts));
+        assert!(!filter_bar_visible(&empty_q, &[], Sort::Shots));
+
+        let active_q = Query::parse("@Firefox 502");
+        assert!(filter_bar_visible(&active_q, &[], Sort::Texts));
+        assert_eq!(empty_hint("@Firefox 502", &active_q, &sources), "@Chrome · @\"Visual Studio Code\" · @Terminal");
+        assert_eq!(empty_hint("plain query", &Query::parse("plain query"), &sources), "plain query");
+
+        let pending_q = Query::parse("@");
+        assert!(filter_bar_visible(&pending_q, &[], Sort::Texts));
+    }
+
+    #[test]
+    fn fallback_sort_suggests_matching_tab_for_source_and_plain_queries() {
+        use super::fallback_sort;
+        use smooth_core::stash::{Picture, Sort, Stash, StashKind};
+
+        let mut stash = Stash::default();
+        let shot = Picture { w: 800, h: 600, bytes: 1200, shot: true };
+        let pic = Picture { shot: false, ..shot };
+        stash.push(StashKind::Image("shot.png".into()), 10, Some(shot));
+        let id_shot = stash.items[0].id;
+        stash.set_source(id_shot, "Chrome · Billing".into());
+        stash.set_ocr("shot.png", "Error 502".into());
+
+        stash.push(StashKind::Image("pic.png".into()), 20, Some(pic));
+        let id_pic = stash.items[0].id;
+        stash.set_source(id_pic, "Visual Studio Code · diagram".into());
+        stash.set_ocr("pic.png", "Architecture".into());
+
+        stash.push(StashKind::Text("release checklist".into()), 30, None);
+
+        assert_eq!(fallback_sort(&stash, "@Chrome 502", Sort::Texts), Some(Sort::Shots));
+        assert_eq!(fallback_sort(&stash, "@\"Visual Studio Code\" Architecture", Sort::Shots), Some(Sort::Pictures));
+        assert_eq!(fallback_sort(&stash, "release", Sort::Shots), Some(Sort::All));
+        assert_eq!(fallback_sort(&stash, "@Chrome 502", Sort::All), None);
+        assert_eq!(fallback_sort(&stash, "@Unknown 502", Sort::Texts), None);
+    }
+
+    #[test]
+    fn item_title_and_row_subtitle_surface_ocr_matches_and_source_app() {
+        use super::{item_title, row_subtitle};
+        use smooth_core::stash::{Picture, StashItem, StashKind};
+
+        let mut item = StashItem {
+            id: 1,
+            at: 0,
+            pinned: false,
+            kind: StashKind::Image("shot.png".into()),
+            picture: Some(Picture { w: 1280, h: 720, bytes: 4000, shot: true }),
+            ocr: Some(format!("{} Error 502 Bad Gateway", "leading words ".repeat(20))),
+            source: Some("Chrome · Billing".into()),
+        };
+
+        let shown = item_title(&item, &["502".into()]);
+        assert!(shown.starts_with('…'));
+        assert!(shown.contains("Error 502 Bad Gateway"));
+        assert_eq!(row_subtitle("2m".into(), "1280 × 720".into(), &item, &shown), "2m · Chrome · 1280 × 720");
+
+        // When no OCR exists and title already equals source app, avoid repeating it in subtitle.
+        item.ocr = None;
+        item.source = Some("SnippingTool".into());
+        let plain = item_title(&item, &[]);
+        assert_eq!(plain, "SnippingTool");
+        assert_eq!(row_subtitle("2m".into(), "1280 × 720".into(), &item, &plain), "2m · 1280 × 720");
     }
 }

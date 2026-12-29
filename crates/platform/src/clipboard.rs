@@ -223,7 +223,7 @@ fn dib(b: &[u8]) -> Option<Pixels> {
 }
 
 /// The picture on white paper, from the bottom row up.
-fn as_dib(p: &Pixels) -> Vec<u8> {
+pub fn as_dib(p: &Pixels) -> Vec<u8> {
     let h = BITMAPINFOHEADER { biSize: 40, biWidth: p.w as i32, biHeight: p.h as i32, biPlanes: 1, biBitCount: 32, ..Default::default() };
     let mut b = Vec::with_capacity(40 + p.bgra.len());
     b.extend_from_slice(unsafe { std::slice::from_raw_parts(&h as *const _ as *const u8, 40) });

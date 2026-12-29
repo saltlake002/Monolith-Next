@@ -3,6 +3,9 @@ mod desktop;
 mod edit;
 mod ink;
 mod pin;
+mod repin;
+mod scroll;
+mod stitch;
 use desktop::Layout;
 use edit::{Action, Mark, TextDraft};
 use ink::Tool;
@@ -173,6 +176,7 @@ static SNAP_GEN: AtomicU64 = AtomicU64::new(1);
 #[derive(Default)]
 pub struct Capture {
     editor: Option<Editor>,
+    scroll: Option<scroll::Session>,
     pins: Vec<Pin>,
 }
 // Fit the window to the monitor, never the backing image. The decoder
@@ -183,7 +187,7 @@ fn load_pin(path: &str) -> windows::core::Result<CommittedImage> {
 
 impl Capture {
     pub fn editing(&self) -> bool {
-        self.editor.is_some()
+        self.editor.is_some() || self.scroll.is_some()
     }
     pub fn set_pins_visible(&self, on: bool) {
         for p in &self.pins {
@@ -217,6 +221,9 @@ impl Capture {
         next
     }
     pub fn cancel(&mut self, restore: bool) {
+        if let Some(scroll) = self.scroll.take() {
+            scroll.close(restore);
+        }
         let Some(editor) = self.editor.take() else { return };
         window::release(editor.window.0);
         if restore && wins::foreground() == editor.window.0 && wins::exists(editor.before) {
@@ -506,7 +513,20 @@ impl App {
         if e == Input::Lost && window::owns_mouse(h) {
             return;
         }
+        if let Some(session) = self.capture.scroll.as_ref() {
+            if session.window.0 == h {
+                self.scroll_input(e);
+            }
+            return;
+        }
         if self.capture.editor.as_ref().is_none_or(|ed| ed.window.0 != h) {
+            if self.capture.editor.is_none() && !self.game && self.visible && !self.run.hands_off {
+                match e {
+                    Input::Down(_) if win::held(VK_CONTROL) => return self.edit_pin(h),
+                    Input::Middle(_) if win::held(VK_SHIFT) => return self.save_pin(h),
+                    _ => {}
+                }
+            }
             match self.capture.pin_event(h, e) {
                 PinEffect::None => {}
                 PinEffect::Hud => self.later(crate::app::Tick::PinHud, 780),
@@ -518,7 +538,7 @@ impl App {
             }
             return;
         }
-        if e == Input::Key(VK_TAB.0, false) && self.capture.editor.as_ref().is_some_and(|ed| ed.typing.is_none()) {
+        if e == Input::Key(VK_TAB.0, false) && self.capture.editor.as_ref().is_some_and(|ed| ed.typing.is_none() && ed.snap_gen != 0) {
             self.extend_capture();
             return;
         }
@@ -528,7 +548,7 @@ impl App {
             Action::None => return,
             Action::Pick(_) | Action::Undo | Action::Redo | Action::All => unreachable!(),
             Action::Close(restore) => return self.cancel_capture(restore),
-            Action::Copy | Action::Pin | Action::Ocr => {}
+            Action::Copy | Action::Pin | Action::Ocr | Action::Scroll => {}
         }
         if ed.drag.is_some() || !ed.selection.valid() {
             return;
@@ -537,6 +557,9 @@ impl App {
             return self.cancel_capture(false);
         }
         let source = (self.st.cfg.feeds.clipboard && self.st.cfg.feeds.screenshot_index).then(|| ed.source_label()).flatten();
+        if action == Action::Scroll {
+            return self.begin_scroll(source);
+        }
         let Some(image) = ed.finish().map(Arc::new) else { return };
         let at = (ed.layout.bounds.x + ed.selection.x, ed.layout.bounds.y + ed.selection.y);
         match action {

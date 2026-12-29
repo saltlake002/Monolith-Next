@@ -215,6 +215,8 @@ fn rows(l: &mut List, p: Page) {
             l.toggle(tr("Music"), "", cfg.home.media, |c| c.home.media ^= true);
             l.button(tr("Screenshot"), &capture_status(st.capture_key), tr("Open"), Act::Capture);
             l.note(tr("Before selecting, press Tab to include other screens. Press Ctrl + X or F3 to pin, or Enter to copy."));
+            l.note(tr("For scrolling captures, press L, scroll down half a page and press Space. Enter copies the result."));
+            l.note(tr("On a pin, Ctrl + click edits the original, middle-click copies and Shift + middle-click saves a PNG."));
             l.section(tr("Focus"));
             l.pick(tr("Length"), "", picks!(cfg.home.focus_minutes, home.focus_minutes; "15" => 15, "25" => 25, "45" => 45, "60" => 60, "90" => 90));
         }

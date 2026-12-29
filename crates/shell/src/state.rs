@@ -116,6 +116,7 @@ pub enum Act {
     StashDelete(u64),
     StashClear,
     Sort(Sort),
+    ClipSource(String),
     /// Draw on a picture.
     Edit(String),
     NoteOpen(u32),
@@ -221,6 +222,7 @@ pub enum Pill {
     Idle,
 }
 
+pub type NativePreview = (Arc<crate::capture::CommittedImage>, Rc<Bitmap>);
 pub struct State {
     pub cfg: Config,
     pub look: os::util::SystemLook,
@@ -263,7 +265,8 @@ pub struct State {
     pub code: Option<Code>,
     pub shot: Option<Shot>,
     /// ID zero belongs to this RAM-only preview until the optional archive completes.
-    pub native: Option<(Arc<crate::capture::CommittedImage>, Rc<Bitmap>)>,
+    pub native: Option<NativePreview>,
+    pub deck: crate::clips::Deck,
     pub volume_until: Option<Instant>,
     /// Short ambient peeks when the bar is hidden (track change, AI start/attention/finish).
     pub music_peek_until: Option<Instant>,
@@ -338,6 +341,7 @@ impl State {
             code: None,
             shot: None,
             native: None,
+            deck: Default::default(),
             volume_until: None,
             music_peek_until: None,
             ai_peek_until: None,
@@ -521,6 +525,22 @@ impl State {
     /// T3 Code, if it is installed.
     pub fn t3(&self) -> Option<&os::apps::App> {
         self.apps.iter().find(|a| a.name.starts_with("T3 Code"))
+    }
+    pub fn task_rows(&self) -> Vec<&Agent> {
+        if self.cfg.alerts.agents == Agents::Off {
+            return vec![];
+        }
+        let mut rows: Vec<_> = self.agents.iter().flatten().filter(|a| !a.id.is_empty() && (a.phase.waits() || matches!(a.phase, Phase::Working | Phase::Failed))).collect();
+        rows.sort_by_key(|a| {
+            if a.phase.waits() {
+                0
+            } else if a.phase == Phase::Failed {
+                1
+            } else {
+                2
+            }
+        });
+        rows
     }
     /// The agents that wait for the user, or else those at work, if that is of interest.
     pub fn busy_agents(&self) -> Vec<&Agent> {

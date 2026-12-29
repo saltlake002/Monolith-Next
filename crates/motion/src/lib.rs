@@ -184,11 +184,12 @@ impl Motion {
     /// Coming over the edge of the screen. `near` is 1 at the pointer and falls to 0 far from it:
     /// what is close swings the most, so the bar looks fullest where the pointer is.
     pub fn emerge(&self, near: f32) -> Option<Spring> {
-        self.spring(23.0 + 4.0 * near, 0.78 - 0.24 * near)
+        let near = near.clamp(0.0, 1.0);
+        self.spring(24.0 + 4.0 * near, 0.84 - 0.14 * near)
     }
     /// Going back over it.
     pub fn sink(&self) -> Option<Spring> {
-        self.spring(24.0, 1.0)
+        self.spring(26.0, 1.0)
     }
     /// When the wave that starts at the pointer gets `far` away from it.
     pub fn wave(&self, far: f32) -> Duration {
@@ -196,7 +197,7 @@ impl Motion {
     }
     /// Something small that was let go, or has just appeared.
     pub fn bounce(&self) -> Option<Spring> {
-        self.spring(25.0, 0.42)
+        self.spring(28.0, 0.64)
     }
     /// What hangs on the pointer swings back.
     pub fn swing(&self) -> Option<Spring> {
@@ -216,7 +217,7 @@ impl Motion {
     }
     /// Hover and press feedback drawn by the app itself.
     pub fn feedback(&self) -> Option<Spring> {
-        self.spring(32.0, 1.0)
+        self.spring(36.0, 1.0)
     }
 }
 
@@ -278,5 +279,30 @@ mod tests {
         let m = Motion { style: Style::Calm, ..Default::default() };
         assert_eq!(m.panel().unwrap().overshoot(), 0.0);
         assert_eq!(m.emerge(1.0).unwrap().overshoot(), 0.0);
+    }
+
+    #[test]
+    fn tactile_press_release_and_docking_springs_stay_crisp() {
+        let m = Motion::default();
+        let press = m.feedback().unwrap();
+        let release = m.bounce().unwrap();
+        let dock = m.emerge(1.0).unwrap();
+        let far_dock = m.emerge(0.0).unwrap();
+        let sink = m.sink().unwrap();
+        assert_eq!(press.overshoot(), 0.0);
+        assert!(press.settle(0.0005) < m.retreat().unwrap().settle(0.0005));
+        assert!((0.03..0.12).contains(&release.overshoot()));
+        assert!(release.settle(0.0005) < 0.5);
+        assert_eq!(m.emerge(2.0), m.emerge(1.0));
+        assert_eq!(m.emerge(-1.0), m.emerge(0.0));
+        assert!(dock.overshoot() > far_dock.overshoot() && dock.overshoot() < 0.08);
+        assert_eq!(sink.overshoot(), 0.0);
+
+        let calm = Motion { style: Style::Calm, ..Default::default() };
+        assert_eq!(calm.bounce().unwrap().overshoot(), 0.0);
+        assert_eq!(calm.follow().unwrap().overshoot(), 0.0);
+
+        let reduced = Motion { reduced: true, ..Default::default() };
+        assert!(reduced.feedback().is_none() && reduced.bounce().is_none() && reduced.emerge(1.0).is_none() && reduced.sink().is_none());
     }
 }

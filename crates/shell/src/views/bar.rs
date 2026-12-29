@@ -197,7 +197,9 @@ fn shot_flow(f: &mut Flow, st: &State) {
         }
     });
     f.gap(11.0);
-    let (title, sub) = (tr("Screenshot"), if shot.id == 0 { tr("Copied") } else { tr("Drag it anywhere") });
+    let count = st.deck.counter().map(|page| format!("{}  {page}", tr("Screenshot")));
+    let title = count.as_deref().unwrap_or_else(|| tr("Screenshot"));
+    let sub = if count.is_some() { tr("Scroll to browse") } else { tr("Drag it anywhere") };
     let w = f.sh.measure(title, 13.0, 600, None).0.max(f.sh.measure(sub, 11.5, 400, None).0).ceil() + 2.0;
     f.add(w, |ui, r| {
         ui.text(title, rect(r.x, 6.0, r.w, 18.0), 13.0, 600, c.text);

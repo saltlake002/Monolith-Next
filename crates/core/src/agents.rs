@@ -10,6 +10,7 @@ pub struct Row {
     pub project: String,
     /// The thread that started this one to do a part of its work.
     pub parent: String,
+    pub provider: String,
     /// The last run that has begun, and how it is going.
     pub run: String,
     pub status: String,
@@ -49,6 +50,8 @@ impl Phase {
 
 #[derive(Clone, Debug, PartialEq)]
 pub struct Agent {
+    pub helper: bool,
+    pub provider: String,
     pub id: String,
     pub title: String,
     pub project: String,
@@ -80,11 +83,33 @@ fn phase(r: &Row) -> Phase {
     }
 }
 
-/// The threads the user has started. When a helper of one of them waits, the thread does.
+fn provider_name(id: &str) -> String {
+    match id {
+        "antigravity" => "Gemini".into(),
+        "codex" => "Codex".into(),
+        "claudeAgent" => "Claude".into(),
+        "" => "T3 Code".into(),
+        _ => id.strip_prefix("antigravity_").map_or_else(|| id.to_owned(), |account| format!("Gemini · {account}")),
+    }
+}
+
+/// Modern T3 delegates are directly addressable. Retain the parent roll-up
+/// only for legacy helpers with no provider identity.
 pub fn agents(rows: &[Row]) -> Vec<Agent> {
-    let mut out: Vec<Agent> =
-        rows.iter().filter(|r| r.parent.is_empty()).map(|r| Agent { id: r.id.clone(), title: r.title.trim().into(), project: r.project.clone(), run: r.run.clone(), phase: phase(r) }).collect();
-    for r in rows.iter().filter(|r| !r.parent.is_empty()) {
+    let mut out: Vec<Agent> = rows
+        .iter()
+        .filter(|r| r.parent.is_empty() || !r.provider.is_empty())
+        .map(|r| Agent {
+            helper: !r.parent.is_empty(),
+            provider: provider_name(&r.provider),
+            id: r.id.clone(),
+            title: r.title.trim().into(),
+            project: r.project.clone(),
+            run: r.run.clone(),
+            phase: phase(r),
+        })
+        .collect();
+    for r in rows.iter().filter(|r| !r.parent.is_empty() && r.provider.is_empty()) {
         let asks = phase(r);
         if !asks.waits() {
             continue;
@@ -113,6 +138,8 @@ pub fn news<'a>(was: &[Agent], now: &'a [Agent]) -> Vec<&'a Agent> {
             match a.phase {
                 Phase::Idle | Phase::Working => false,
                 Phase::Question | Phase::Approval => before.is_none_or(|b| b.phase != a.phase),
+                // The parent reports completion. Helpers still surface failures and decisions.
+                Phase::Done if a.helper => false,
                 Phase::Done | Phase::Failed => before.is_some_and(|b| b.run != a.run || b.phase == Phase::Working || b.phase.waits()),
             }
         })
@@ -149,6 +176,20 @@ mod tests {
         }
     }
     #[test]
+    fn named_delegates_keep_their_own_route_and_account() {
+        let rows = [
+            Row { provider: "codex".into(), ..row("root", "running") },
+            Row { provider: "antigravity".into(), parent: "root".into(), ..row("one", "running") },
+            Row { provider: "antigravity_lys".into(), parent: "root".into(), request: "user_input".into(), ..row("two", "running") },
+        ];
+        let list = agents(&rows);
+        assert_eq!(list.len(), 3);
+        assert_eq!(list[0].phase, Phase::Working);
+        assert_eq!(list[1].provider, "Gemini");
+        assert_eq!(list[2].provider, "Gemini · lys");
+        assert_eq!((&*list[2].id, list[2].phase), ("two", Phase::Question));
+    }
+    #[test]
     fn a_helper_speaks_through_its_thread() {
         let asks = Row { parent: "b".into(), request: "command".into(), ..row("c", "running") };
         let v = agents(&[row("a", "running"), Row { parent: "a".into(), ..row("b", "running") }, asks.clone()]);
@@ -169,5 +210,14 @@ mod tests {
         assert_eq!(phases(&v("running", "1"), &asks), [Phase::Question]);
         assert_eq!(phases(&asks, &asks), []);
         assert!(!Phase::Done.wanted(Agents::Needed) && Phase::Done.wanted(Agents::All) && !Phase::Question.wanted(Agents::Off));
+    }
+    #[test]
+    fn delegates_finish_quietly_but_still_report_errors() {
+        let child = |status| agents(&[Row { parent: "root".into(), provider: "antigravity_lys".into(), ..row("helper", status) }]);
+        let busy = child("running");
+        assert_eq!(busy[0].provider, "Gemini · lys");
+        assert_eq!(child("completed")[0].phase, Phase::Done);
+        assert!(news(&busy, &child("completed")).is_empty());
+        assert_eq!(news(&busy, &child("failed")).len(), 1);
     }
 }

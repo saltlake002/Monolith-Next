@@ -61,6 +61,214 @@ pub struct StashItem {
     pub source: Option<String>,
 }
 
+/// Parsed clipboard and screenshot history query supporting `@source` filters
+/// (including quoted names with spaces like `@"Visual Studio Code"`) and text/OCR keywords.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct Query {
+    pub sources: Vec<String>,
+    pub terms: Vec<String>,
+    /// True when the query contains a bare `@` (or empty `@""`) awaiting a source name.
+    pub pending_source: bool,
+}
+
+impl Query {
+    pub fn parse(input: &str) -> Self {
+        let chars: Vec<char> = input.chars().collect();
+        let mut out = Self::default();
+        let mut i = 0;
+        while i < chars.len() {
+            while i < chars.len() && chars[i].is_whitespace() {
+                i += 1;
+            }
+            if i >= chars.len() {
+                break;
+            }
+            if is_at(chars[i]) {
+                i += 1;
+                if i >= chars.len() || chars[i].is_whitespace() {
+                    out.pending_source = true;
+                    continue;
+                }
+                if let Some(close) = closing_quote(chars[i]) {
+                    let open = chars[i];
+                    i += 1;
+                    let start = i;
+                    while i < chars.len() && !is_closing_quote(open, close, chars[i]) {
+                        i += 1;
+                    }
+                    let raw: String = chars[start..i].iter().collect();
+                    if i < chars.len() {
+                        i += 1;
+                    }
+                    let clean = collapse_spaces(&raw);
+                    if clean.is_empty() {
+                        out.pending_source = true;
+                    } else {
+                        out.sources.push(clean);
+                    }
+                } else {
+                    let start = i;
+                    while i < chars.len() && !chars[i].is_whitespace() {
+                        i += 1;
+                    }
+                    let raw: String = chars[start..i].iter().collect();
+                    let clean = collapse_spaces(&raw);
+                    if clean.is_empty() {
+                        out.pending_source = true;
+                    } else {
+                        out.sources.push(clean);
+                    }
+                }
+                continue;
+            }
+            if let Some(close) = closing_quote(chars[i]) {
+                let open = chars[i];
+                if let Some(rel_end) = chars[i + 1..].iter().position(|&c| is_closing_quote(open, close, c)) {
+                    let end = i + 1 + rel_end;
+                    if end + 1 == chars.len() || chars[end + 1].is_whitespace() {
+                        let raw: String = chars[i + 1..end].iter().collect();
+                        let clean = collapse_spaces(&raw);
+                        if !clean.is_empty() {
+                            out.terms.push(clean);
+                            i = end + 1;
+                            continue;
+                        }
+                    }
+                }
+            }
+            let start = i;
+            while i < chars.len() && !chars[i].is_whitespace() {
+                i += 1;
+            }
+            let raw: String = chars[start..i].iter().collect();
+            if !raw.is_empty() {
+                out.terms.push(raw);
+            }
+        }
+        out
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.sources.is_empty() && self.terms.is_empty()
+    }
+
+    pub fn has_source(&self) -> bool {
+        !self.sources.is_empty()
+    }
+
+    /// Clicking an application toggles just that filter. Retain quoted phrases
+    /// and literal mentions so a keyword never turns into a second source.
+    pub fn toggle_source(&self, token: &str) -> String {
+        let mut parts: Vec<_> = self.sources.iter().map(|s| Self::format_source(s)).collect();
+        if parts.iter().any(|p| p == token) {
+            parts.retain(|p| p != token);
+        } else {
+            parts.push(token.to_owned());
+        }
+        for term in &self.terms {
+            parts.push(if term.contains(char::is_whitespace) || term.starts_with(is_at) {
+                if term.contains('"') {
+                    format!("'{term}'")
+                } else {
+                    format!("\"{term}\"")
+                }
+            } else {
+                term.clone()
+            });
+        }
+        if parts.is_empty() {
+            String::new()
+        } else {
+            format!("{} ", parts.join(" "))
+        }
+    }
+
+    /// Formats a source app name as a search token (`@Chrome` or `@"Visual Studio Code"`).
+    pub fn format_source(source: &str) -> String {
+        let clean = collapse_spaces(source);
+        if clean.is_empty() {
+            return String::new();
+        }
+        if clean.contains(char::is_whitespace) || clean.contains(['"', '\'', '“', '”', '‘', '’']) {
+            if !clean.contains('"') {
+                format!("@\"{clean}\"")
+            } else if !clean.contains('\'') {
+                format!("@'{clean}'")
+            } else {
+                let safe = clean.replace('"', "");
+                format!("@\"{safe}\"")
+            }
+        } else {
+            format!("@{clean}")
+        }
+    }
+}
+
+#[test]
+fn clicking_a_source_preserves_ocr_phrases_and_mentions() {
+    let q = Query::parse("＠ \"foo bar\" \"@alice\" user@example.com");
+    let token = Query::format_source("Visual Studio Code");
+    let with = Query::parse(&q.toggle_source(&token));
+    assert_eq!(with.sources, ["Visual Studio Code"]);
+    assert!(!with.pending_source);
+    assert_eq!(with.terms, q.terms);
+    let without = Query::parse(&with.toggle_source(&token));
+    assert!(without.sources.is_empty());
+    assert_eq!(without.terms, q.terms);
+}
+
+fn is_at(c: char) -> bool {
+    matches!(c, '@' | '＠')
+}
+
+fn closing_quote(open: char) -> Option<char> {
+    match open {
+        '"' => Some('"'),
+        '\'' => Some('\''),
+        '“' => Some('”'),
+        '‘' => Some('’'),
+        _ => None,
+    }
+}
+
+fn is_closing_quote(open: char, close: char, c: char) -> bool {
+    c == close || (open == '“' && c == '"') || (open == '‘' && c == '\'')
+}
+
+fn collapse_spaces(s: &str) -> String {
+    let mut out = String::with_capacity(s.len());
+    let mut space = false;
+    for c in s.chars() {
+        if c.is_whitespace() {
+            space = !out.is_empty();
+        } else {
+            if space {
+                out.push(' ');
+                space = false;
+            }
+            out.push(c);
+        }
+    }
+    out
+}
+
+fn fold_clean(s: &str) -> String {
+    let mut out = String::with_capacity(s.len());
+    let mut space = false;
+    for c in s.chars() {
+        if c.is_whitespace() {
+            space = !out.is_empty();
+        } else {
+            if space {
+                out.push(' ');
+                space = false;
+            }
+            out.push(fold(c));
+        }
+    }
+    out
+}
+
 /// A part of the list.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub enum Sort {
@@ -149,36 +357,147 @@ impl StashItem {
         }
         out
     }
+    /// Single-line OCR excerpt focused around the earliest matching query term when present.
+    pub fn ocr_excerpt(&self, terms: &[String]) -> String {
+        const MAX: usize = 160;
+        let Some(raw) = self.ocr.as_deref() else { return String::new() };
+        if terms.is_empty() {
+            return self.ocr_line();
+        }
+        let mut clean: Vec<char> = Vec::with_capacity(raw.len().min(OCR_LIMIT));
+        let mut space = false;
+        for c in raw.trim_start().chars().take(OCR_LIMIT) {
+            if c.is_whitespace() {
+                space = !clean.is_empty();
+            } else {
+                if space {
+                    clean.push(' ');
+                    space = false;
+                }
+                clean.push(c);
+            }
+        }
+        if clean.is_empty() {
+            return String::new();
+        }
+        let folded: Vec<char> = clean.iter().map(|&c| fold(c)).collect();
+        let hit = terms
+            .iter()
+            .filter_map(|t| {
+                let needle: Vec<char> = fold_clean(t).chars().collect();
+                if needle.is_empty() || needle.len() > folded.len() {
+                    return None;
+                }
+                folded.windows(needle.len()).position(|w| w == needle.as_slice())
+            })
+            .min();
+        let Some(pos) = hit else {
+            return clean.into_iter().take(MAX).collect();
+        };
+        if pos < MAX / 2 || clean.len() <= MAX {
+            return clean.into_iter().take(MAX).collect();
+        }
+        let mut start = pos.saturating_sub(32);
+        if start > 0 && clean[start - 1] != ' ' {
+            if let Some(off) = clean[start..pos].iter().position(|&c| c == ' ') {
+                if off <= 16 {
+                    start += off + 1;
+                }
+            }
+        }
+        let end = (start + MAX - 1).min(clean.len());
+        let mut out = String::with_capacity(MAX + 4);
+        out.push('…');
+        out.extend(clean[start..end].iter());
+        out
+    }
+    /// Concise source application name extracted from `source` (e.g. `"Chrome"` from
+    /// `"Chrome · Dashboard"` or `"PR #42 - Chrome"`).
+    pub fn source_app(&self) -> Option<&str> {
+        let src = self.source.as_deref()?.trim();
+        if src.is_empty() {
+            return None;
+        }
+        if let Some((app, _)) = src.split_once(" · ") {
+            let app = app.trim();
+            if !app.is_empty() {
+                return Some(app);
+            }
+        }
+        for sep in [" - ", " — ", " – "] {
+            if let Some((_, tail)) = src.rsplit_once(sep) {
+                let tail = tail.trim();
+                if !tail.is_empty() {
+                    return Some(tail);
+                }
+            }
+        }
+        Some(src)
+    }
+    /// Whether this item's recorded source app/window matches `filter`.
+    pub fn matches_source(&self, filter: &str) -> bool {
+        let want = fold_clean(filter);
+        if want.is_empty() {
+            return false;
+        }
+        self.source.as_deref().is_some_and(|s| fold_clean(s).contains(want.as_str()))
+    }
     /// What a search looks through.
     fn words(&self) -> String {
         const FAR: usize = 20_000;
-        let mut t = match &self.kind {
-            StashKind::Text(t) => t.chars().take(FAR).collect(),
-            StashKind::Files(f) => f.iter().flat_map(|f| [f.as_str(), "\n"]).collect(),
-            StashKind::Code { code, from } => format!("{code}\n{from}\ncode\n{}", tr("Code")),
-            StashKind::Image(p) => p.rsplit(['\\', '/']).next().unwrap_or(p).to_string(),
+        let mut out = String::new();
+        let mut push = |s: &str| {
+            let clean = fold_clean(s);
+            if !clean.is_empty() {
+                if !out.is_empty() {
+                    out.push('\0');
+                }
+                out.push_str(&clean);
+            }
         };
+        match &self.kind {
+            StashKind::Text(t) => {
+                let head: String = t.chars().take(FAR).collect();
+                push(&head);
+            }
+            StashKind::Files(f) => {
+                for file in f {
+                    push(file);
+                }
+            }
+            StashKind::Code { code, from } => {
+                push(code);
+                push(from);
+                push("code");
+                push(tr("Code"));
+            }
+            StashKind::Image(p) => {
+                push(p.rsplit(['\\', '/']).next().unwrap_or(p));
+            }
+        }
         if let Some(ocr) = &self.ocr {
-            t.push('\n');
-            t.extend(ocr.chars().take(FAR));
+            let head: String = ocr.chars().take(FAR).collect();
+            push(&head);
         }
         if let Some(src) = &self.source {
-            t.push('\n');
-            t.push_str(src);
+            push(src);
         }
         if let Some(pic) = self.picture {
-            t += &format!("\n{}x{} {}×{}", pic.w, pic.h, pic.w, pic.h);
+            push(&format!("{}x{} {}×{}", pic.w, pic.h, pic.w, pic.h));
         }
         if self.face().is_some() {
-            t += &format!("\npicture\n{}", tr("Picture"));
+            push("picture");
+            push(tr("Picture"));
         }
         if self.shot() {
-            t += &format!("\nscreenshot\nshot\n{}", tr("Screenshot"));
+            push("screenshot");
+            push("shot");
+            push(tr("Screenshot"));
         }
         if self.link().is_some() {
-            t += "\nlink";
+            push("link");
         }
-        t.chars().map(fold).collect()
+        out
     }
     fn weight(&self) -> u64 {
         match &self.kind {
@@ -337,14 +656,46 @@ impl Stash {
         self.items = keep;
         images(&gone)
     }
-    /// What fits a query, pinned ones first, then the newest. Every word has to be in there somewhere.
+    /// Distinct source app names present in `sort`, newest first (case/diacritic deduplicated).
+    pub fn sources(&self, sort: Sort) -> Vec<String> {
+        let mut out = Vec::new();
+        let mut seen = std::collections::HashSet::new();
+        for item in &self.items {
+            if !item.is(sort) {
+                continue;
+            }
+            let Some(app) = item.source_app() else { continue };
+            let key = fold_clean(app);
+            if !key.is_empty() && seen.insert(key) {
+                out.push(app.to_string());
+            }
+        }
+        out
+    }
+    /// What fits a query, pinned ones first, then the newest. Supports `@source` filters
+    /// (including `@"App Name"` with spaces) combined with OCR/text keywords.
     pub fn find(&self, query: &str, sort: Sort) -> Vec<u64> {
-        let words: Vec<String> = query.split_whitespace().map(|w| w.chars().map(fold).collect()).collect();
+        let parsed = Query::parse(query);
+        let sources: Vec<String> = parsed.sources.iter().map(|s| fold_clean(s)).filter(|s| !s.is_empty()).collect();
+        let terms: Vec<String> = parsed.terms.iter().map(|w| fold_clean(w)).filter(|w| !w.is_empty()).collect();
         let mut v: Vec<&StashItem> = self.items.iter().filter(|i| i.is(sort)).collect();
-        if !words.is_empty() {
+        if !sources.is_empty() || !terms.is_empty() {
             v.retain(|i| {
-                let t = i.words();
-                words.iter().all(|w| t.contains(w.as_str()))
+                if !sources.is_empty() {
+                    let Some(src) = i.source.as_deref().map(fold_clean) else {
+                        return false;
+                    };
+                    if !sources.iter().all(|s| src.contains(s.as_str())) {
+                        return false;
+                    }
+                }
+                if !terms.is_empty() {
+                    let t = i.words();
+                    if !terms.iter().all(|w| t.contains(w.as_str())) {
+                        return false;
+                    }
+                }
+                true
             });
         }
         v.sort_by_key(|i| !i.pinned);
@@ -585,5 +936,148 @@ mod tests {
         assert!(s.set_ocr(r"C:\clips\0123456789abcdef\alias.png", "matched by folder".into()));
         let img = s.items.iter().find(|i| matches!(&i.kind, StashKind::Image(_))).unwrap();
         assert_eq!(img.ocr.as_deref(), Some("matched by folder"));
+    }
+
+    #[test]
+    fn parses_source_filters_spaced_app_names_and_plain_queries() {
+        assert_eq!(Query::parse(""), Query::default());
+        assert_eq!(Query::parse("   "), Query::default());
+
+        let single = Query::parse("@Chrome 502 gateway");
+        assert_eq!(single.sources, ["Chrome"]);
+        assert_eq!(single.terms, ["502", "gateway"]);
+        assert!(!single.pending_source);
+
+        let reordered = Query::parse("502 @Chrome");
+        assert_eq!(reordered.sources, ["Chrome"]);
+        assert_eq!(reordered.terms, ["502"]);
+
+        let spaced = Query::parse("@\"Visual Studio Code\" 502 \"bad gateway\"");
+        assert_eq!(spaced.sources, ["Visual Studio Code"]);
+        assert_eq!(spaced.terms, ["502", "bad gateway"]);
+
+        let single_quoted = Query::parse("@'Google Chrome' 订单 确认");
+        assert_eq!(single_quoted.sources, ["Google Chrome"]);
+        assert_eq!(single_quoted.terms, ["订单", "确认"]);
+
+        let cn_quotes = Query::parse("＠“Microsoft Edge” 发票");
+        assert_eq!(cn_quotes.sources, ["Microsoft Edge"]);
+        assert_eq!(cn_quotes.terms, ["发票"]);
+
+        let unclosed = Query::parse("@\"Visual Studio");
+        assert_eq!(unclosed.sources, ["Visual Studio"]);
+        assert!(unclosed.terms.is_empty());
+
+        let bare = Query::parse("@ 502");
+        assert!(bare.sources.is_empty());
+        assert_eq!(bare.terms, ["502"]);
+        assert!(bare.pending_source);
+
+        let empty_quotes = Query::parse("@\"\" 502");
+        assert!(empty_quotes.sources.is_empty());
+        assert_eq!(empty_quotes.terms, ["502"]);
+        assert!(empty_quotes.pending_source);
+
+        // Ordinary text with mid-word `@`, escaped `"@..."`, or JSON quotes remains plain search.
+        let email = Query::parse("user@example.com 502");
+        assert!(email.sources.is_empty());
+        assert_eq!(email.terms, ["user@example.com", "502"]);
+
+        let escaped = Query::parse("\"@alice\" hi");
+        assert!(escaped.sources.is_empty());
+        assert_eq!(escaped.terms, ["@alice", "hi"]);
+
+        let json = Query::parse("\"id\": 5");
+        assert!(json.sources.is_empty());
+        assert_eq!(json.terms, ["\"id\":", "5"]);
+
+        // Formatting round-trips cleanly.
+        assert_eq!(Query::format_source("Chrome"), "@Chrome");
+        assert_eq!(Query::format_source("Visual Studio Code"), "@\"Visual Studio Code\"");
+        assert_eq!(Query::parse(&Query::format_source("Visual Studio Code")).sources, ["Visual Studio Code"]);
+    }
+
+    #[test]
+    fn filters_shots_and_pictures_by_source_app_and_full_ocr_without_breaking_order() {
+        let mut s = Stash::default();
+        s.push(image("chrome-old"), 10, Some(SHOT));
+        let id_chrome_old = s.items[0].id;
+        assert!(s.set_source(id_chrome_old, "Chrome · Billing".into()));
+        let long_ocr = format!("{} Error 502\nBad Gateway 订单确认", "header ".repeat(300));
+        assert!(s.set_ocr("chrome-old.png", long_ocr));
+
+        s.push(image("vscode-shot"), 20, Some(SHOT));
+        let id_vscode_shot = s.items[0].id;
+        assert!(s.set_source(id_vscode_shot, "Visual Studio Code · stash.rs".into()));
+        assert!(s.set_ocr("vscode-shot.png", "fn find() Error 502".into()));
+
+        s.push(image("vscode-pic"), 30, Some(Picture { shot: false, ..SHOT }));
+        let id_vscode_pic = s.items[0].id;
+        assert!(s.set_source(id_vscode_pic, "stash.rs - Visual Studio Code".into()));
+        assert!(s.set_ocr("vscode-pic.png", "Error 502 diagram".into()));
+
+        s.push(image("edge-mentions-chrome"), 40, Some(SHOT));
+        let id_edge = s.items[0].id;
+        assert!(s.set_source(id_edge, "PR #42 - Microsoft Edge".into()));
+        assert!(s.set_ocr("edge-mentions-chrome.png", "Chrome Error 502".into()));
+
+        s.push(text("Chrome Error 502 note"), 50, None);
+        let id_text = s.items[0].id;
+
+        s.push(image("chrome-new"), 60, Some(SHOT));
+        let id_chrome_new = s.items[0].id;
+        assert!(s.set_source(id_chrome_new, "chrome · Settings".into()));
+        assert!(s.set_ocr("chrome-new.png", "Error 502 retry".into()));
+
+        // Pin the older Chrome shot to verify pinned-first + newest-first ordering survives.
+        s.items.iter_mut().find(|i| i.id == id_chrome_old).unwrap().pinned = true;
+
+        // `@source` + full OCR (including text far past 160 chars & across line breaks) excludes
+        // plain texts and other apps whose OCR merely mentions "Chrome".
+        assert_eq!(s.find("@chrome 502", Sort::All), vec![id_chrome_old, id_chrome_new]);
+        assert_eq!(s.find("@chrome \"bad gateway\" 订单确认", Sort::Shots), vec![id_chrome_old]);
+        assert_eq!(s.find("502 @chrome", Sort::Pictures), vec![id_chrome_old, id_chrome_new]);
+
+        // App names containing spaces work via quotes across Shots and Pictures.
+        assert_eq!(s.find("@\"Visual Studio Code\" 502", Sort::Pictures), vec![id_vscode_pic, id_vscode_shot]);
+        assert_eq!(s.find("@\"Visual Studio Code\" 502", Sort::Shots), vec![id_vscode_shot]);
+        assert_eq!(s.find("@\"Microsoft Edge\" 502", Sort::Shots), vec![id_edge]);
+
+        // Plain search still finds plain text + OCR + source without regressions.
+        assert_eq!(s.find("chrome 502", Sort::All), vec![id_chrome_old, id_chrome_new, id_text, id_edge]);
+        assert_eq!(s.find("@", Sort::Shots), vec![id_chrome_old, id_chrome_new, id_edge, id_vscode_shot]);
+
+        // Source app extraction and deduplicated recency list.
+        assert_eq!(s.get(id_chrome_old).unwrap().source_app(), Some("Chrome"));
+        assert_eq!(s.get(id_vscode_shot).unwrap().source_app(), Some("Visual Studio Code"));
+        assert_eq!(s.get(id_vscode_pic).unwrap().source_app(), Some("Visual Studio Code"));
+        assert_eq!(s.get(id_edge).unwrap().source_app(), Some("Microsoft Edge"));
+        assert_eq!(s.get(id_text).unwrap().source_app(), None);
+        assert!(s.get(id_vscode_shot).unwrap().matches_source("visual studio code"));
+        assert!(!s.get(id_edge).unwrap().matches_source("chrome"));
+
+        assert_eq!(s.sources(Sort::Shots), vec!["chrome", "Microsoft Edge", "Visual Studio Code"]);
+        assert_eq!(s.sources(Sort::Pictures), vec!["chrome", "Microsoft Edge", "Visual Studio Code"]);
+        assert!(s.sources(Sort::Texts).is_empty());
+    }
+
+    #[test]
+    fn ocr_excerpt_focuses_on_matching_term_in_long_text() {
+        let mut item = line_item(image("long"));
+        item.ocr = Some(format!("{} alpha beta Error 502 Bad Gateway tail", "prefix words ".repeat(25)));
+        let plain = item.ocr_excerpt(&[]);
+        assert_eq!(plain, item.ocr_line());
+        assert!(!plain.contains("502"));
+
+        let focused = item.ocr_excerpt(&["502".into()]);
+        assert!(focused.starts_with('…'));
+        assert!(focused.contains("Error 502 Bad Gateway"));
+        assert!(focused.chars().count() <= 160);
+
+        // Case & diacritic folding works inside ocr_excerpt too.
+        item.ocr = Some(format!("{} Zażółć gęślą jaźń", "padding text ".repeat(25)));
+        let folded = item.ocr_excerpt(&["GESLA".into()]);
+        assert!(folded.starts_with('…'));
+        assert!(folded.contains("gęślą"));
     }
 }

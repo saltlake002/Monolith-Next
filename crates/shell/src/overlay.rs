@@ -71,6 +71,18 @@ pub enum Slot {
     Bar(Island),
 }
 
+struct Leaving {
+    island: Option<Island>,
+    surface: Surface,
+    carrier: Option<Carrier>,
+}
+
+struct Bridge {
+    pair: (Island, Island),
+    visual: ContainerVisual,
+    until: Instant,
+}
+
 pub struct Overlay {
     pub m: Monitor,
     pub scale: f32,
@@ -100,10 +112,10 @@ pub struct Overlay {
     sheet: Option<Surface>,
     menu: Option<Surface>,
     tip: Option<Surface>,
-    leaving: Vec<(Surface, Option<Carrier>)>,
+    leaving: Vec<Leaving>,
     /// Drag previews fading out after a drop, and when to remove them.
     fading_drags: Vec<(ContainerVisual, Instant)>,
-    bridges: Vec<(ContainerVisual, Instant)>,
+    bridges: Vec<Bridge>,
     /// Only one screenshot can own the pill. Fading clipboard drags are independent.
     shot_flight: Option<ContainerVisual>,
     /// What is being dragged out of the stash.
@@ -119,6 +131,18 @@ fn samples_slot(side: Side, visible: &[Island], slot: Slot) -> bool {
     match slot {
         Slot::Bar(i) => side.shows_pill() && visible.contains(&i),
         _ => side != Side::Gone,
+    }
+}
+
+fn same_bridge_seam(a: (Island, Island), b: (Island, Island)) -> bool {
+    a.0 == b.0 || a.1 == b.1
+}
+
+fn island_pop_out_time(visible: bool, capture_hidden: bool, side: Side, motion: Motion) -> Duration {
+    if visible && !capture_hidden && side != Side::Gone {
+        motion.popover()
+    } else {
+        Duration::ZERO
     }
 }
 
@@ -211,6 +235,8 @@ impl Overlay {
     pub fn restyle(&mut self, st: &State, motion: Motion, solid: bool, wall: Option<&Rc<Bitmap>>) -> Result<()> {
         // A live lens must never capture its own window. Stay solid on affinity failure.
         self.ripples.clear();
+        self.clear_bridges();
+        self.clear_leaving();
         self.optical_shapes = [None; 7];
         self.live = false;
         let requested = !solid && wall.is_none();
@@ -288,8 +314,97 @@ impl Overlay {
         })
     }
 
+    fn clear_leaving(&mut self) {
+        let bars = &self.bars;
+        let panels = &self.panels;
+        for entry in self.leaving.drain(..) {
+            let _ = entry.surface.glass.hide();
+            let _ = match &entry.carrier {
+                Some(c) => bars.Children().and_then(|k| k.Remove(&c.visual)),
+                None => panels.Children().and_then(|k| k.Remove(&entry.surface.glass.root)),
+            };
+        }
+    }
+
+    fn retire_leaving_island(&mut self, i: Island) {
+        let bars = &self.bars;
+        let panels = &self.panels;
+        self.leaving.retain(|entry| {
+            if entry.island == Some(i) {
+                let _ = entry.surface.glass.hide();
+                let _ = match &entry.carrier {
+                    Some(c) => bars.Children().and_then(|k| k.Remove(&c.visual)),
+                    None => panels.Children().and_then(|k| k.Remove(&entry.surface.glass.root)),
+                };
+                false
+            } else {
+                true
+            }
+        });
+    }
+
+    fn prune_leaving(&mut self, now: Instant) {
+        let bars = &self.bars;
+        let panels = &self.panels;
+        self.leaving.retain_mut(|entry| {
+            let _ = entry.surface.tick(now);
+            let keep = entry.surface.glass.leaving();
+            if !keep {
+                let _ = match &entry.carrier {
+                    Some(c) => bars.Children().and_then(|k| k.Remove(&c.visual)),
+                    None => panels.Children().and_then(|k| k.Remove(&entry.surface.glass.root)),
+                };
+            }
+            keep
+        });
+    }
+
+    fn take_leaving_island(&mut self, i: Island) -> Option<(Surface, Carrier)> {
+        let k = self.leaving.iter().rposition(|entry| entry.island == Some(i) && entry.carrier.is_some())?;
+        let entry = self.leaving.remove(k);
+        self.retire_leaving_island(i);
+        Some((entry.surface, entry.carrier?))
+    }
+
+    fn clear_bridges(&mut self) {
+        let bars = &self.bars;
+        for b in self.bridges.drain(..) {
+            let _ = bars.Children().and_then(|c| c.Remove(&b.visual));
+        }
+    }
+
+    fn remove_bridges_on(&mut self, pair: (Island, Island)) {
+        let bars = &self.bars;
+        self.bridges.retain(|b| {
+            if same_bridge_seam(b.pair, pair) {
+                let _ = bars.Children().and_then(|c| c.Remove(&b.visual));
+                false
+            } else {
+                true
+            }
+        });
+    }
+
+    fn prune_bridges(&mut self, now: Instant, keep: bool) {
+        if !keep {
+            self.clear_bridges();
+            return;
+        }
+        let bars = &self.bars;
+        self.bridges.retain(|b| {
+            if now < b.until {
+                true
+            } else {
+                let _ = bars.Children().and_then(|c| c.Remove(&b.visual));
+                false
+            }
+        });
+    }
+
     /// Bring everything on this screen in line with the state.
     pub fn refresh(&mut self, st: &State, motion: Motion, shown: &Shown, dirty: u32) -> Result<()> {
+        let now = Instant::now();
+        self.prune_leaving(now);
         let dirty = dirty | std::mem::take(&mut self.deferred);
         let sh = self.gfx.shared.clone();
         let mine = |p: &Option<Panel>| p.clone().filter(|p| p.monitor == self.m.id);
@@ -297,12 +412,13 @@ impl Overlay {
         let grown = panel.as_ref().and_then(|p| Some((grows_from(st, &p.what)?, views::size(st, &sh, self.ctx, &p.what))));
         let places = layout::islands(st, &sh, self.ctx, grown);
         let edge = (0.5, 0.0);
-        let cx = Cx { gfx: &self.gfx, st, pal: self.pal(st), motion, ctx: self.ctx, scale: self.scale };
+        let pal = self.pal(st);
         let size = (self.m.w as f32, self.m.h as f32);
         let first = self.bar.is_empty();
 
         let mut old = std::mem::take(&mut self.bar);
         let fluid = !first && self.side == Side::Here && !motion.reduced && !self.capture_hidden && grown.is_none() && old.iter().all(|(_, s)| matches!(s.what, What::Island(_)));
+        self.prune_bridges(now, fluid);
         let anchor = places.iter().find(|(i, _)| *i == Island::Pill).map(|(_, r)| *r);
         if fluid && (places.len() != old.len() || places.iter().zip(&old).any(|(a, b)| a.0 != b.0)) {
             let before: Vec<_> = old.iter().map(|(i, s)| (*i, s.rect)).collect();
@@ -319,9 +435,10 @@ impl Overlay {
                     }
                     let time = motion.popover().mul_f32(if arriving { 1.55 } else { 1.12 });
                     if !time.is_zero() {
+                        self.remove_bridges_on((*i, *j));
                         let v = smooth_compose::play::join(&self.gfx, px(*left, self.scale), px(*right, self.scale), arriving, time)?;
                         self.bars.Children()?.InsertAtBottom(&v)?;
-                        self.bridges.push((v, Instant::now() + time));
+                        self.bridges.push(Bridge { pair: (*i, *j), visual: v, until: Instant::now() + time });
                     }
                 }
             }
@@ -332,8 +449,9 @@ impl Overlay {
                 Some(k) => {
                     let (_, mut s) = old.remove(k);
                     let opens = matches!(s.what, What::Island(_)) && !matches!(what, What::Island(_));
-                    // Growing swings a little, going back does not.
-                    let spring = if panel.is_none() && r.w <= s.rect.w && r.h <= s.rect.h { motion.retreat() } else { motion.panel() };
+                    // Growing swings a little, going back or docking compact islands does not overshoot.
+                    let spring = if matches!(what, What::Island(_)) && r.w <= s.rect.w && r.h <= s.rect.h { motion.retreat() } else { motion.panel() };
+                    let cx = Cx { gfx: &self.gfx, st, pal, motion, ctx: self.ctx, scale: self.scale };
                     s.update(&cx, &what, *r, dirty, spring)?;
                     if opens {
                         // Panels lie above the other islands.
@@ -345,42 +463,91 @@ impl Overlay {
                     self.bar.push((*i, s));
                 }
                 None => {
-                    let s = Surface::new(&cx, &self.style, size, &what, *r, edge)?;
-                    let c = Carrier::new(&self.gfx, &s.glass)?;
-                    self.bars.Children()?.InsertAtTop(&c.visual)?;
-                    if first || !self.shows_island(st, *i) {
-                        c.stow()?;
-                        s.glass.show()?;
-                    } else {
-                        let mut origin = px(*r, self.scale).center_point();
-                        if let Some(pill) = anchor.filter(|_| fluid && *i != Island::Pill) {
-                            let direction = (pill.cx() - r.cx()).signum();
-                            origin.0 += direction * r.w * 0.5 * self.scale;
+                    if let Some((mut s, c)) = self.take_leaving_island(*i) {
+                        if !matches!(what, What::Island(_)) {
+                            self.bars.Children()?.Remove(&c.visual)?;
+                            self.bars.Children()?.InsertAtTop(&c.visual)?;
+                        }
+                        if first || !self.shows_island(st, *i) {
+                            let cx = Cx { gfx: &self.gfx, st, pal, motion, ctx: self.ctx, scale: self.scale };
+                            s.update(&cx, &what, *r, views::topic::ALL, None)?;
                             c.stow()?;
-                            c.enter(Away { x: direction * 12. * self.scale, y: 0., scale: 1. }, motion.retreat(), Duration::ZERO, motion.popover())?;
+                            s.glass.show()?;
+                            self.visible_bar.retain(|x| *x != *i);
+                        } else {
+                            let update_spring = if !matches!(what, What::Island(_)) {
+                                motion.panel()
+                            } else if r.w <= s.rect.w && r.h <= s.rect.h {
+                                motion.retreat()
+                            } else {
+                                motion.follow()
+                            };
+                            let cx = Cx { gfx: &self.gfx, st, pal, motion, ctx: self.ctx, scale: self.scale };
+                            s.update(&cx, &what, *r, views::topic::ALL, update_spring)?;
+                            let mut origin = px(*r, self.scale).center_point();
+                            let (away, dock_spring) = if let Some(pill) = anchor.filter(|_| fluid && *i != Island::Pill) {
+                                let direction = (pill.cx() - r.cx()).signum();
+                                origin.0 += direction * r.w * 0.5 * self.scale;
+                                (Away { x: direction * 12. * self.scale, y: 0., scale: 1. }, motion.follow())
+                            } else {
+                                (Away { x: 0., y: 0., scale: 1. }, motion.retreat())
+                            };
+                            c.enter(away, dock_spring, Duration::ZERO, motion.popover())?;
+                            s.glass.pop_in(origin, motion.popover())?;
+                            if !self.visible_bar.contains(i) {
+                                self.visible_bar.push(*i);
+                            }
                         }
-                        s.glass.pop_in(origin, motion.popover())?;
-                        if !self.visible_bar.contains(i) {
-                            self.visible_bar.push(*i);
+                        self.carriers.push((*i, c));
+                        self.bar.push((*i, s));
+                    } else {
+                        let cx = Cx { gfx: &self.gfx, st, pal, motion, ctx: self.ctx, scale: self.scale };
+                        let s = Surface::new(&cx, &self.style, size, &what, *r, edge)?;
+                        let c = Carrier::new(&self.gfx, &s.glass)?;
+                        self.bars.Children()?.InsertAtTop(&c.visual)?;
+                        if first || !self.shows_island(st, *i) {
+                            c.stow()?;
+                            s.glass.show()?;
+                        } else {
+                            let mut origin = px(*r, self.scale).center_point();
+                            if let Some(pill) = anchor.filter(|_| fluid && *i != Island::Pill) {
+                                let direction = (pill.cx() - r.cx()).signum();
+                                origin.0 += direction * r.w * 0.5 * self.scale;
+                                c.stow()?;
+                                c.enter(Away { x: direction * 12. * self.scale, y: 0., scale: 1. }, motion.follow(), Duration::ZERO, motion.popover())?;
+                            }
+                            s.glass.pop_in(origin, motion.popover())?;
+                            if !self.visible_bar.contains(i) {
+                                self.visible_bar.push(*i);
+                            }
                         }
+                        self.carriers.push((*i, c));
+                        self.bar.push((*i, s));
                     }
-                    self.carriers.push((*i, c));
-                    self.bar.push((*i, s));
                 }
             }
         }
         for (i, s) in old {
-            s.glass.pop_out(motion.popover())?;
-            let c = self.carriers.iter().position(|c| c.0 == i).map(|k| self.carriers.remove(k).1);
-            if let (Some(pill), Some(carrier)) = (anchor.filter(|_| fluid && i != Island::Pill), c.as_ref()) {
-                carrier.leave(Away { x: (pill.cx() - s.rect.cx()).signum() * 12. * self.scale, y: 0., scale: 1. }, motion.follow(), Duration::ZERO, motion.popover())?;
-            }
+            let _ = s.glass.reflect(None, false, None);
+            let was_visible = self.visible_bar.contains(&i);
             self.visible_bar.retain(|x| *x != i);
-            self.leaving.push((s, c));
+            let c = self.carriers.iter().position(|c| c.0 == i).map(|k| self.carriers.remove(k).1);
+            let pop_time = island_pop_out_time(was_visible, self.capture_hidden, self.side, motion);
+            s.glass.pop_out(pop_time)?;
+            if s.glass.leaving() {
+                if let (Some(pill), Some(carrier)) = (anchor.filter(|_| fluid && i != Island::Pill), c.as_ref()) {
+                    carrier.leave(Away { x: (pill.cx() - s.rect.cx()).signum() * 12. * self.scale, y: 0., scale: 1. }, motion.retreat(), Duration::ZERO, pop_time)?;
+                }
+                self.retire_leaving_island(i);
+                self.leaving.push(Leaving { island: Some(i), surface: s, carrier: c });
+            } else if let Some(c) = c {
+                let _ = self.bars.Children().and_then(|k| k.Remove(&c.visual));
+            }
         }
 
         self.sync_bar_visibility(st, motion, None);
-        let cx = Cx { gfx: &self.gfx, st, pal: self.pal(st), motion, ctx: self.ctx, scale: self.scale };
+        let capture_hidden = self.capture_hidden;
+        let cx = Cx { gfx: &self.gfx, st, pal, motion, ctx: self.ctx, scale: self.scale };
 
         // What floats: at most one popover, one sheet, one menu, one tooltip.
         let floating = |p: &Option<Panel>, sheet: bool| p.clone().filter(|p| grown.is_none() && in_the_middle(&p.what) == sheet);
@@ -416,8 +583,13 @@ impl Overlay {
                 }
                 (Some(_), None) => {
                     let s = slot.take().unwrap();
-                    s.glass.pop_out(motion.popover().mul_f32(0.8))?;
-                    self.leaving.push((s, None));
+                    let pop_time = if capture_hidden { Duration::ZERO } else { motion.popover().mul_f32(0.8) };
+                    s.glass.pop_out(pop_time)?;
+                    if s.glass.leaving() {
+                        self.leaving.push(Leaving { island: None, surface: s, carrier: None });
+                    } else {
+                        let _ = self.panels.Children().and_then(|k| k.Remove(&s.glass.root));
+                    }
                 }
                 (None, None) => {}
             }
@@ -551,7 +723,13 @@ impl Overlay {
         let now = Instant::now();
         let was_visible = self.visible_bar.clone();
         let time = self.sync_bar_visibility(st, motion, from);
+        if side != Side::Here {
+            self.clear_bridges();
+        }
         if side == Side::Gone {
+            if self.kept_off {
+                self.clear_leaving();
+            }
             for (_, s) in &self.bar {
                 let _ = s.glass.reflect(None, false, None);
             }
@@ -592,6 +770,8 @@ impl Overlay {
                 let _ = s.glass.reflect(None, false, None);
             }
             self.ripples.clear();
+            self.clear_bridges();
+            self.clear_leaving();
         }
         win::visible(self.show, !hidden && self.side != Side::Gone);
         win::visible(self.input, !hidden);
@@ -748,9 +928,9 @@ impl Overlay {
         };
         let pass = self.optics.schedule(now, demand, changed);
         if demand == Demand::Suspended {
-            for (s, _) in &self.leaving {
-                if s.glass.has_refraction() {
-                    s.glass.clear_refraction();
+            for entry in &self.leaving {
+                if entry.surface.glass.has_refraction() {
+                    entry.surface.glass.clear_refraction();
                 }
             }
         }
@@ -791,29 +971,32 @@ impl Overlay {
         for s in self.bar.iter_mut().map(|b| &mut b.1).chain([&mut self.pop, &mut self.sheet, &mut self.menu, &mut self.tip].into_iter().flatten()) {
             soon(s.tick(now));
         }
-        self.leaving.retain_mut(|(s, c)| {
-            let t = s.tick(now);
+        let bars = &self.bars;
+        let panels = &self.panels;
+        self.leaving.retain_mut(|entry| {
+            let t = entry.surface.tick(now);
             soon(t);
             // A surface on its way out lives until its glass is hidden.
-            let keep = s.glass.leaving();
+            let keep = entry.surface.glass.leaving();
             if !keep {
-                let _ = match c {
-                    Some(c) => self.bars.Children().and_then(|k| k.Remove(&c.visual)),
-                    None => self.panels.Children().and_then(|k| k.Remove(&s.glass.root)),
+                let _ = match &entry.carrier {
+                    Some(c) => bars.Children().and_then(|k| k.Remove(&c.visual)),
+                    None => panels.Children().and_then(|k| k.Remove(&entry.surface.glass.root)),
                 };
             }
             keep
         });
-        self.bridges.retain(|(v, t)| {
-            if active && self.side == Side::Here && !expanded && now < *t {
-                soon(Some(*t));
+        let side = self.side;
+        let capture_hidden = self.capture_hidden;
+        self.bridges.retain(|b| {
+            if active && side == Side::Here && !expanded && !capture_hidden && now < b.until {
+                soon(Some(b.until));
                 true
             } else {
-                let _ = self.bars.Children().and_then(|c| c.Remove(v));
+                let _ = bars.Children().and_then(|c| c.Remove(&b.visual));
                 false
             }
         });
-        let panels = &self.panels;
         self.fading_drags.retain(|(v, t)| {
             if now >= *t {
                 let _ = panels.Children().and_then(|c| c.Remove(v));
@@ -824,6 +1007,8 @@ impl Overlay {
         if self.hide_at.is_some_and(|t| now >= t) {
             self.hide_at = None;
             self.ripples.clear();
+            self.clear_bridges();
+            self.clear_leaving();
             win::visible(self.show, false);
             for (_, s) in &self.bar {
                 s.glass.clear_refraction();
@@ -903,5 +1088,59 @@ mod tests {
         assert_eq!(Side::of(Scene { news: true, middle: true, ..away }), Side::Pill);
         assert_eq!(Side::of(Scene { middle: true, ..away }), Side::Panel);
         assert!(Side::Pill.shows_pill() && !Side::Panel.shows_pill());
+    }
+
+    #[test]
+    fn bridge_seams_dedupe_same_side_without_colliding_across_pill() {
+        assert!(same_bridge_seam((Island::Music, Island::Pill), (Island::Music, Island::Pill)));
+        assert!(same_bridge_seam((Island::Music, Island::Pill), (Island::Shot, Island::Pill)));
+        assert!(same_bridge_seam((Island::Pill, Island::Ai), (Island::Pill, Island::Shot)));
+        assert!(!same_bridge_seam((Island::Music, Island::Pill), (Island::Pill, Island::Ai)));
+        assert!(!same_bridge_seam((Island::Shot, Island::Pill), (Island::Pill, Island::Ai)));
+        assert!(!same_bridge_seam((Island::Music, Island::Pill), (Island::Pill, Island::Shot)));
+    }
+
+    #[test]
+    fn hidden_or_reduced_departures_do_not_schedule_fade_out() {
+        let normal = Motion::default();
+        let reduced = Motion { reduced: true, ..Default::default() };
+        assert_eq!(island_pop_out_time(true, false, Side::Here, normal), normal.popover());
+        assert_eq!(island_pop_out_time(true, false, Side::Pill, normal), normal.popover());
+        assert!(island_pop_out_time(false, false, Side::Pill, normal).is_zero());
+        assert!(island_pop_out_time(true, true, Side::Here, normal).is_zero());
+        assert!(island_pop_out_time(true, false, Side::Gone, normal).is_zero());
+        assert!(island_pop_out_time(true, false, Side::Here, reduced).is_zero());
+    }
+
+    #[test]
+    fn glass_and_carrier_reverse_cleanly_on_rapid_reappear_and_sleep_when_settled() -> Result<()> {
+        let gfx = crate::test_gfx()?;
+        let glass = smooth_compose::Glass::new(&gfx, (800., 600.))?;
+        let carrier = Carrier::new(&gfx, &glass)?;
+        let motion = Motion::default();
+        let time = motion.popover();
+        glass.pop_in((400., 28.), time)?;
+        assert!(glass.visible() && !glass.leaving());
+
+        // Start leaving, then reverse mid-flight: same glass & carrier come back without lingering fade deadline.
+        glass.pop_out(time)?;
+        carrier.leave(Away { x: 12., y: 0., scale: 1. }, motion.retreat(), Duration::ZERO, time)?;
+        assert!(!glass.visible() && glass.leaving());
+        carrier.enter(Away { x: 12., y: 0., scale: 1. }, motion.follow(), Duration::ZERO, time)?;
+        glass.pop_in((400., 28.), time)?;
+        assert!(glass.visible() && !glass.leaving());
+        assert!(glass.tick(Instant::now())?.is_none());
+
+        // Reduced motion hides immediately with no pending tick deadline.
+        let reduced = Motion { reduced: true, ..Default::default() };
+        glass.pop_out(reduced.popover())?;
+        assert!(!glass.visible() && !glass.leaving());
+        assert!(glass.tick(Instant::now())?.is_none());
+
+        // Synchronous land press followed immediately by bounce release completes cleanly.
+        glass.show()?;
+        glass.press(true, None)?;
+        glass.press(false, motion.bounce())?;
+        Ok(())
     }
 }

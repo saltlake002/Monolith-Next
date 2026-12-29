@@ -11,12 +11,13 @@ pub(super) enum Action {
     Redo,
     All,
     Ocr,
+    Scroll,
     Close(bool),
     Pin,
     Copy,
 }
 
-pub(super) const BUTTONS: [(Action, &str, i32); 13] = [
+pub(super) const BUTTONS: [(Action, &str, i32); 14] = [
     (Action::Pick(Tool::Select), "选区 (V)", 34),
     (Action::Pick(Tool::Rect), "矩形 (R)", 34),
     (Action::Pick(Tool::Arrow), "箭头 (A)", 34),
@@ -26,6 +27,7 @@ pub(super) const BUTTONS: [(Action, &str, i32); 13] = [
     (Action::Pick(Tool::Redact), "遮盖 (D)", 34),
     (Action::Undo, "撤销 (Ctrl+Z)", 34),
     (Action::Redo, "重做 (Ctrl+Y)", 34),
+    (Action::Scroll, "长截图", 60),
     (Action::Ocr, "OCR", 58),
     (Action::Pin, "贴图", 60),
     (Action::Close(true), "取消 (Esc)", 34),
@@ -53,6 +55,7 @@ impl Action {
             (VK_D, false) => Self::Pick(Tool::Redact),
             (VK_V, false) => Self::Pick(Tool::Select),
             (VK_O, false) => Self::Ocr,
+            (VK_L, false) => Self::Scroll,
             _ => Self::None,
         }
     }
@@ -551,7 +554,7 @@ impl Editor {
                     _ => None,
                 };
             }
-            Action::Copy | Action::Pin | Action::Ocr if self.selection.valid() => {
+            Action::Copy | Action::Pin | Action::Ocr | Action::Scroll if self.selection.valid() => {
                 if self.overlaps_screen() {
                     return action;
                 }
@@ -834,6 +837,7 @@ mod tests {
     #[test]
     fn shortcuts_do_not_steal_plain_x_or_confuse_copy_and_pin() {
         for (key, ctrl, expect) in [
+            (VK_L, false, Action::Scroll),
             (VK_X, true, Action::Pin),
             (VK_X, false, Action::None),
             (VK_C, true, Action::Copy),
@@ -1299,7 +1303,7 @@ mod tests {
 
     #[test]
     fn toolbar_stays_inside_dominant_output_across_mixed_dpi_and_gap() -> windows::core::Result<()> {
-        let m0 = Monitor { id: 1, name: "m0".into(), x: 0, y: 0, w: 560, h: 260, scale: 1., primary: true };
+        let m0 = Monitor { id: 1, name: "m0".into(), x: 0, y: 0, w: 640, h: 260, scale: 1., primary: true };
         let m1 = Monitor { id: 2, name: "m1".into(), x: -460, y: -40, w: 420, h: 220, scale: 1.5, primary: false };
         let mut ed = editor(vec![m0.clone(), m1.clone()])?;
         let (r0, r1) = (ed.layout.local(&m0), ed.layout.local(&m1));

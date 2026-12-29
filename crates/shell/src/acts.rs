@@ -46,7 +46,7 @@ impl T3Target {
             .map(|w| w.hwnd)
             .collect();
         let window = smooth_core::tasks::to_show(&windows, st.active);
-        let thread = explicit.or_else(|| st.busy_agents().first().map(|a| a.id.clone()));
+        let thread = explicit.or_else(|| st.task_rows().first().map(|a| a.id.clone()));
         Self { window, thread, launcher }
     }
 }
@@ -134,6 +134,15 @@ impl App {
             Act::OpenShots => self.open_shots(at.monitor),
             Act::StashCopy(id) => self.copy_item(id),
             Act::Sort(s) => self.sort_clips(s),
+            Act::ClipSource(token) => {
+                let query = smooth_core::stash::Query::parse(self.st.draft(Field::Clips));
+                let mut draft = TextBox::default();
+                draft.insert(&query.toggle_source(&token));
+                self.st.drafts.insert(Field::Clips, draft);
+                self.set_field(Some(Field::Clips));
+                self.dirty |= topic::EDIT;
+                self.edited(Field::Clips);
+            }
             Act::Edit(p) => self.draw_on(p),
             Act::StashPin(id) => {
                 if let Some(i) = self.st.stash.items.iter_mut().find(|i| i.id == id) {
@@ -416,7 +425,7 @@ mod tests {
         let look = util::SystemLook { transparency: true, animations: true, h24: true, locale: smooth_core::i18n::Locale::En };
         let mut st = State::new(Default::default(), look);
         st.cfg.alerts.agents = Agents::All;
-        st.agents = Some(vec![Agent { id: "live".into(), title: "Test".into(), project: String::new(), run: "run".into(), phase: Phase::Working }]);
+        st.agents = Some(vec![Agent { helper: false, provider: "T3 Code".into(), id: "live".into(), title: "Test".into(), project: String::new(), run: "run".into(), phase: Phase::Working }]);
         st
     }
     fn window(hwnd: isize, exe: &str) -> wins::Win {

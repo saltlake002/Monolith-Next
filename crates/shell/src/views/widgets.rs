@@ -4,7 +4,7 @@ use super::chrome::*;
 use crate::state::*;
 use crate::ui::*;
 use smooth_core::agents::{Agent, Phase};
-use smooth_core::config::{Agents, Count, Island, Seat};
+use smooth_core::config::{Count, Island, Seat};
 use smooth_core::date::{span, DAY};
 use smooth_core::i18n::{plural, tr};
 use smooth_core::usage::{seats, Plan, Window};
@@ -269,12 +269,7 @@ fn plan_height(p: &Plan, now: i64) -> f32 {
 }
 const TASK_H: f32 = 50.;
 fn live_threads(st: &State) -> Vec<&Agent> {
-    if st.cfg.alerts.agents == Agents::Off {
-        return Vec::new();
-    }
-    let mut rows: Vec<_> = st.agents.iter().flatten().filter(|a| !a.id.is_empty() && (a.phase.waits() || a.phase == Phase::Working)).collect();
-    rows.sort_by_key(|a| !a.phase.waits());
-    rows
+    st.task_rows()
 }
 fn limits_height(st: &State) -> f32 {
     let plans_h: f32 = plans(st).map(|p| plan_height(p, utc(st))).sum();
@@ -380,12 +375,18 @@ pub fn body(ui: &mut Ui, w: &What) {
         let mut row = line.inset(13., 2.);
         let title = if thread.title.is_empty() { "T3 Code" } else { &thread.title };
         let status = doing(thread.phase);
-        let color = if thread.phase.waits() { ui.c.warn } else { ui.c.good };
+        let color = match thread.phase {
+            Phase::Failed => ui.c.bad,
+            Phase::Approval => ui.c.warn,
+            Phase::Question => ui.c.accent,
+            _ => ui.c.good,
+        };
         let width = ui.p.measure(status, 12., 600).min(row.w * 0.50) + 8.;
         ui.right(status, row.cut_right(width), 12., 600, color);
         ui.text(title, row.cut_top(22.), 13., 600, ui.c.text);
-        ui.text(&thread.project, row, 11.5, 400, ui.c.dim);
-        ui.spot(line, title, 12., Act::Agent(thread.id.clone())).detail = format!("{} · {status}", thread.project);
+        let detail = if thread.project.is_empty() { thread.provider.clone() } else { format!("{} · {}", thread.provider, thread.project) };
+        ui.text(&detail, row, 11.5, 400, ui.c.dim);
+        ui.spot(line, title, 12., Act::Agent(thread.id.clone())).detail = format!("{detail} · {status}");
     }
     if plans(st).next().is_none() {
         let mut empty = a.cut_top(210.);
@@ -411,12 +412,13 @@ mod tests {
     #[test]
     fn task_list_prioritizes_requests_and_honors_privacy() {
         let mut st = example();
+        use smooth_core::config::Agents;
         st.cfg.alerts.agents = Agents::All;
         st.agents = Some(
             [Phase::Working, Phase::Idle, Phase::Done, Phase::Approval, Phase::Question]
                 .into_iter()
                 .enumerate()
-                .map(|(i, phase)| Agent { id: i.to_string(), title: String::new(), project: String::new(), run: String::new(), phase })
+                .map(|(i, phase)| Agent { helper: false, provider: "T3 Code".into(), id: i.to_string(), title: String::new(), project: String::new(), run: String::new(), phase })
                 .collect(),
         );
         assert_eq!(live_threads(&st).iter().map(|a| a.id.as_str()).collect::<Vec<_>>(), ["3", "4", "0"]);

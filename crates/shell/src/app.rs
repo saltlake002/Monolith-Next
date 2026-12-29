@@ -1082,6 +1082,7 @@ impl App {
             }
             Msg::Dragged => self.drag_on(),
             Msg::Taken(yes) => self.taken(yes),
+            Msg::PinSaved(result) => self.pin_saved(result),
             Msg::Icon(k, p) => {
                 // Whatever is still in use will be asked for again.
                 if st.icons.borrow().len() > 500 {
@@ -1392,6 +1393,7 @@ impl App {
             if game {
                 self.capture.cancel(false);
                 self.close(false);
+                self.drop_shot();
                 self.st.clear_notifications();
             } else {
                 self.take_over();
@@ -1576,7 +1578,7 @@ impl App {
             }
             if !self.screens[idx].edge_dwelling() {
                 let contact = r.cx() + (x - r.cx()).clamp(-100., 100.) * 0.14;
-                self.screens[idx].edge_dwell(self.motion, contact, r.w, Edge::DWELL.mul_f32(1. - 0.18 * self.edge.impact()));
+                self.screens[idx].edge_dwell(self.motion, contact, r.w, self.edge.dwell_remaining(now));
             }
         } else if intent.preview && self.desktop().available(id) {
             for (i, s) in self.screens.iter_mut().enumerate() {
@@ -2173,7 +2175,15 @@ mod start_tests {
         st.stats.activity = Some(Activity { active: 0, seconds: 0, attention: false, tokens: None });
         st.stats.tasks = Some(Tasks { phase: TaskPhase::Idle, codex: 0, gemini: 0, exhausted: 0, low: 0 });
         assert!(!st.ai_attention());
-        st.agents = Some(vec![smooth_core::agents::Agent { id: "t1".into(), title: "Waiting".into(), project: "Monolith".into(), run: "r1".into(), phase: smooth_core::agents::Phase::Approval }]);
+        st.agents = Some(vec![smooth_core::agents::Agent {
+            provider: "T3 Code".into(),
+            helper: false,
+            id: "t1".into(),
+            title: "Waiting".into(),
+            project: "Monolith".into(),
+            run: "r1".into(),
+            phase: smooth_core::agents::Phase::Approval,
+        }]);
         assert!(st.ai_attention());
     }
 }

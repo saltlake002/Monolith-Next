@@ -539,7 +539,7 @@ impl Editor {
         bgra
     }
 
-    fn liquid_capsule(&self, target: Area) -> (Area, Pixels) {
+    pub(super) fn liquid_capsule(&self, target: Area) -> (Area, Pixels) {
         let scale = self.scale();
         let pad = (32. * scale).ceil() as i32;
         let bounds = self.layout.bounds;
@@ -583,7 +583,9 @@ impl Editor {
                     gtext(p, err, rect(x0 + 14.0, 0.0, tw + 4.0, area.h), 12.5, 600, Align::Left, white);
                     return;
                 }
-                let items: &[(&str, &str)] = if self.layout.outputs.len() == 1 {
+                let items: &[(&str, &str)] = if self.snap_gen == 0 {
+                    &[("", "拖动框选原图"), ("Esc", "取消")]
+                } else if self.layout.outputs.len() == 1 {
                     if self.snap_levels > 1 {
                         &[("", "单击吸附"), ("滚轮", "切层级"), ("Tab", "跨屏"), ("Esc", "取消")]
                     } else {
@@ -625,10 +627,10 @@ impl Editor {
             for (act, label, r) in bar.buttons() {
                 let selected = act == Action::Pick(self.tool);
                 let hover = self.hover == Some(act);
-                let off = (act == Action::Undo && self.marks.is_empty()) || (act == Action::Redo && self.redo.is_empty());
+                let off = (act == Action::Scroll && (self.snap_gen == 0 || !self.marks.is_empty())) || (act == Action::Undo && self.marks.is_empty()) || (act == Action::Redo && self.redo.is_empty());
                 let primary = act == Action::Copy;
                 let cell = rect((r.x - bar.x) as f32 / k, 0., r.w as f32 / k, area.h);
-                let has_div = matches!(act, Action::Undo | Action::Ocr);
+                let has_div = matches!(act, Action::Undo | Action::Scroll);
                 if has_div {
                     p.fill(rect(cell.x + 0.5, area.cy() - 8.5, 1.0, 17.0), 0.5, white.alpha(0.15));
                 }
@@ -881,6 +883,8 @@ impl Editor {
             if let Some((_, label, _)) = edit::BUTTONS.iter().find(|(a, _, _)| *a == act) {
                 return match act {
                     Action::Ocr => "OCR 识别文字 (O)".into(),
+                    Action::Scroll if self.snap_gen == 0 => "贴图编辑不支持长截图".into(),
+                    Action::Scroll => "长截图 (L) · 向下滚动后按空格拼接".into(),
                     Action::Pin => "贴到桌面 (F3 / Ctrl+X)".into(),
                     Action::Copy => "复制到剪贴板 (Enter)".into(),
                     _ => (*label).to_string(),
@@ -1042,6 +1046,48 @@ impl Pin {
                 }
             }
             let _ = BitBlt(dc.1, 0, 0, w, h, Some(buf.dc), 0, 0, SRCCOPY);
+        }
+    }
+}
+
+impl Window {
+    // Clip rather than move a focused toolbar: a move to another DPI can
+    // synchronously enqueue WM_DPICHANGED and cancel the capture.
+    pub(super) fn scroll_region(&self, bar: Area, hidden: bool) -> bool {
+        unsafe {
+            let region = if hidden { CreateRectRgn(0, 0, 0, 0) } else { CreateRoundRectRgn(0, 0, bar.w + 1, bar.h + 1, bar.h, bar.h) };
+            if region.is_invalid() {
+                return false;
+            }
+            if SetWindowRgn(hwnd(self.0), Some(region), true) == 0 {
+                let _ = DeleteObject(region.into());
+                return false;
+            }
+            true
+        }
+    }
+    pub(super) fn scroll_bar(&self, bar: Area, glass: &Pixels, status: &str, height: u32, err: bool) {
+        let Ok(dc) = Dc::get(Some(hwnd(self.0))) else { return };
+        let Ok(buf) = Buffer::new(dc.1, bar.w, bar.h) else { return };
+        let bounds = Area { x: 0, y: 0, ..bar };
+        unsafe {
+            let dc0 = buf.dc;
+            paint_image(dc0, glass, bar.w, bar.h);
+            SetBkMode(dc0, TRANSPARENT);
+            let font = CreateFontW(-((bar.h * 3 / 10).max(12)), 0, 0, 0, 500, 0, 0, 0, DEFAULT_CHARSET, OUT_DEFAULT_PRECIS, CLIP_DEFAULT_PRECIS, CLEARTYPE_QUALITY, 0, w!("Microsoft YaHei UI"));
+            let old = SelectObject(dc0, font.into());
+            let unit = bar.w / 6;
+            text(dc0, Area { w: unit, ..bounds }, &format!("{} px", height), 0xb2eb71);
+            text(dc0, Area { x: unit, w: bar.w - 3 * unit, ..bounds }, status, if err { 0x8e9eff } else { 0xfafafa });
+            for (i, label) in [(2, "完成 ↵"), (1, "取消 Esc")] {
+                let pad = (bar.h / 8).max(1);
+                let b = Area { x: bar.w - i * unit + pad, y: pad, w: unit - pad * 2, h: bar.h - pad * 2 };
+                pill(dc0, b, if i == 2 { 0xf0eee9 } else { 0x38332f });
+                text(dc0, b, label, if i == 2 { 0x181414 } else { 0xffffff });
+            }
+            SelectObject(dc0, old);
+            let _ = DeleteObject(font.into());
+            let _ = BitBlt(dc.1, 0, 0, bar.w, bar.h, Some(dc0), 0, 0, SRCCOPY);
         }
     }
 }

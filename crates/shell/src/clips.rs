@@ -62,7 +62,92 @@ const SNIPPING: &str = "Microsoft.ScreenSketch_";
 /// How many large pictures stay in memory while the list is open.
 const LARGE: usize = 12;
 
+/// Additional cards in the current transient preview. Never restore a dismissed
+/// image from disk. ID zero is a distinct in-memory capture, not a stash key.
+#[derive(Default)]
+pub struct Deck {
+    cards: std::collections::VecDeque<(u64, Option<NativePreview>)>,
+    index: usize,
+    wheel: i32,
+}
+impl Deck {
+    pub fn counter(&self) -> Option<String> {
+        (!self.cards.is_empty()).then(|| format!("{}/{}", self.index + 1, self.cards.len() + 1))
+    }
+    fn push(&mut self, id: u64, preview: Option<NativePreview>, new_bytes: usize) {
+        self.cards.push_front((id, preview));
+        self.cards.rotate_right(self.index);
+        self.index = 0;
+        self.wheel = 0;
+        // One active card and at most four neighbours, subject to the pixel budget.
+        self.cards.truncate(4);
+        let mut bytes = new_bytes;
+        self.cards.retain(|(_, p)| {
+            let size = p.as_ref().map_or(0, |(image, b)| image.pixels().bgra.len() + b.bgra.len());
+            if bytes + size > 128 * 1024 * 1024 {
+                return false;
+            }
+            bytes += size;
+            true
+        });
+    }
+    fn turn(&mut self, delta: i32, id: &mut u64, preview: &mut Option<NativePreview>) -> bool {
+        if self.cards.is_empty() {
+            return false;
+        }
+        self.wheel = self.wheel.saturating_add(delta);
+        if self.wheel.abs_diff(0) < 120 {
+            return false;
+        }
+        let older = self.wheel < 0;
+        self.wheel %= 120;
+        let current = (*id, preview.take());
+        let len = self.cards.len() + 1;
+        if older {
+            self.cards.push_back(current);
+            (*id, *preview) = self.cards.pop_front().unwrap();
+            self.index = (self.index + 1) % len;
+        } else {
+            self.cards.push_front(current);
+            (*id, *preview) = self.cards.pop_back().unwrap();
+            self.index = (self.index + len - 1) % len;
+        }
+        true
+    }
+    fn retain(&mut self, keep: impl Fn(u64) -> bool) {
+        let mut newer = self.cards.len() - self.index;
+        let mut i = 0;
+        self.cards.retain(|(id, _)| {
+            let ok = *id == 0 || keep(*id);
+            if !ok && i < newer {
+                newer -= 1;
+            }
+            i += usize::from(ok);
+            ok
+        });
+        self.index = self.cards.len() - newer;
+    }
+}
+
 impl App {
+    fn stack_shot(&mut self, bytes: usize) {
+        if let Some(s) = self.st.shot {
+            self.st.deck.push(s.id, self.st.native.take(), bytes);
+        }
+    }
+    pub fn turn_shot(&mut self, delta: i32) {
+        if self.taking.is_some() || !matches!(self.grab, crate::input::Grab::None) {
+            return;
+        }
+        let st = &mut self.st;
+        let Some(shot) = st.shot.as_mut() else { return };
+        if st.deck.turn(delta, &mut shot.id, &mut st.native) {
+            shot.away = false;
+            shot.until = Instant::now() + AGAIN;
+            self.stop_flight();
+            self.dirty |= topic::PILL | topic::VIEW | topic::LISTS;
+        }
+    }
     /// Something was copied somewhere.
     pub fn copied(&mut self, c: Copied) {
         // A code that was just offered is already there.
@@ -119,6 +204,8 @@ impl App {
                 }
             }
         }
+        let st = &mut self.st;
+        st.deck.retain(|id| st.stash.get(id).is_some());
         if self.st.shot.is_some_and(|s| s.id != 0 && self.st.stash.get(s.id).is_none()) {
             self.drop_shot();
         }
@@ -359,13 +446,14 @@ impl App {
                 self.say("截图已复制", "历史队列繁忙，此次未保存");
             }
         }
-        if !self.st.cfg.alerts.shots || self.game {
+        if !self.st.cfg.alerts.shots || self.game || !self.visible {
             return;
         }
         let p = image.pixels();
         let k = (crate::jobs::BIG as f32 / p.w.max(p.h) as f32).min(1.);
         let p = p.shrink((p.w as f32 * k) as u32, (p.h as f32 * k) as u32);
         let b = Bitmap::new(p.w, p.h, p.bgra);
+        self.stack_shot(image.pixels().bgra.len() + b.bgra.len());
         self.st.native = Some((image, b.clone()));
         self.show_shot(0, b, Instant::now());
     }
@@ -378,6 +466,14 @@ impl App {
         if let Some(id) = self.st.stash.items.first().map(|i| i.id) {
             self.index_shot(id, source);
         }
+        if let Some(item) = self.st.stash.items.first() {
+            for (id, card) in &mut self.st.deck.cards {
+                if *id == 0 && card.as_ref().is_some_and(|(img, _)| image.ptr_eq(&Arc::downgrade(img))) {
+                    *id = item.id;
+                    return;
+                }
+            }
+        }
         let Some((current, b)) = &self.st.native else { return };
         if !image.ptr_eq(&Arc::downgrade(current)) {
             return;
@@ -387,11 +483,14 @@ impl App {
         if let Some(s) = self.st.shot.as_mut().filter(|s| s.id == 0) {
             self.st.icons.borrow_mut().insert(format!("{BIG}{path}"), Some(b.clone()));
             s.id = item.id;
+            if let Some(t) = self.taking.as_mut().filter(|t| t.id == 0 && t.face.as_ref().is_some_and(|p| Rc::ptr_eq(p, b))) {
+                t.id = item.id;
+            }
             self.dirty |= topic::PILL | topic::LISTS;
         }
     }
     fn offer(&mut self, id: u64, p: Pixels) {
-        if !self.st.cfg.alerts.shots || self.game {
+        if !self.st.cfg.alerts.shots || self.game || !self.visible {
             return;
         }
         let Some(path) = self.st.stash.get(id).and_then(|i| i.face()).map(str::to_string) else { return };
@@ -399,6 +498,7 @@ impl App {
         if !self.shots.accept(id, now) {
             return;
         }
+        self.stack_shot(0);
         self.st.native = None;
         let b = Bitmap::new(p.w, p.h, p.bgra);
         self.st.icons.borrow_mut().insert(format!("{BIG}{path}"), Some(b.clone()));
@@ -452,7 +552,7 @@ impl App {
     pub fn shot_expires(&mut self) {
         let now = Instant::now();
         let Some(s) = self.st.shot.filter(|s| s.until <= now) else { return };
-        let looking = self.panel() == Some(&What::Shot) || self.taking.is_some() || matches!(self.hover, Some((_, Slot::Bar(Island::Shot | Island::Pill), _)));
+        let looking = self.capture.editing() || self.panel() == Some(&What::Shot) || self.taking.is_some() || matches!(self.hover, Some((_, Slot::Bar(Island::Shot | Island::Pill), _)));
         if looking {
             self.st.shot = Some(Shot { until: now + LINGER, ..s });
         } else {
@@ -460,6 +560,7 @@ impl App {
         }
     }
     pub fn drop_shot(&mut self) {
+        self.st.deck = Deck::default();
         self.st.native = None;
         if self.st.shot.take().is_some() {
             self.stop_flight();
@@ -486,20 +587,33 @@ impl App {
     // Dragging it into another program.
 
     pub fn take_out(&mut self, id: u64, scale: f32) {
-        let Some(item) = self.st.stash.get(id).cloned() else { return };
-        let load = match &item.kind {
-            StashKind::Text(t) | StashKind::Code { code: t, .. } => Load::Text(t.clone()),
-            StashKind::Files(f) => Load::Files(f.clone()),
-            StashKind::Image(p) => Load::Files(vec![p.clone()]),
+        let item = self.st.stash.get(id).cloned();
+        let (load, face) = if id == 0 {
+            let Some((image, b)) = &self.st.native else {
+                win::capture(None);
+                return;
+            };
+            (Load::Image(image.clone()), Some(b.clone()))
+        } else {
+            let Some(item) = &item else {
+                win::capture(None);
+                return;
+            };
+            let load = match &item.kind {
+                StashKind::Text(t) | StashKind::Code { code: t, .. } => Load::Text(t.clone()),
+                StashKind::Files(f) => Load::Files(f.clone()),
+                StashKind::Image(p) => Load::Files(vec![p.clone()]),
+            };
+            // What hangs on the pointer: the picture, or a scrap with the text or the name on it.
+            let face = item.face().and_then(|p| [BIG, "preview:"].iter().find_map(|k| self.st.icons.borrow().get(&format!("{k}{p}")).cloned().flatten()));
+            (load, face)
         };
-        // What hangs on the pointer: the picture, or a scrap with the text or the name on it.
-        let face = item.face().and_then(|p| [BIG, "preview:"].iter().find_map(|k| self.st.icons.borrow().get(&format!("{k}{p}")).cloned().flatten()));
         let (w, h) = match &face {
             Some(b) => {
                 let k = (200.0 / b.w as f32).min(150.0 / b.h as f32).min(1.0);
                 ((b.w as f32 * k).max(24.0), (b.h as f32 * k).max(24.0))
             }
-            None => ((self.gfx.shared.measure(&clips::title(&item), 13.0, 400, None).0 + 62.0).clamp(90.0, 280.0), 44.0),
+            None => ((self.gfx.shared.measure(&clips::title(item.as_ref().unwrap()), 13.0, 400, None).0 + 62.0).clamp(90.0, 280.0), 44.0),
         };
         let (pw, ph) = ((w * scale).ceil() as u32, (h * scale).ceil() as u32);
         let (st, monitor) = (&self.st, self.st.monitor);
@@ -511,13 +625,14 @@ impl App {
                     p.stroke(a, 12.0, 1.0, st.pal.line);
                 }
                 None => {
+                    let Some(item) = item.as_ref() else { return };
                     let mut ui = Ui::new(p, st, crate::ui::Ctx { monitor, w, h });
                     let c = ui.c;
                     ui.p.fill(a, 13.0, smooth_core::color::rgb(0x26262b));
                     let mut r = a.inset(7.0, 7.0);
-                    clips::tile(&ui, &item, r.cut_left(30.0), 9.0);
+                    clips::tile(&ui, item, r.cut_left(30.0), 9.0);
                     r.cut_left(9.0);
-                    ui.text(&clips::title(&item), rect(r.x, r.y, r.w, r.h), 13.0, 400, c.text);
+                    ui.text(&clips::title(item), rect(r.x, r.y, r.w, r.h), 13.0, 400, c.text);
                     ui.out = Default::default();
                 }
             }
@@ -576,7 +691,7 @@ impl App {
     pub fn taken(&mut self, yes: bool) {
         let Some(t) = self.taking.take() else { return };
         self.cancel(Tick::Level);
-        let shot = self.st.shot.filter(|s| s.id == t.id);
+        let shot = self.st.shot.filter(|s| s.id == t.id && (s.id != 0 || self.st.native.as_ref().is_some_and(|(_, b)| t.face.as_ref().is_some_and(|v| Rc::ptr_eq(v, b)))));
         // A screenshot nobody wanted returns to the pill.
         let back = t.face.filter(|_| shot.is_some() && !yes && !self.motion.flight().is_zero());
         for s in &mut self.screens {
@@ -593,4 +708,29 @@ impl App {
         }
         self.aside();
     }
+}
+
+#[test]
+fn shot_deck_resets_order_after_browsing_and_prunes_deleted_cards() {
+    let mut d = Deck::default();
+    for i in 1..=6 {
+        d.push(i, None, 0);
+    }
+    let mut id = 7;
+    let mut p = None;
+    assert_eq!(d.counter().as_deref(), Some("1/5"));
+    assert!(!d.turn(-60, &mut id, &mut p));
+    assert!(d.turn(-60, &mut id, &mut p));
+    assert_eq!(id, 6);
+    assert!(d.turn(-120, &mut id, &mut p));
+    d.retain(|n| n != 7 && n != 3);
+    assert_eq!(d.counter().as_deref(), Some("2/3"));
+    d.push(id, p.take(), 0);
+    id = 8;
+    for expected in [6, 5, 4, 8] {
+        assert!(d.turn(-120, &mut id, &mut p));
+        assert_eq!(id, expected);
+    }
+    assert!(d.turn(120, &mut id, &mut p));
+    assert_eq!(id, 4);
 }

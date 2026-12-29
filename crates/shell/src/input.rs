@@ -23,6 +23,7 @@ pub enum Grab {
         slot: Slot,
         place: Place,
         label: String,
+        thread: Option<String>,
         button: Button,
         x: f32,
         y: f32,
@@ -151,6 +152,7 @@ impl App {
         let rest = if calling { 700 } else { 360 };
         if self.soft {
             let switching = match &spot {
+                Some((Act::OpenAgentTool, _)) if matches!(hit, Some((_, Slot::Bar(Island::Ai), _))) && self.st.task_rows().len() > 1 && self.panel() != Some(&What::Widget(Island::Ai)) => Some(240),
                 Some((Act::Toggle(What::Music), _)) if self.panel() != Some(&What::Music) => Some(160),
                 Some((Act::Open(What::Shot), _)) if self.panel() != Some(&What::Shot) => Some(140),
                 Some((Act::Toggle(What::Control), _)) if self.panel() != Some(&What::Control) => Some(180),
@@ -169,6 +171,8 @@ impl App {
             } else if spot.as_ref().is_some_and(|s| s.1.is_some()) {
                 self.after(Tick::Tip, rest);
             }
+        } else if self.shown.panel.is_none() && matches!(hit, Some((_, Slot::Bar(Island::Ai), _))) && matches!(spot, Some((Act::OpenAgentTool, _))) && self.st.task_rows().len() > 1 {
+            self.after(Tick::Tip, 240);
         } else if self.shown.panel.is_none() && matches!(spot, Some((Act::Open(What::Shot), _))) {
             // Long enough for a pointer that only passes by.
             self.after(Tick::Tip, 140);
@@ -197,6 +201,9 @@ impl App {
         let Some((s, r)) = self.screens[n].spot(slot, place).map(|(s, r)| (s.clone(), r)) else { return };
         let mon = self.screens[n].m.id;
         let can_soft = self.shown.panel.is_none() || self.soft;
+        if can_soft && matches!(slot, Slot::Bar(Island::Ai)) && matches!(s.act, Act::OpenAgentTool) && self.st.task_rows().len() > 1 && self.panel() != Some(&What::Widget(Island::Ai)) {
+            return self.open_soft(What::Widget(Island::Ai), mon, r);
+        }
         if can_soft && matches!(s.act, Act::Open(What::Shot)) && self.panel() != Some(&What::Shot) {
             return self.open_soft(What::Shot, mon, r);
         }
@@ -260,7 +267,21 @@ impl App {
                     self.squeeze(n, slot, true);
                 }
                 self.feel(n, slot, place, Some((x, y)));
-                Grab::Press { win: h, slot, place, label: spot.label.clone(), button, x, y, take: spot.take }
+                Grab::Press {
+                    win: h,
+                    slot,
+                    place,
+                    label: spot.label.clone(),
+                    thread: match &spot.act {
+                        Act::Agent(id) => Some(id.clone()),
+                        Act::OpenAgentTool => self.st.task_rows().first().map(|a| a.id.clone()),
+                        _ => None,
+                    },
+                    button,
+                    x,
+                    y,
+                    take: spot.take,
+                }
             }
         };
     }
@@ -289,18 +310,25 @@ impl App {
         let grab = std::mem::replace(&mut self.grab, Grab::None);
         win::capture(None);
         match grab {
-            Grab::Press { win, slot, place, label, button: b, .. } if win == h && b == button => {
+            Grab::Press { win, slot, place, label, thread, button: b, .. } if win == h && b == button => {
                 self.squeeze(n, slot, false);
                 self.feel(n, slot, place, None);
                 let hit = self.screens[n].hit(&self.st, x, y);
                 let Some((spot, from)) = self.screens[n].spot(slot, place).map(|(s, r)| (s.clone(), r)) else { return };
                 // The page may have changed in the meantime; then this is a different button.
-                if hit != Some((slot, Some(place))) || spot.label != label {
+                let latched = thread.is_some() && button == Button::Left && matches!(spot.act, Act::OpenAgentTool | Act::Agent(_));
+                if hit != Some((slot, Some(place))) || (!latched && (thread.is_some() && button == Button::Left || spot.label != label)) {
                     return;
                 }
                 let at = At { monitor, slot, from, x, y };
                 match button {
-                    Button::Left => self.act(spot.act, at),
+                    Button::Left => {
+                        if let Some(id) = thread.filter(|_| matches!(spot.act, Act::Agent(_) | Act::OpenAgentTool)) {
+                            self.act(Act::Agent(id), at);
+                        } else {
+                            self.act(spot.act, at);
+                        }
+                    }
                     Button::Right => {
                         // The menu is about this one, so the card next to the results should be too.
                         if let Act::Result(i) = spot.act {
@@ -373,6 +401,10 @@ impl App {
         let Some(n) = self.index(h) else { return };
         let (x, y) = self.screens[n].point(x, y);
         let Some((slot, _)) = self.screens[n].hit(&self.st, x, y) else { return };
+        if matches!(self.screens[n].surface(slot).map(|s| &s.what), Some(What::Shot | What::Island(Island::Shot))) {
+            self.turn_shot(delta);
+            return;
+        }
         let bar = matches!(self.screens[n].surface(slot).map(|s| &s.what), Some(What::Island(Island::Pill)));
         if bar {
             // Fine wheels send many small steps.

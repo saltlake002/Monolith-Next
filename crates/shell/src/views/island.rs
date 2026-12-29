@@ -115,10 +115,30 @@ fn live(st: &State) -> bool {
 
 /// Whether the dedicated right-hand AI satellite island should split out.
 pub fn ai_satellite_active(st: &State) -> bool {
-    live(st) || !st.busy_agents().is_empty()
+    live(st) || !st.busy_agents().is_empty() || st.task_rows().iter().any(|a| a.phase == smooth_core::agents::Phase::Failed)
 }
 
-fn agent(st: &State) -> &'static str {
+fn task_color(st: &State, attention: bool) -> Color {
+    use smooth_core::agents::Phase;
+    match st.task_rows().first().map(|a| a.phase) {
+        Some(Phase::Failed) => smooth_core::color::rgb(0xff726a),
+        Some(Phase::Question) => smooth_core::color::rgb(0x75caff),
+        Some(Phase::Approval) => ink_warn(),
+        _ if attention => ink_warn(),
+        _ => ink_live(),
+    }
+}
+fn agent(st: &State) -> &str {
+    let tasks = st.task_rows();
+    if let Some(first) = tasks.first() {
+        if tasks.len() == 1 {
+            return &first.provider;
+        }
+        if tasks.iter().all(|a| a.provider.starts_with("Gemini")) {
+            return "Gemini";
+        }
+        return "AI";
+    }
     match st.stats.tasks {
         Some(t) if t.codex > 0 && t.gemini > 0 => "Codex + Gemini",
         Some(t) if t.codex > 0 => "Codex",
@@ -129,8 +149,8 @@ fn agent(st: &State) -> &'static str {
 }
 
 fn phase(st: &State) -> &'static str {
-    if let Some(a) = st.busy_agents().first() {
-        if a.phase.waits() {
+    if let Some(a) = st.task_rows().first() {
+        if a.phase.waits() || a.phase == smooth_core::agents::Phase::Failed {
             return bar::doing(a.phase);
         }
     }
@@ -144,6 +164,13 @@ fn phase(st: &State) -> &'static str {
 }
 
 fn elapsed(st: &State) -> String {
+    let rows = st.task_rows();
+    if rows.len() > 1 {
+        return format!("×{}", rows.len());
+    }
+    if rows.first().is_some_and(|a| a.phase.waits() || a.phase == smooth_core::agents::Phase::Failed) {
+        return String::new();
+    }
     let Some(a) = st.stats.activity.filter(|a| a.active > 0) else { return String::new() };
     let s = a.seconds;
     if s < 3600 {
@@ -274,7 +301,7 @@ fn draw_ai_island(ui: &mut Ui) {
     let (st, r) = (ui.st, ui.p.area());
     let who = agent(st);
     let mut tip_parts: Vec<String> = Vec::new();
-    if let Some(thread) = st.busy_agents().first().filter(|t| !t.title.is_empty()) {
+    if let Some(thread) = st.task_rows().first().filter(|t| !t.title.is_empty()) {
         tip_parts.push(thread.title.clone());
     } else {
         tip_parts.push(format!("{who} · {}", phase(st)));
@@ -289,7 +316,7 @@ fn draw_ai_island(ui: &mut Ui) {
     spot.glow = None;
 
     let attention = st.ai_attention();
-    let col = if attention { ink_warn() } else { ink_live() };
+    let col = task_color(st, attention);
     let mut a = r.inset(12.0, 0.0);
     let lead = a.cut_left(16.0);
     orb(ui, lead.cx(), lead.cy(), col, true);
@@ -316,7 +343,7 @@ fn draw_shot_island(ui: &mut Ui) {
     let (st, r) = (ui.st, ui.p.area());
     let s = ui.spot(r, tr("Screenshot"), r.h / 2.0, Act::Open(What::Shot));
     let id = st.shot.map(|s| s.id).filter(|&id| id != 0);
-    s.take = id;
+    s.take = id.or_else(|| st.native.as_ref().map(|_| 0));
     s.alt = id.map_or(Act::Open(What::Menu(Menu::Bar)), |id| Act::Open(What::Menu(Menu::Stash(id))));
     s.glow = None;
     bar::draw_shot_pill(ui);
@@ -491,13 +518,7 @@ fn ai_cards(ui: &mut Ui, status_r: Rect, quota_r: Rect) {
     platter(ui, status_r, R_PLATTER);
     let hot = st.ai_attention();
     let active = ai_satellite_active(st);
-    let col = if hot {
-        ink_warn()
-    } else if active {
-        ink_live()
-    } else {
-        INK_PRIMARY.alpha(0.75)
-    };
+    let col = if hot || active { task_color(st, hot) } else { INK_PRIMARY.alpha(0.75) };
     let mut a = status_r.inset(13.0, 10.0);
     let mut top = a.cut_top(20.0);
     let dot_r = top.cut_left(14.0);
@@ -517,7 +538,7 @@ fn ai_cards(ui: &mut Ui, status_r: Rect, quota_r: Rect) {
     let mid = a.cut_top(18.0);
     ltext(ui, phase(st), mid, 12.0, 500, if hot { ink_warn() } else { dim_txt });
 
-    let bottom_text = if let Some(thread) = st.busy_agents().first().filter(|t| !t.title.is_empty()) {
+    let bottom_text = if let Some(thread) = st.task_rows().first().filter(|t| !t.title.is_empty()) {
         thread.title.clone()
     } else if let Some(n) = st.stats.activity.and_then(|act| act.tokens) {
         let value = if n >= 1_000_000 {
@@ -841,7 +862,8 @@ mod tests {
 
         // Dedicated satellites: AI (jumps straight to tool), Music (opens mini player), Shot (drags & previews).
         let mut sat = base_state();
-        sat.agents = Some(vec![Agent { id: "thread-1".into(), title: "Fix layout".into(), project: "Monolith".into(), run: "run-1".into(), phase: Phase::Question }]);
+        sat.agents =
+            Some(vec![Agent { helper: false, provider: "T3 Code".into(), id: "thread-1".into(), title: "Fix layout".into(), project: "Monolith".into(), run: "run-1".into(), phase: Phase::Question }]);
         sat.track = Some(mock_track());
         sat.stash.push(StashKind::Image("C:\\shot.png".into()), 0, Some(Picture { w: 160, h: 90, bytes: 1, shot: true }));
         let id = sat.stash.items[0].id;
@@ -878,7 +900,7 @@ mod tests {
         let ctx = Ctx { monitor: 0, w: 1920.0, h: 1080.0 };
         let mut st = base_state();
         st.cfg.alerts.agents = smooth_core::config::Agents::All;
-        st.agents = Some(vec![Agent { id: "live".into(), title: "Running task".into(), project: "Test".into(), run: "run".into(), phase: Phase::Working }]);
+        st.agents = Some(vec![Agent { helper: false, provider: "T3 Code".into(), id: "live".into(), title: "Running task".into(), project: "Test".into(), run: "run".into(), phase: Phase::Working }]);
         st.stats.tasks = Some(monolith_bridge::Tasks { phase: monolith_bridge::TaskPhase::Thinking, codex: 1, ..Default::default() });
         let spots = render_island(&gfx, ctx, &st, Island::Ai, 38.0)?;
         let (w, h) = island_size(&st, &gfx.shared, Island::Ai);
@@ -896,7 +918,8 @@ mod tests {
     #[test]
     fn ai_and_media_split_out_without_hijacking_the_anchor_pill() {
         let mut st = base_state();
-        st.agents = Some(vec![Agent { id: "thread-1".into(), title: "Fix".into(), project: "Monolith".into(), run: "run-1".into(), phase: Phase::Question }]);
+        st.agents =
+            Some(vec![Agent { helper: false, provider: "T3 Code".into(), id: "thread-1".into(), title: "Fix".into(), project: "Monolith".into(), run: "run-1".into(), phase: Phase::Question }]);
         assert!(ai_satellite_active(&st));
         assert_eq!(legacy_state(&st), None, "AI uses its own satellite island instead of hijacking the anchor pill");
 
