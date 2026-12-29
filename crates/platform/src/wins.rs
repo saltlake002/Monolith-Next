@@ -3,7 +3,7 @@ use crate::util::{file_stem, hwnd, id, process_path, reg_keys, reg_text, text};
 use crate::Post;
 use std::cell::{Cell, RefCell};
 use std::collections::HashMap;
-use std::sync::atomic::{AtomicBool, Ordering::Relaxed};
+use std::sync::atomic::{AtomicBool, AtomicU32, Ordering::Relaxed};
 use std::time::{Duration, Instant};
 use windows::core::*;
 use windows::Win32::Foundation::*;
@@ -312,8 +312,22 @@ pub enum Change {
     Moved,
 }
 
-/// Report `Change::Moved` as well.
-pub static FOLLOW: AtomicBool = AtomicBool::new(false);
+static FOLLOW: AtomicBool = AtomicBool::new(false);
+static WATCHER: AtomicU32 = AtomicU32::new(0);
+const REFRESH_FOLLOW: u32 = WM_APP + 1;
+
+/// Hooks must be changed on the thread that installed them. Foreground
+/// changes alone miss both lock/unlock and borderless fullscreen toggles.
+pub fn follow_moves(enabled: bool) {
+    if FOLLOW.swap(enabled, std::sync::atomic::Ordering::SeqCst) == enabled {
+        return;
+    }
+    let thread = WATCHER.load(std::sync::atomic::Ordering::SeqCst);
+    if thread != 0 {
+        let _ = unsafe { PostThreadMessageW(thread, REFRESH_FOLLOW, WPARAM(0), LPARAM(0)) };
+    }
+}
+
 /// While a window is dragged it moves with every step of the mouse; this often is enough.
 const MOVES: Duration = Duration::from_millis(50);
 
@@ -337,6 +351,9 @@ pub fn watch(post: Post<Change>) {
             // It may be on another screen now, which changes the list.
             EVENT_SYSTEM_MOVESIZEEND => Change::List,
             EVENT_OBJECT_LOCATIONCHANGE => {
+                if !FOLLOW.load(Relaxed) {
+                    return;
+                }
                 let now = Instant::now();
                 if unsafe { GetAncestor(h, GA_ROOT) } != h || MOVED.get().is_some_and(|t| now - t < MOVES) {
                     return;
@@ -358,7 +375,7 @@ pub fn watch(post: Post<Change>) {
             if let Some(old) = FOLLOWED.take() {
                 let _ = UnhookWinEvent(old);
             }
-            if FOLLOW.load(Relaxed) {
+            if FOLLOW.load(std::sync::atomic::Ordering::SeqCst) {
                 let thread = GetWindowThreadProcessId(h, None);
                 if thread != 0 {
                     let e = EVENT_OBJECT_LOCATIONCHANGE;
@@ -377,11 +394,19 @@ pub fn watch(post: Post<Change>) {
         ] {
             SetWinEventHook(a, b, None, Some(hook), 0, 0, WINEVENT_OUTOFCONTEXT | WINEVENT_SKIPOWNPROCESS);
         }
-        follow(GetForegroundWindow());
         let mut m = MSG::default();
+        // Publish the id only when PostThreadMessage can reach the queue.
+        let _ = PeekMessageW(&mut m, None, 0, 0, PM_NOREMOVE);
+        WATCHER.store(GetCurrentThreadId(), std::sync::atomic::Ordering::SeqCst);
+        follow(GetForegroundWindow());
         while GetMessageW(&mut m, None, 0, 0).0 > 0 {
-            DispatchMessageW(&m);
+            if m.hwnd.is_invalid() && m.message == REFRESH_FOLLOW {
+                follow(GetForegroundWindow());
+            } else {
+                DispatchMessageW(&m);
+            }
         }
+        WATCHER.store(0, std::sync::atomic::Ordering::SeqCst);
     });
 }
 

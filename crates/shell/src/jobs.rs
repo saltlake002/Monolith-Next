@@ -20,7 +20,7 @@ use windows::Win32::UI::WindowsAndMessaging::PostMessageW;
 /// Everything that arrives from other threads.
 pub enum Msg {
     StartCompanion,
-    Track(Option<os::media::Track>),
+    Track(u64, Option<os::media::Track>),
     Levels([f32; os::audio::BANDS]),
     Sound(os::audio::Sound),
     Notes(os::notify::Event),

@@ -118,6 +118,8 @@ pub struct Glass {
     material: Cell<Option<(f32, bool, crate::optics::Tone)>>,
     profile: Cell<Option<(f32, f32, f32, bool)>>,
     light: RefCell<Option<CompositionRadialGradientBrush>>,
+    lit: Cell<bool>,
+    pull: Cell<(i8, i8)>,
     shadow: SpriteVisual,
     rim: ShapeVisual,
     /// Clipped to the shape; its origin is the overlay's origin.
@@ -219,6 +221,8 @@ impl Glass {
             material: Cell::new(None),
             profile: Cell::new(None),
             light: RefCell::new(None),
+            lit: Cell::new(false),
+            pull: Cell::new((0, 0)),
             shadow,
             rim,
             content,
@@ -330,7 +334,9 @@ impl Glass {
         // Never drop backdrop opacity below 1.0: raw unblurred background text must never bleed through.
         self.backdrop.SetOpacity(1.)?;
         self.tint.SetOpacity(1.)?;
-        self.reflection.SetIsVisible(false)?;
+        self.reflection.SetIsVisible(clear)?;
+        self.lit.set(false);
+        fade(&self.reflection, None, 0., Duration::ZERO, Duration::ZERO)?;
         self.light.replace(None);
         if clear {
             let white = Color::WHITE;
@@ -349,7 +355,6 @@ impl Glass {
                 }
                 self.reflection.SetBrush(&light)?;
                 self.light.replace(Some(light));
-                self.reflect(None)?;
             }
         } else {
             self.rim.SetIsVisible(true)?;
@@ -367,17 +372,33 @@ impl Glass {
         self.shadow.StartAnimation(h!("Size"), &expr(&HSTRING::from(format!("Vector2(g.w + {}, g.h + {})", r * 2.0, r * 2.0)))?)
     }
 
-    pub fn reflect(&self, point: Option<(f32, f32)>) -> Result<()> {
+    pub fn reflect(&self, point: Option<(f32, f32)>, compact: bool, spring: Option<Spring>) -> Result<()> {
         if let Some(brush) = self.light.borrow().as_ref() {
-            match point {
-                Some((x, y)) => {
-                    brush.SetEllipseCenter(Vector2 { X: x, Y: y })?;
-                    self.reflection.SetIsVisible(true)?;
-                }
-                None => {
-                    self.reflection.SetIsVisible(false)?;
-                }
+            let lit = point.is_some();
+            if self.lit.replace(lit) != lit {
+                let ms = if lit { 85 } else { 155 };
+                fade(&self.reflection, None, if lit { 1. } else { 0. }, if spring.is_some() { Duration::from_millis(ms) } else { Duration::ZERO }, Duration::ZERO)?;
             }
+            if let Some((x, y)) = point {
+                // The reflection travels up the curved sides as it approaches a bevel.
+                let edge = (2. * x - 1.).powi(2);
+                brush.SetEllipseCenter(Vector2 { X: 0.04 + 0.92 * x, Y: (0.09 + 0.82 * y - 0.16 * edge).max(0.) })?;
+            }
+        }
+        let pull = point.filter(|_| compact && spring.is_some() && !self.pressed.get()).map_or((0, 0), |(x, y)| (((x - 0.5) * 8.).round() as i8, ((y - 0.5) * 4.).round() as i8));
+        self.magnet(pull, spring)
+    }
+
+    // Quantize only the spring targets. The compositor interpolates the motion
+    // without a per-frame layout, hit-region change or refraction rebuild.
+    fn magnet(&self, pull: (i8, i8), spring: Option<Spring>) -> Result<()> {
+        let was = self.pull.replace(pull);
+        let k = self.material.get().map_or(1., |m| m.0);
+        if pull.0 != was.0 {
+            go(&self.root, h!("Offset.X"), None, pull.0 as f32 * 0.40 * k, spring, Duration::ZERO)?;
+        }
+        if pull.1 != was.1 {
+            go(&self.root, h!("Offset.Y"), None, pull.1 as f32 * 0.36 * k, spring, Duration::ZERO)?;
         }
         Ok(())
     }
@@ -528,7 +549,9 @@ impl Glass {
             self.clear_refraction();
             return Ok(());
         }
-        if self.rays.borrow().as_ref().is_some_and(|(target, rays)| *target != shape || rays.generation != self.gfx.generation()) {
+        // The worker tracks translation via view revisions. Local lens taps and
+        // blur textures are independent of the screen origin.
+        if self.rays.borrow().as_ref().is_some_and(|(target, rays)| target.rect.w != r.w || target.rect.h != r.h || target.radius != shape.radius || rays.generation != self.gfx.generation()) {
             self.clear_refraction();
         }
         let mut slot = self.rays.borrow_mut();
@@ -536,7 +559,8 @@ impl Glass {
             let subs = self.sub_lenses.borrow();
             *slot = Some((shape, crate::optics::Refraction::new(&self.gfx, &self.refract_layer, shape, &subs, k, tone)?));
         }
-        if let Some((_, sample)) = slot.as_mut() {
+        if let Some((target, sample)) = slot.as_mut() {
+            *target = shape;
             if sample.update(output, output.left + r.x.round() as i32, output.top + r.y.round() as i32, request)? {
                 if let Some(v) = sample.visual() {
                     self.follow_outline(v, shape)?;
@@ -556,6 +580,11 @@ impl Glass {
         let now = Instant::now();
         let was = self.target();
         if (s.rect.w, s.rect.h) != (was.rect.w, was.rect.h) {
+            self.magnet((0, 0), spring)?;
+            if let Some(light) = self.light.borrow().as_ref() {
+                let k = self.material.get().map_or(1., |m| m.0);
+                light.SetEllipseRadius(Vector2 { X: (128. * k / s.rect.w.max(1.)).clamp(0.24, 0.78), Y: (108. * k / s.rect.h.max(1.)).clamp(0.22, 0.94) })?;
+            }
             let next_area = s.rect.w * s.rect.h;
             let prev_area = was.rect.w * was.rect.h;
             self.shrinking.set(next_area < prev_area);
@@ -606,6 +635,7 @@ impl Glass {
         scale(&self.root, None, 1.0, None, Duration::ZERO)
     }
     pub fn hide(&self) -> Result<()> {
+        self.reflect(None, false, None)?;
         self.clear_refraction();
         self.visible.set(false);
         self.fade_until.set(None);
@@ -613,6 +643,9 @@ impl Glass {
     }
     /// Give way a little under the finger.
     pub fn press(&self, down: bool, on: Option<Spring>) -> Result<()> {
+        if down {
+            self.magnet((0, 0), on)?;
+        }
         if self.pressed.replace(down) == down {
             return Ok(());
         }

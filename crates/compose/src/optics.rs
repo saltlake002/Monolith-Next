@@ -48,6 +48,7 @@ impl Tone {
     fn adapted(mut self, raw: &[u8], stride: usize, height: usize) -> Self {
         let mut light = 0.;
         let mut detail = 0.;
+        let mut highlights = 0.;
         let pixels = raw.as_chunks::<4>().0;
         let luma = |p: [u8; 4]| (p[2] as f32 * 0.2126 + p[1] as f32 * 0.7152 + p[0] as f32 * 0.0722) / 255.;
         for y in 0..12 {
@@ -56,10 +57,13 @@ impl Tone {
                 let col = (x * 2 + 1) * stride / 48;
                 let l = luma(pixels[row + col]);
                 light += l;
-                detail += (l - luma(pixels[row + (col + 3).min(stride - 1)])).abs();
+                let dx = (l - luma(pixels[row + (col + 3).min(stride - 1)])).abs();
+                let dy = (l - luma(pixels[(row + 3 * stride).min((height - 1) * stride) + col])).abs();
+                detail += dx.max(dy);
+                highlights += smooth((l - 0.73) / 0.24);
             }
         }
-        let bright = smooth((light / 288. - 0.42) / 0.50);
+        let bright = smooth((light / 288. - 0.42) / 0.50).max(0.78 * highlights / 288.);
         let busy = smooth((detail / 288. - 0.025) / 0.18);
         self.scale *= 1. - 0.095 * bright - 0.065 * busy;
         self.ceiling -= 0.095 * bright + 0.045 * busy;
@@ -282,9 +286,11 @@ fn lens_rows(frame: FullFrame, radius: f32, sub_lenses: &[Shape], k: f32, start:
     let gw = w + 2;
     let gh = (end + 5).min(h + 2) - origin;
     let mut z_map = vec![0.0_f32; gw * gh];
-    let meniscus_w = if small_capsule { (12.5 * k).min(r * 0.88) } else { (22.0 * k).min(r * 0.82) };
-    let outer_height = if small_capsule { 11.5 * k } else { 15.0 * k };
-    let dome_height = if small_capsule { 1.8 * k } else { 3.2 * k };
+    // Small popovers shouldn't carry the full control centre's bevel.
+    let depth = smooth((w.min(h) as f32 / k - 64.) / 348.);
+    let meniscus_w = ((12.5 + 9.5 * depth) * k).min(r * (0.88 - 0.06 * depth));
+    let outer_height = (11.5 + 3.5 * depth) * k;
+    let dome_height = (1.8 + 1.4 * depth) * k;
     let inv_mw = 1.0 / meniscus_w.max(1.0);
     let inv_dome_fade = 1.0 / (3.5 * k.max(1.0));
 
@@ -755,11 +761,28 @@ fn eval_lens_pixels(taps: &[LensTap], crisp: &[u8], mid: &[u8], deep: &[u8], str
         }
         let gx = tap.gx16 as i32;
         let gy = tap.gy16 as i32;
-        let cx = tap.cx16 as i32;
-        let cy = tap.cy16 as i32;
-
-        // Continuous trilinear optical diffusion across crisp (0.0) -> mid (0.5) -> deep (1.0).
-        let bm = tap.blur_mix as f32 * (2.0 / 255.0);
+        let mut cx = tap.cx16 as i32;
+        let mut cy = tap.cy16 as i32;
+        // Suppress coloured double edges on sharp, nearly neutral glyphs.
+        // Keep the same integer attenuation in glass.hlsl.
+        let mut bm = tap.blur_mix as f32 * (2.0 / 255.0);
+        if cx != 0 || cy != 0 {
+            let index = |x: i32, y: i32| (((y >> 4).clamp(0, max_y) * stride + (x >> 4).clamp(0, max_x)) * 4) as usize;
+            let at = index(gx, gy);
+            let [b, g, r] = [mid[at], mid[at + 1], mid[at + 2]];
+            let neutral = (64 - (b.max(g).max(r) - b.min(g).min(r)) as i32).clamp(0, 32);
+            if neutral > 0 {
+                let luma = |p: &[u8], j: usize| (p[j] as i32 + 2 * p[j + 1] as i32 + p[j + 2] as i32) / 4;
+                let base = luma(mid, at);
+                let contrast = |j| (luma(crisp, j) - base).abs();
+                let edge = contrast(at).max(contrast(index(gx + cx, gy + cy))).max(contrast(index(gx - cx, gy - cy)));
+                let attenuation = (edge - 12).clamp(0, 80) * neutral / 32;
+                let gain = 256 - attenuation * 3;
+                cx = cx * gain / 256;
+                cy = cy * gain / 256;
+                bm = bm.max(attenuation as f32 * 0.008);
+            }
+        }
         let (b, g, r) = if bm <= 0.01 {
             sample_rgb_dispersed(crisp, stride, max_x, max_y, gx, gy, cx, cy)
         } else if bm < 1.0 {
@@ -963,7 +986,7 @@ impl Refraction {
         if w > 4095 || h > 4095 || pad > 256 || frame.stride() > 4095 || frame.height() > 4095 {
             return Err(Error::empty());
         }
-        let subs = sub_lenses.iter().map(|s| Shape { rect: smooth_shapes::rect(s.rect.x - r.x, s.rect.y - r.y, s.rect.w, s.rect.h), radius: s.radius }).collect();
+        let subs = sub_lenses.to_vec();
         let recipe = Recipe { frame, radius: shape.radius, subs, scale: k, tone };
         let ticket = gfx.optics.get().and_then(|w| w.attach(recipe)).ok_or_else(Error::empty)?;
         let surface = gfx.layer()?;
@@ -1211,6 +1234,8 @@ mod tests {
         let bright = t.adapted(&[255; 64 * 32 * 4], 64, 32);
         let stripe: Vec<_> = (0..64 * 32).flat_map(|i| [if i % 2 == 0 { 0 } else { 255 }; 4]).collect();
         let busy = t.adapted(&stripe, 64, 32);
+        let lines: Vec<_> = (0..64 * 32).flat_map(|i| [if i / 64 % 2 == 0 { 0 } else { 255 }; 4]).collect();
+        assert!(t.adapted(&lines, 64, 32).sat < t.sat);
         assert_eq!(dark.scale, t.scale);
         assert!(bright.ceiling < t.ceiling && bright.scale < t.scale);
         assert!(busy.sat < t.sat && busy.scale < t.scale);

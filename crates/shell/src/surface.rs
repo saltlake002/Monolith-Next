@@ -607,8 +607,7 @@ impl Surface {
         Shape { rect: px(r, cx.scale), radius: views::radius(&self.what, r.h) * cx.scale }
     }
     fn sync_sub_lenses(&self, cx: &Cx, what: &What, r: Rect) {
-        let subs =
-            views::sub_lenses(cx.st, what, Rect { x: 0.0, y: 0.0, w: r.w, h: r.h }).into_iter().map(|s| Shape { rect: px(s.rect.offset(r.x, r.y), cx.scale), radius: s.radius * cx.scale }).collect();
+        let subs = views::sub_lenses(cx.st, what, Rect { x: 0.0, y: 0.0, w: r.w, h: r.h }).into_iter().map(|s| Shape { rect: px(s.rect, cx.scale), radius: s.radius * cx.scale }).collect();
         self.glass.set_sub_lenses(subs);
     }
     /// Show `what` at `r`. Paints only when `dirty` touches what is shown.

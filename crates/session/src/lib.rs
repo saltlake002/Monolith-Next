@@ -246,11 +246,15 @@ pub enum OpticalPass {
 pub struct OpticalClock {
     next: Option<Instant>,
     sampled: bool,
+    quiet_since: Option<Instant>,
 }
 
 impl OpticalClock {
     pub fn schedule(&mut self, now: Instant, demand: Demand, changed: bool) -> OpticalPass {
         use OpticalPass::*;
+        if demand != Demand::ExpandedQuiet || changed {
+            self.quiet_since = None;
+        }
         let interval = match demand {
             Demand::Suspended | Demand::Hidden => {
                 self.next = None;
@@ -261,7 +265,13 @@ impl OpticalClock {
             }
             Demand::Quiet => Duration::from_millis(500),
             Demand::Compact => Duration::from_millis(65),
-            Demand::ExpandedQuiet => Duration::from_millis(125),
+            Demand::ExpandedQuiet => {
+                if now.duration_since(*self.quiet_since.get_or_insert(now)) >= Duration::from_secs(3) {
+                    Duration::from_millis(333)
+                } else {
+                    Duration::from_millis(125)
+                }
+            }
             Demand::Expanded => Duration::from_millis(33),
         };
         if !changed && self.next.is_some_and(|t| t > now) {
@@ -275,6 +285,7 @@ impl OpticalClock {
 
     /// A foreground change can uncover new content between low-frequency probes.
     pub fn invalidate_quiet(&mut self, now: Instant) {
+        self.quiet_since = None;
         if self.next.is_some_and(|t| t > now + Duration::from_millis(65)) {
             self.next = Some(now);
         }
@@ -302,6 +313,19 @@ mod tests {
         assert!(v.update(Display(true)));
     }
 
+    #[test]
+    fn still_panel_backs_off_and_wakes_immediately() {
+        let mut c = OpticalClock::default();
+        let t = Instant::now();
+        c.schedule(t, Demand::ExpandedQuiet, false);
+        let later = t + Duration::from_secs(4);
+        assert_eq!(c.schedule(later, Demand::ExpandedQuiet, false), OpticalPass::Visible);
+        assert_eq!(c.schedule(later + Duration::from_millis(130), Demand::ExpandedQuiet, false), OpticalPass::Idle);
+        let wake = later + Duration::from_millis(150);
+        c.invalidate_quiet(wake);
+        assert_eq!(c.schedule(wake, Demand::ExpandedQuiet, false), OpticalPass::Visible);
+        assert_eq!(c.schedule(wake + Duration::from_millis(125), Demand::ExpandedQuiet, false), OpticalPass::Visible);
+    }
     #[test]
     fn static_panel_probes_at_eight_hz_and_wakes_on_change() {
         let mut clock = OpticalClock::default();

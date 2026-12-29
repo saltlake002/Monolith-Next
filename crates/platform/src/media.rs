@@ -1,7 +1,7 @@
 //! What is playing, from whichever app plays it.
 use crate::image::{self, Pixels};
-use crate::Post;
-use std::sync::mpsc::{channel, Sender};
+
+use std::sync::mpsc::Sender;
 use std::sync::Arc;
 use std::time::Instant;
 use windows::core::*;
@@ -82,7 +82,7 @@ fn cover(r: &IRandomAccessStreamReference) -> Option<Pixels> {
 
 struct Watch {
     session: Session,
-    tokens: [i64; 3],
+    tokens: [Option<i64>; 3],
 }
 impl Watch {
     fn new(session: Session, tx: &Sender<Cmd>) -> Result<Watch> {
@@ -94,19 +94,26 @@ impl Watch {
             }
         };
         let (a, b, c) = (send(Cmd::Song), send(Cmd::Changed), send(Cmd::Changed));
-        let tokens = [
-            session.MediaPropertiesChanged(&TypedEventHandler::new(move |_, _| a()))?,
-            session.PlaybackInfoChanged(&TypedEventHandler::new(move |_, _| b()))?,
-            session.TimelinePropertiesChanged(&TypedEventHandler::new(move |_, _| c()))?,
-        ];
-        Ok(Watch { session, tokens })
+        // Install the guard before the first subscription. A disappearing
+        // session can reject a later subscription without revoking earlier ones.
+        let mut w = Watch { session, tokens: [None; 3] };
+        w.tokens[0] = Some(w.session.MediaPropertiesChanged(&TypedEventHandler::new(move |_, _| a()))?);
+        w.tokens[1] = Some(w.session.PlaybackInfoChanged(&TypedEventHandler::new(move |_, _| b()))?);
+        w.tokens[2] = Some(w.session.TimelinePropertiesChanged(&TypedEventHandler::new(move |_, _| c()))?);
+        Ok(w)
     }
 }
 impl Drop for Watch {
     fn drop(&mut self) {
-        let _ = self.session.RemoveMediaPropertiesChanged(self.tokens[0]);
-        let _ = self.session.RemovePlaybackInfoChanged(self.tokens[1]);
-        let _ = self.session.RemoveTimelinePropertiesChanged(self.tokens[2]);
+        if let Some(t) = self.tokens[0] {
+            let _ = self.session.RemoveMediaPropertiesChanged(t);
+        }
+        if let Some(t) = self.tokens[1] {
+            let _ = self.session.RemovePlaybackInfoChanged(t);
+        }
+        if let Some(t) = self.tokens[2] {
+            let _ = self.session.RemoveTimelinePropertiesChanged(t);
+        }
     }
 }
 
@@ -133,12 +140,27 @@ impl Drop for Probe {
     }
 }
 
-fn is_playing(s: &Session) -> bool {
-    s.GetPlaybackInfo().and_then(|i| i.PlaybackStatus()).is_ok_and(|st| st == GlobalSystemMediaTransportControlsSessionPlaybackStatus::Playing)
+// Keep only plain values across the pass. The selection logic and track
+// reader must observe the same playback state, even during a player switch.
+#[derive(Clone, Copy)]
+struct Playback {
+    playing: bool,
+    closed: bool,
+    can_next: bool,
+    can_prev: bool,
 }
-
-fn is_closed(s: &Session) -> bool {
-    s.GetPlaybackInfo().and_then(|i| i.PlaybackStatus()).is_ok_and(|st| st == GlobalSystemMediaTransportControlsSessionPlaybackStatus::Closed)
+impl Playback {
+    fn snapshot(session: &Session) -> Option<Self> {
+        let info = session.GetPlaybackInfo().ok()?;
+        let status = info.PlaybackStatus().ok()?;
+        let controls = info.Controls().ok();
+        Some(Self {
+            playing: status == GlobalSystemMediaTransportControlsSessionPlaybackStatus::Playing,
+            closed: status == GlobalSystemMediaTransportControlsSessionPlaybackStatus::Closed,
+            can_next: controls.as_ref().and_then(|c| c.IsNextEnabled().ok()).unwrap_or(false),
+            can_prev: controls.as_ref().and_then(|c| c.IsPreviousEnabled().ok()).unwrap_or(false),
+        })
+    }
 }
 
 /// Pure priority selector: active playing session beats paused/idle ones, preferring the OS current
@@ -156,13 +178,13 @@ fn choose_index(current: Option<usize>, states: &[(bool, bool)]) -> Option<usize
     states.iter().position(|&(_, closed)| !closed).or(current)
 }
 
-fn pick_session(m: &Manager, all: &[Session]) -> Option<Session> {
+fn pick_session(m: &Manager, all: &[Session], playback: &mut impl FnMut(&Session) -> Option<Playback>) -> Option<Session> {
     let cur = m.GetCurrentSession().ok();
     if all.is_empty() {
         return cur;
     }
     let cur_idx = cur.as_ref().and_then(|c| all.iter().position(|s| s == c));
-    let states: Vec<(bool, bool)> = all.iter().map(|s| (is_playing(s), is_closed(s))).collect();
+    let states: Vec<(bool, bool)> = all.iter().map(|s| playback(s).map_or((false, true), |p| (p.playing, p.closed))).collect();
     choose_index(cur_idx, &states).and_then(|i| all.get(i).cloned()).or(cur)
 }
 
@@ -210,12 +232,8 @@ fn toggle_playback(s: &Session) {
     };
 }
 
-fn read(s: &Session, song: &(String, String, Option<Arc<Pixels>>), sources: usize) -> Result<Track> {
-    let i = s.GetPlaybackInfo()?;
-    let playing = i.PlaybackStatus()? == GlobalSystemMediaTransportControlsSessionPlaybackStatus::Playing;
-    let c = i.Controls().ok();
-    let can_next = c.as_ref().and_then(|c| c.IsNextEnabled().ok()).unwrap_or(false);
-    let can_prev = c.as_ref().and_then(|c| c.IsPreviousEnabled().ok()).unwrap_or(false);
+fn read(s: &Session, playback: Playback, song: &(String, String, Option<Arc<Pixels>>), sources: usize) -> Result<Track> {
+    let Playback { playing, can_next, can_prev, .. } = playback;
     let (position, duration) = s
         .GetTimelineProperties()
         .ok()
@@ -246,6 +264,7 @@ struct Batch {
     stop: bool,
     actions: Vec<Cmd>,
     refresh: Option<Cmd>,
+    song_changed: bool,
 }
 
 fn push_cmd(batch: &mut Batch, cmd: Cmd) {
@@ -258,6 +277,7 @@ fn push_cmd(batch: &mut Batch, cmd: Cmd) {
         }
         Cmd::Sessions => batch.refresh = Some(Cmd::Sessions),
         Cmd::Song => {
+            batch.song_changed = true;
             if batch.refresh != Some(Cmd::Sessions) {
                 batch.refresh = Some(Cmd::Song);
             }
@@ -273,7 +293,21 @@ fn push_cmd(batch: &mut Batch, cmd: Cmd) {
 fn drain_batch(first: Cmd, rx: &std::sync::mpsc::Receiver<Cmd>) -> Batch {
     let mut batch = Batch::default();
     push_cmd(&mut batch, first);
+    // Give the OS a bounded window to finish a burst of playback / timeline
+    // changes. User transport commands and shutdown never wait for this window.
+    let deadline = Instant::now() + std::time::Duration::from_millis(35);
     while !batch.stop {
+        if batch.actions.is_empty() {
+            let left = deadline.saturating_duration_since(Instant::now());
+            if left.is_zero() {
+                break;
+            }
+            match rx.recv_timeout(left) {
+                Ok(next) => push_cmd(&mut batch, next),
+                Err(_) => break,
+            }
+            continue;
+        }
         match rx.try_recv() {
             Ok(next) => push_cmd(&mut batch, next),
             Err(_) => break,
@@ -282,140 +316,166 @@ fn drain_batch(first: Cmd, rx: &std::sync::mpsc::Receiver<Cmd>) -> Batch {
     batch
 }
 
-pub fn start(post: Post<Option<Track>>) -> Sender<Cmd> {
-    let (tx, rx) = channel();
-    let own = tx.clone();
-    crate::util::thread("media", move || {
-        let Ok(manager) = Manager::RequestAsync().and_then(|a| a.join()) else { return };
-        let send = own.clone();
-        let cur_tok = manager
-            .CurrentSessionChanged(&TypedEventHandler::new(move |_, _| {
-                let _ = send.send(Cmd::Sessions);
-                Ok(())
-            }))
-            .ok();
-        let send = own.clone();
-        let sess_tok = manager
-            .SessionsChanged(&TypedEventHandler::new(move |_, _| {
-                let _ = send.send(Cmd::Sessions);
-                Ok(())
-            }))
-            .ok();
-        let guard = ManagerGuard { manager, tokens: [cur_tok, sess_tok] };
-        let m = &guard.manager;
-        let mut watch: Option<Watch> = None;
-        let mut probes: Vec<Probe> = Vec::new();
-        let mut song = (String::new(), String::new(), None);
-        let mut last: Option<Track> = None;
-        let mut batch = Batch { stop: false, actions: Vec::new(), refresh: Some(Cmd::Sessions) };
-        let mut sources = 0;
-        let mut boot_retries = 0u8;
-        let mut meta_retries = 0u8;
-        loop {
-            if batch.stop {
-                break;
+/// Run on the isolated media host's MTA until Stop or a closed output pipe.
+pub fn watch(own: Sender<Cmd>, rx: std::sync::mpsc::Receiver<Cmd>, mut post: impl FnMut(Option<Track>) -> bool) {
+    let Ok(manager) = Manager::RequestAsync().and_then(|a| a.join()) else { return };
+    let send = own.clone();
+    let cur_tok = manager
+        .CurrentSessionChanged(&TypedEventHandler::new(move |_, _| {
+            let _ = send.send(Cmd::Sessions);
+            Ok(())
+        }))
+        .ok();
+    let send = own.clone();
+    let sess_tok = manager
+        .SessionsChanged(&TypedEventHandler::new(move |_, _| {
+            let _ = send.send(Cmd::Sessions);
+            Ok(())
+        }))
+        .ok();
+    let guard = ManagerGuard { manager, tokens: [cur_tok, sess_tok] };
+    let m = &guard.manager;
+    let mut watch: Option<Watch> = None;
+    let mut probes: Vec<Probe> = Vec::new();
+    let mut song = (String::new(), String::new(), None);
+    let mut last: Option<Track> = None;
+    let mut initial = true;
+    let mut batch = Batch { refresh: Some(Cmd::Sessions), ..Batch::default() };
+    let mut sources = 0;
+    let mut boot_retries = 0u8;
+    let mut meta_retries = 0u8;
+    loop {
+        if batch.stop {
+            break;
+        }
+        let mut refresh = batch.refresh;
+        let mut cache = Vec::<(Session, Option<Playback>)>::new();
+        let mut playback = |s: &Session| {
+            if let Some((_, p)) = cache.iter().find(|(seen, _)| seen == s) {
+                return *p;
             }
-            let mut refresh = batch.refresh;
-            if refresh == Some(Cmd::Sessions) || watch.is_none() || (refresh == Some(Cmd::Changed) && sources > 1 && watch.as_ref().is_some_and(|w| !is_playing(&w.session))) {
-                let all: Vec<Session> = m.GetSessions().map(|v| v.into_iter().collect()).unwrap_or_default();
-                sources = all.len();
-                let chosen = pick_session(m, &all);
-                let same = matches!((&watch, &chosen), (Some(w), Some(c)) if w.session == *c);
-                if !same {
-                    watch = chosen.and_then(|c| Watch::new(c, &own).ok());
-                    song = Default::default();
-                    meta_retries = 0;
-                    refresh = Some(Cmd::Song);
-                }
-                if watch.is_some() {
-                    boot_retries = 0;
-                }
-                // Only probe *other* sessions so routine play/pause on the active session
-                // never tears down and re-registers WinRT event listeners.
-                probes = all.iter().filter(|s| !watch.as_ref().is_some_and(|w| w.session == **s)).filter_map(|s| Probe::new(s.clone(), &own).ok()).collect();
-            }
-            if let Some(w) = &watch {
-                let s = &w.session;
-                for act in batch.actions.drain(..) {
-                    match act {
-                        Cmd::Toggle => toggle_playback(s),
-                        Cmd::Next => {
-                            let _ = s.TrySkipNextAsync().and_then(|a| a.join());
-                        }
-                        Cmd::Prev => {
-                            let _ = s.TrySkipPreviousAsync().and_then(|a| a.join());
-                        }
-                        _ => {}
-                    }
-                }
-                // Re-query properties when explicitly notified OR while a freshly registered
-                // Electron/web player is still populating title/artist/cover (bounded retries).
-                if refresh == Some(Cmd::Song) || (song.0.is_empty() && meta_retries < 5) {
-                    if let Ok(p) = s.TryGetMediaPropertiesAsync().and_then(|a| a.join()) {
-                        let title = p.Title().map(|t| t.to_string().trim().to_string()).unwrap_or_default();
-                        let artist = p.Artist().map(|t| t.to_string().trim().to_string()).unwrap_or_default();
-                        let new = p.Thumbnail().ok().and_then(|t| cover(&t));
-                        // Keep the same picture object when nothing changed, so nothing is redrawn.
-                        let keep = song.0 == title && song.1 == artist && song.2.as_deref() == new.as_ref();
-                        if !keep {
-                            song = (title, artist, new.map(Arc::new));
-                        }
-                    }
-                    if !song.0.is_empty() {
-                        meta_retries = 0;
-                    }
-                }
-            } else {
+            let p = Playback::snapshot(s);
+            cache.push((s.clone(), p));
+            p
+        };
+        if refresh == Some(Cmd::Sessions) || watch.is_none() || (refresh == Some(Cmd::Changed) && sources > 1 && watch.as_ref().is_some_and(|w| !playback(&w.session).is_some_and(|p| p.playing))) {
+            let all: Vec<Session> = m.GetSessions().map(|v| v.into_iter().collect()).unwrap_or_default();
+            sources = all.len();
+            let chosen = pick_session(m, &all, &mut playback);
+            let same = matches!((&watch, &chosen), (Some(w), Some(c)) if w.session == *c);
+            if !same {
+                watch = chosen.and_then(|c| Watch::new(c, &own).ok());
                 song = Default::default();
                 meta_retries = 0;
+                refresh = Some(Cmd::Song);
             }
-            let now = watch.as_ref().and_then(|w| read(&w.session, &song, sources).ok()).filter(|t| !t.title.is_empty());
-            if now != last {
-                last = now.clone();
-                post(now);
+            if watch.is_some() {
+                boot_retries = 0;
             }
-            let _keep = &probes;
-            // Bounded self-heal for missed startup SessionsChanged or late Electron metadata,
-            // then sleep 100% idle in rx.recv() with zero periodic wakeups.
-            let retry_kind = if watch.is_none() && boot_retries < 2 {
-                Some(Cmd::Sessions)
-            } else if watch.is_some() && song.0.is_empty() && meta_retries < 5 {
-                Some(Cmd::Song)
-            } else {
-                None
-            };
-            let next = match retry_kind {
-                Some(kind) => match rx.recv_timeout(std::time::Duration::from_secs(3)) {
-                    Ok(c) => {
-                        if matches!(c, Cmd::Song | Cmd::Sessions) {
-                            meta_retries = 0;
-                        }
-                        Ok(c)
+            // Only probe *other* sessions so routine play/pause on the active session
+            // never tears down and re-registers WinRT event listeners.
+            probes.retain(|p| all.contains(&p.session) && !watch.as_ref().is_some_and(|w| w.session == p.session));
+            for session in all {
+                if !watch.as_ref().is_some_and(|w| w.session == session) && !probes.iter().any(|p| p.session == session) {
+                    if let Ok(p) = Probe::new(session, &own) {
+                        probes.push(p);
                     }
-                    Err(std::sync::mpsc::RecvTimeoutError::Timeout) => {
-                        if kind == Cmd::Sessions {
-                            boot_retries += 1;
-                        } else {
-                            meta_retries += 1;
-                        }
-                        Ok(kind)
-                    }
-                    Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => Err(()),
-                },
-                None => rx.recv().map_err(|_| ()),
-            };
-            batch = match next {
-                Ok(c) => drain_batch(c, &rx),
-                Err(()) => break,
-            };
+                }
+            }
         }
-    });
-    tx
+        let acted = !batch.actions.is_empty();
+        if let Some(w) = &watch {
+            let s = &w.session;
+            for act in batch.actions.drain(..) {
+                match act {
+                    Cmd::Toggle => toggle_playback(s),
+                    Cmd::Next => {
+                        let _ = s.TrySkipNextAsync().and_then(|a| a.join());
+                    }
+                    Cmd::Prev => {
+                        let _ = s.TrySkipPreviousAsync().and_then(|a| a.join());
+                    }
+                    _ => {}
+                }
+            }
+            // Re-query properties when explicitly notified OR while a freshly registered
+            // Electron/web player is still populating title/artist/cover (bounded retries).
+            if batch.song_changed || refresh == Some(Cmd::Song) || (song.0.is_empty() && meta_retries < 5) {
+                if let Ok(p) = s.TryGetMediaPropertiesAsync().and_then(|a| a.join()) {
+                    let title = p.Title().map(|t| t.to_string().trim().to_string()).unwrap_or_default();
+                    let artist = p.Artist().map(|t| t.to_string().trim().to_string()).unwrap_or_default();
+                    let new = p.Thumbnail().ok().and_then(|t| cover(&t));
+                    // Keep the same picture object when nothing changed, so nothing is redrawn.
+                    let keep = song.0 == title && song.1 == artist && song.2.as_deref() == new.as_ref();
+                    if !keep {
+                        song = (title, artist, new.map(Arc::new));
+                    }
+                }
+                if !song.0.is_empty() {
+                    meta_retries = 0;
+                }
+            }
+        } else {
+            song = Default::default();
+            meta_retries = 0;
+        }
+        let now = watch
+            .as_ref()
+            .and_then(|w| {
+                // A transport action deliberately invalidates an earlier snapshot.
+                let p = if acted { Playback::snapshot(&w.session) } else { playback(&w.session) }?;
+                read(&w.session, p, &song, sources).ok()
+            })
+            .filter(|t| !t.title.is_empty());
+        drop(cache);
+        if initial || now != last {
+            initial = false;
+            last = now.clone();
+            if !post(now) {
+                break;
+            }
+        }
+
+        // Bounded self-heal for missed startup SessionsChanged or late Electron metadata,
+        // then sleep 100% idle in rx.recv() with zero periodic wakeups.
+        let retry_kind = if watch.is_none() && boot_retries < 2 {
+            Some(Cmd::Sessions)
+        } else if watch.is_some() && song.0.is_empty() && meta_retries < 5 {
+            Some(Cmd::Song)
+        } else {
+            None
+        };
+        let next = match retry_kind {
+            Some(kind) => match rx.recv_timeout(std::time::Duration::from_secs(3)) {
+                Ok(c) => {
+                    if matches!(c, Cmd::Song | Cmd::Sessions) {
+                        meta_retries = 0;
+                    }
+                    Ok(c)
+                }
+                Err(std::sync::mpsc::RecvTimeoutError::Timeout) => {
+                    if kind == Cmd::Sessions {
+                        boot_retries += 1;
+                    } else {
+                        meta_retries += 1;
+                    }
+                    Ok(kind)
+                }
+                Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => Err(()),
+            },
+            None => rx.recv().map_err(|_| ()),
+        };
+        batch = match next {
+            Ok(c) => drain_batch(c, &rx),
+            Err(()) => break,
+        };
+    }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::sync::mpsc::channel;
 
     #[test]
     fn playing_session_beats_paused_current_session() {
@@ -435,13 +495,13 @@ mod tests {
         tx.send(Cmd::Song).unwrap();
         tx.send(Cmd::Changed).unwrap();
         let b = drain_batch(Cmd::Changed, &rx);
-        assert_eq!(b, Batch { stop: false, actions: vec![], refresh: Some(Cmd::Song) });
+        assert_eq!(b, Batch { stop: false, song_changed: true, actions: vec![], refresh: Some(Cmd::Song) });
 
         tx.send(Cmd::Sessions).unwrap();
         tx.send(Cmd::Song).unwrap();
         tx.send(Cmd::Changed).unwrap();
         let b = drain_batch(Cmd::Toggle, &rx);
-        assert_eq!(b, Batch { stop: false, actions: vec![Cmd::Toggle], refresh: Some(Cmd::Sessions) });
+        assert_eq!(b, Batch { stop: false, song_changed: true, actions: vec![Cmd::Toggle], refresh: Some(Cmd::Sessions) });
 
         tx.send(Cmd::Changed).unwrap();
         tx.send(Cmd::Stop).unwrap();

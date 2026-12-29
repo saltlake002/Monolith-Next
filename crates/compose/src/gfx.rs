@@ -114,6 +114,9 @@ impl Gfx {
     }
     /// Give back memory kept for speed; called when nothing is open.
     pub fn trim(&self) {
+        if let Some(worker) = self.ripples.get() {
+            worker.trim();
+        }
         unsafe {
             self.device.borrow().ClearResources(0);
             if let Ok(d) = self.d3d.borrow().cast::<IDXGIDevice3>() {

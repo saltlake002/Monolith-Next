@@ -111,15 +111,11 @@ impl App {
         let win = self.screens[n].input;
         let hit = at.and_then(|(x, y)| self.screens[n].hit(&self.st, x, y)).map(|(s, p)| (win, s, p));
         self.pointer = at.map(|(x, y)| (win, x, y));
-        if !self.motion.reduced {
-            let top = hit.map(|(_, slot, _)| slot);
-            let bar_slots: Vec<Slot> = self.screens[n].bar.iter().map(|(i, _)| Slot::Bar(*i)).collect();
-            for slot in [Slot::Menu, Slot::Sheet, Slot::Pop].into_iter().chain(bar_slots) {
-                if let Some(s) = self.screens[n].surface(slot) {
-                    let r = s.rect;
-                    let light = at.filter(|(x, y)| top == Some(slot) && r.w > 0.0 && r.h > 0.0 && r.contains(*x, *y)).map(|(x, y)| ((x - r.x) / r.w, (y - r.y) / r.h));
-                    let _ = s.glass.reflect(light);
-                }
+        if let Some((_, slot, _)) = hit {
+            if let Some(s) = self.screens[n].surface(slot) {
+                let r = s.rect;
+                let light = at.filter(|(x, y)| !self.motion.reduced && r.w > 0. && r.h > 0. && r.contains(*x, *y)).map(|(x, y)| ((x - r.x) / r.w, (y - r.y) / r.h));
+                let _ = s.glass.reflect(light, matches!(s.what, What::Island(_)), self.motion.follow());
             }
         }
         if hit == self.hover {
@@ -134,7 +130,7 @@ impl App {
         if let Some((w, slot, _)) = was.filter(|w| hit.is_none_or(|h| (h.0, h.1) != (w.0, w.1))) {
             if let Some(k) = self.index(w) {
                 let _ = self.screens[k].with(&self.st, self.motion, slot, |cx, s| {
-                    let _ = s.glass.reflect(None);
+                    let _ = s.glass.reflect(None, false, cx.motion.follow());
                     s.page.hover(cx, None)
                 });
             }

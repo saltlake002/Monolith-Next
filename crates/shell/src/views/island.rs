@@ -909,6 +909,16 @@ mod tests {
 
     #[test]
     fn liquid_glass_capsule_and_control_center_fit_concentric_bounds() -> windows::core::Result<()> {
+        // WIC export needs its own apartment even when this test runs alone.
+        use windows::Win32::System::WinRT::{RoInitialize, RoUninitialize, RO_INIT_SINGLETHREADED};
+        struct Apartment;
+        impl Drop for Apartment {
+            fn drop(&mut self) {
+                unsafe { RoUninitialize() };
+            }
+        }
+        unsafe { RoInitialize(RO_INIT_SINGLETHREADED)? };
+        let _apartment = Apartment;
         let gfx = test_gfx()?;
         let ctx = Ctx { monitor: 0, w: 1920.0, h: 1080.0 };
         let fixed_now = 1_760_000_000_i64;

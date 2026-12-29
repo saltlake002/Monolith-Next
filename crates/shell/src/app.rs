@@ -20,7 +20,7 @@ use smooth_core::usage::{self, Turn};
 use smooth_core::{rect, Rect};
 use smooth_motion::{Motion, Speed, Style};
 use smooth_platform as os;
-use smooth_platform::{audio, media, notify, taskbar, util, wins};
+use smooth_platform::{audio, notify, taskbar, util, wins};
 use std::collections::HashMap;
 use std::path::PathBuf;
 use std::rc::Rc;
@@ -95,7 +95,7 @@ struct Passing {
 
 pub struct Services {
     pub audio: Sender<audio::Cmd>,
-    pub media: Option<Sender<media::Cmd>>,
+    pub media: Option<crate::media_host::Service>,
     pub notes: Sender<notify::Cmd>,
     pub stats: Option<Sender<StatsReq>>,
     pub clips: Option<jobs::Clips>,
@@ -217,7 +217,7 @@ impl App {
         st.claude_ready = crate::install::claude_ready();
         st.autostart = crate::install::autostart();
         st.agent_present = monolith_bridge::agent_running();
-        let media = st.cfg.home.media.then(|| media::start(link.post(Msg::Track)));
+        let media = st.cfg.home.media.then(|| crate::media_host::Service::start(&link));
         let clips = st.cfg.feeds.clipboard.then(|| jobs::clips(&link));
         let to = Services { audio: audio::start(link.post(Msg::Sound)), media, notes: notify::start(link.post(Msg::Notes)), stats: None, clips, loader: Loader::new(&link) };
         let mut a = App {
@@ -445,7 +445,7 @@ impl App {
     /// Repaint what changed and find out when something happens next.
     fn settle(&mut self) -> Option<Instant> {
         for s in &mut self.screens {
-            s.capture_hidden(self.capture.editing(), self.game);
+            s.capture_hidden(self.capture.editing() || !self.visible, self.game);
         }
         self.sync_input();
         if self.dirty != 0 {
@@ -515,7 +515,8 @@ impl App {
             _ => None,
         };
         let measured = |i: &Island| matches!(i, Island::Ai | Island::Memory | Island::Cpu | Island::Disk | Island::Network);
-        let control = matches!(self.panel(), Some(What::Settings(Page::Display) | What::Control));
+        let awake = self.visible && !self.game;
+        let control = awake && matches!(self.panel(), Some(What::Settings(Page::Display) | What::Control));
         if control && !self.waiting(Tick::Device) {
             self.after(Tick::Device, 0);
         }
@@ -544,8 +545,17 @@ impl App {
         let running = self.st.timer.as_ref().filter(|t| t.paused.is_none()).map(|t| t.left());
         if let Some(left) = running {
             let ms = left.subsec_millis() as u64 + 2;
-            self.after(Tick::Second, if ms > 990 || left.is_zero() { 1 } else { ms });
-        } else if music_open && playing {
+            self.after(
+                Tick::Second,
+                if !awake {
+                    left.as_millis() as u64 + 1
+                } else if ms > 990 || left.is_zero() {
+                    1
+                } else {
+                    ms
+                },
+            );
+        } else if awake && music_open && playing {
             self.after(Tick::Second, 1000);
         }
         // When does what the pill shows run out?
@@ -591,6 +601,8 @@ impl App {
                 }
                 self.dirty |= topic::TIMER | if self.panel() == Some(&What::Control) { topic::MEDIA } else { 0 };
             }
+            Tick::Windows | Tick::Look if !self.visible => {}
+            Tick::Device | Tick::Agents | Tick::Limits | Tick::Tip if !self.visible || self.game => {}
             Tick::Device => {
                 if matches!(self.panel(), Some(What::Settings(Page::Display) | What::Control)) {
                     let pair = monolith_bridge::DisplayState::with_publisher();
@@ -747,12 +759,13 @@ impl App {
             }
             Tick::Save => self.save(),
             Tick::Restyle => self.restyle(),
+            Tick::Display if !self.visible => self.display_changing = true,
             Tick::Display => {
                 self.display_changing = false;
                 self.rebuild();
             }
             Tick::Trim => {
-                if self.shown.panel.is_none() {
+                if !self.visible || self.game || self.shown.panel.is_none() {
                     self.thin_out();
                     self.gfx.trim();
                     util::give_back();
@@ -840,22 +853,21 @@ impl App {
                 }
                 self.visible = on;
                 self.ocr.set_active(on);
-                if !on {
+                if on {
+                    if self.display_changing {
+                        self.after(Tick::Display, 0);
+                    }
+                    self.after(Tick::Windows, 0);
+                    self.after(Tick::Look, 2000);
+                } else {
                     self.capture.cancel(false);
+                    self.close(false);
                     self.drop_shot();
                     self.st.clear_notifications();
-                }
-                self.sync_pins_visible();
-                if on {
-                    self.after(Tick::Look, 0);
-                    if self.st.cfg.alerts.agents != Agents::Off {
-                        self.after(Tick::Agents, 0);
-                    }
-                } else {
+                    self.cancel(Tick::Windows);
                     self.cancel(Tick::Look);
-                    self.cancel(Tick::Agents);
                 }
-                self.dirty |= topic::CLOCK;
+                self.sync_background();
             }
             Ev::Power => {}
             Ev::Control => {
@@ -883,14 +895,17 @@ impl App {
     fn shell(&mut self, code: u32, h: isize) {
         const ACTIVATED: [u32; 2] = [4, 0x8004];
         const FLASH: u32 = 0x8006;
+        if !self.visible {
+            return;
+        }
         if code == FLASH {
             self.pass_to(h);
             return;
         }
         if ACTIVATED.contains(&code) {
             self.activated();
-            if self.capture.editing() {
-                self.after(Tick::Windows, 40);
+            if self.capture.editing() || self.game || wins::fullscreen(wins::foreground()).is_some() {
+                self.after(Tick::Windows, 0);
                 return;
             }
             for s in &self.screens {
@@ -940,7 +955,10 @@ impl App {
                     self.say("Monolith", &e.to_string());
                 }
             }
-            Msg::Track(t) => {
+            Msg::Track(id, t) => {
+                if self.to.media.as_ref().is_none_or(|m| m.id != id) {
+                    return;
+                }
                 let was_playing = st.track.as_ref().is_some_and(|x| x.playing);
                 let old_key = st.track.as_ref().map(|x| (x.app.clone(), x.title.clone(), x.artist.clone()));
                 let new = t.as_ref().and_then(|t| t.cover.clone());
@@ -986,6 +1004,8 @@ impl App {
                 }
             }
             Msg::Notes(e) => self.notes(e),
+            Msg::Windows(_) if !self.visible => {}
+            Msg::Windows(wins::Change::Moved) if self.game => {}
             Msg::Windows(wins::Change::List) => self.after(Tick::Windows, 40),
             Msg::Windows(change @ (wins::Change::Foreground | wins::Change::Moved)) => {
                 self.after(Tick::Look, if matches!(change, wins::Change::Moved) { 60 } else { 0 });
@@ -1191,7 +1211,7 @@ impl App {
         self.edge.reset();
         self.screens.clear();
         for m in self.monitors() {
-            self.screens.push(Overlay::new(&self.gfx, &self.st, &m)?);
+            self.screens.push(Overlay::new(&self.gfx, &self.st, &m, !self.visible || self.game)?);
         }
         for s in &self.screens {
             crate::drop::accept(s.input);
@@ -1218,6 +1238,7 @@ impl App {
             if self.gfx.recover() {
                 self.restyle();
             }
+            self.look_around();
             return;
         }
         self.start_over();
@@ -1225,16 +1246,12 @@ impl App {
     pub fn start_over(&mut self) {
         self.cancel_capture(false);
         (self.shown, self.hover, self.pointer, self.focus) = (Shown::default(), None, None, None);
+        self.st.hovered_island = None;
         self.grab = crate::input::Grab::None;
         self.gfx.recover();
         if self.build().is_ok() {
             if self.failed >= GIVE_BACK {
                 self.take_over();
-            }
-            if self.game {
-                for s in &self.screens {
-                    s.vanish(true);
-                }
             }
             self.failed = 0;
         } else {
@@ -1261,7 +1278,32 @@ impl App {
     }
     /// Let the overlay follow windows that reach the top edge.
     fn reserve(&mut self) {
-        wins::FOLLOW.store(self.st.cfg.bar.hide == Hide::Covered, Relaxed);
+        wins::follow_moves(self.visible && !self.game && self.st.cfg.bar.hide == Hide::Covered);
+    }
+    // Keep the display lease heartbeat in games. demand() schedules a running
+    // countdown at its deadline even with no UI.
+    fn sync_background(&mut self) {
+        self.reserve();
+        self.sync_pins_visible();
+        self.cancel(Tick::Second);
+        if self.visible && !self.game {
+            self.after(Tick::Agents, 0);
+            self.after(Tick::Limits, 0);
+            self.after(Tick::Stats, 0);
+        } else {
+            self.reset_edge(false);
+            self.hover = None;
+            self.st.hovered_island = None;
+            self.revealed = None;
+            for t in [Tick::Device, Tick::Agents, Tick::Stats, Tick::Limits, Tick::IslandRest, Tick::Tip] {
+                self.cancel(t);
+            }
+            self.later(Tick::Trim, 200);
+        }
+        for s in &mut self.screens {
+            s.capture_hidden(!self.visible || self.capture.editing(), self.game);
+        }
+        self.dirty |= topic::ALL;
     }
 
     pub fn refresh_apps(&mut self) {
@@ -1319,6 +1361,9 @@ impl App {
 
     /// Step aside on screens where something covers everything.
     pub fn look_around(&mut self) {
+        if !self.visible {
+            return;
+        }
         let front = wins::foreground();
         let front_screen = wins::fullscreen(front);
         self.front_full = front_screen.is_some();
@@ -1351,11 +1396,7 @@ impl App {
             } else {
                 self.take_over();
             }
-            self.sync_pins_visible();
-            for s in &self.screens {
-                s.vanish(game);
-            }
-            self.dirty |= topic::CLOCK;
+            self.sync_background();
         }
         if let Some(m) = self.revealed {
             // Shown by the pointer at the edge; hidden again once the pointer is elsewhere.
@@ -1379,7 +1420,8 @@ impl App {
     }
     /// Show as much of the bar on each screen as is wanted there.
     pub fn aside(&mut self) {
-        if self.capture.editing() {
+        if !self.visible || self.capture.editing() {
+            self.cancel(Tick::IslandRest);
             return;
         }
         let now = Instant::now();
@@ -1431,7 +1473,7 @@ impl App {
                     self.dirty |= topic::CLOCK;
                 }
             }
-            if pointed {
+            if pointed && !full {
                 self.after(Tick::Look, 400);
             }
         }
@@ -1586,9 +1628,8 @@ impl App {
         if self.game {
             self.game = false;
             self.take_over();
-            self.sync_pins_visible();
+            self.sync_background();
             for s in &self.screens {
-                s.vanish(false);
                 s.raise();
             }
             self.dirty |= topic::CLOCK;
@@ -1861,6 +1902,9 @@ impl App {
             self.dirty |= topic::LIMITS;
         }
         self.dirty |= topic::APPS | topic::PILL;
+        if !self.visible || self.game {
+            return;
+        }
         let (Some(was), Some(now)) = (was, &self.st.agents) else { return };
         let mut news = smooth_core::agents::news(&was, now);
         news.retain(|a| a.phase.wanted(self.st.cfg.alerts.agents));
@@ -1948,11 +1992,9 @@ impl App {
         }
         if was.home.media != now.home.media {
             if now.home.media {
-                self.to.media.get_or_insert_with(|| media::start(self.link.post(Msg::Track)));
+                self.to.media.get_or_insert_with(|| crate::media_host::Service::start(&self.link));
             } else {
-                if let Some(tx) = self.to.media.take() {
-                    let _ = tx.send(media::Cmd::Stop);
-                }
+                self.to.media = None;
                 (self.st.track, self.st.cover) = (None, None);
                 if let Some(bar) = &self.bar_lease {
                     bar.publish(None);
@@ -1996,9 +2038,7 @@ impl App {
         self.capture.reset();
         self.capture_binding.sync(self.host, false);
         self.save();
-        if let Some(tx) = self.to.media.take() {
-            let _ = tx.send(media::Cmd::Stop);
-        }
+        self.to.media = None;
         audio::stop_listening();
         self.screens.clear();
         if !self.run.trial {

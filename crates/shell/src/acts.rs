@@ -102,7 +102,7 @@ impl App {
                     }
                 }
                 if let Some(m) = &self.to.media {
-                    let _ = m.send(c);
+                    m.send(c);
                 }
             }
             Act::Timer(s) => self.timer(s, false),

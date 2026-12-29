@@ -72,11 +72,14 @@ struct Job {
 }
 
 #[derive(Clone)]
-pub(crate) struct Worker(mpsc::SyncSender<Job>);
+pub(crate) struct Worker(mpsc::SyncSender<Option<Job>>);
 
 impl Worker {
+    pub(crate) fn trim(&self) {
+        let _ = self.0.try_send(None);
+    }
     pub(crate) fn start(wake: impl Fn() + Send + 'static) -> std::io::Result<Self> {
-        let (tx, rx) = mpsc::sync_channel::<Job>(8);
+        let (tx, rx) = mpsc::sync_channel::<Option<Job>>(8);
         std::thread::Builder::new().name("ripple".into()).spawn(move || {
             let mut enabled = super::gpu_requested() && !cfg!(test) && super::gpu::Waves::prepare().is_ok();
             let mut gpu: Option<super::gpu::Waves> = None;
@@ -97,7 +100,12 @@ impl Worker {
                 } else {
                     break;
                 };
-                let Job { mut frame, mode, ready, due, epoch, current_epoch } = job;
+                let Some(Job { mut frame, mode, ready, due, epoch, current_epoch }) = job else {
+                    if gpu.as_ref().is_some_and(super::gpu::Waves::idle) {
+                        gpu = None;
+                    }
+                    continue;
+                };
                 let still_current = || ready.strong_count() > 0 && current_epoch.load(Ordering::Acquire) == epoch;
                 // Pace only active animations. Win32 SetTimer has a 10 ms floor.
                 if ready.strong_count() == 0 {
@@ -323,7 +331,7 @@ impl Ripple {
         }
         let (_, frame) = act.ready.lock().unwrap_or_else(|e| e.into_inner()).take().expect("idle ripple owns frame");
         let job = Job { due, epoch: cur_epoch, current_epoch: Arc::clone(&act.epoch), frame, mode: act.mode, ready: Arc::downgrade(&act.ready) };
-        if self.worker.as_ref()?.0.try_send(job).is_err() {
+        if self.worker.as_ref()?.0.try_send(Some(job)).is_err() {
             self.clear();
             return None;
         }
@@ -966,7 +974,7 @@ mod tests {
         let enqueue = |ready, job_epoch| {
             let frame = Frame { hardware: None, software_only: true, source: None, patch_dip: rect(0., 0., 100., 50.), scale: 1., buf_w: 100, buf_h: 50, bg: None, out: Vec::new() };
             let mode = Mode::EdgeDwell { center_x: 50., pill_w: 80., started: Instant::now() - Duration::from_millis(50), duration: Duration::from_millis(190) };
-            worker.0.try_send(Job { frame, mode, ready, due: Instant::now(), epoch: job_epoch, current_epoch: epoch.clone() }).unwrap();
+            worker.0.try_send(Some(Job { frame, mode, ready, due: Instant::now(), epoch: job_epoch, current_epoch: epoch.clone() })).unwrap();
         };
         enqueue(Weak::new(), 1);
         let live = Arc::new(Mutex::new(None));

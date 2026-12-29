@@ -103,6 +103,7 @@ pub struct Overlay {
     leaving: Vec<(Surface, Option<Carrier>)>,
     /// Drag previews fading out after a drop, and when to remove them.
     fading_drags: Vec<(ContainerVisual, Instant)>,
+    bridges: Vec<(ContainerVisual, Instant)>,
     /// Only one screenshot can own the pill. Fading clipboard drags are independent.
     shot_flight: Option<ContainerVisual>,
     /// What is being dragged out of the stash.
@@ -133,14 +134,14 @@ fn ambient_peek_only_samples_the_visible_island() {
 }
 
 impl Overlay {
-    pub fn new(gfx: &Rc<Gfx>, st: &State, m: &Monitor) -> Result<Overlay> {
+    pub fn new(gfx: &Rc<Gfx>, st: &State, m: &Monitor, suspended: bool) -> Result<Overlay> {
         let (show, input) = win::pair(m.x, m.y, m.w, m.h)?;
-        Self::inside(gfx, st, m, show, input).inspect_err(|_| {
+        Self::inside(gfx, st, m, show, input, suspended).inspect_err(|_| {
             win::destroy(input);
             win::destroy(show);
         })
     }
-    fn inside(gfx: &Rc<Gfx>, st: &State, m: &Monitor, show: isize, input: isize) -> Result<Overlay> {
+    fn inside(gfx: &Rc<Gfx>, st: &State, m: &Monitor, show: isize, input: isize, suspended: bool) -> Result<Overlay> {
         let scale = m.scale * st.cfg.general.size.factor();
         let c = &gfx.compositor;
         // Not the topmost layer: live pictures of windows go above it.
@@ -166,7 +167,7 @@ impl Overlay {
             refresh_hz: smooth_platform::util::refresh_hz(&m.name),
             optics: Default::default(),
             live: false,
-            capture_hidden: false,
+            capture_hidden: suspended,
             deferred: 0,
             optical_shapes: [None; 7],
             style: GlassStyle::new(gfx, Backdrop::Solid, scale, 0.85)?,
@@ -180,6 +181,7 @@ impl Overlay {
             tip: None,
             leaving: vec![],
             fading_drags: vec![],
+            bridges: vec![],
             shot_flight: None,
             held: None,
             region: vec![],
@@ -187,8 +189,10 @@ impl Overlay {
             kept_off: false,
             hide_at: None,
         };
-        win::visible(show, true);
-        win::visible(input, true);
+        if !suspended {
+            win::visible(show, true);
+            win::visible(input, true);
+        }
         Ok(o)
     }
     fn pal(&self, st: &State) -> smooth_core::color::Palette {
@@ -250,7 +254,7 @@ impl Overlay {
     /// Keep the last layout for hit testing. Repaint once on reveal, merging
     /// all topics that changed while this output was asleep.
     pub fn defer_refresh(&mut self, suspended: bool, dirty: u32) -> bool {
-        if !self.bar.is_empty() && (suspended || (self.side == Side::Gone && self.hide_at.is_none() && self.pop.is_none() && self.menu.is_none() && self.sheet.is_none() && self.tip.is_none())) {
+        if suspended || (!self.bar.is_empty() && (self.side == Side::Gone && self.hide_at.is_none() && self.pop.is_none() && self.menu.is_none() && self.sheet.is_none() && self.tip.is_none())) {
             self.deferred |= dirty;
             return true;
         }
@@ -298,6 +302,30 @@ impl Overlay {
         let first = self.bar.is_empty();
 
         let mut old = std::mem::take(&mut self.bar);
+        let fluid = !first && self.side == Side::Here && !motion.reduced && !self.capture_hidden && grown.is_none() && old.iter().all(|(_, s)| matches!(s.what, What::Island(_)));
+        let anchor = places.iter().find(|(i, _)| *i == Island::Pill).map(|(_, r)| *r);
+        if fluid && (places.len() != old.len() || places.iter().zip(&old).any(|(a, b)| a.0 != b.0)) {
+            let before: Vec<_> = old.iter().map(|(i, s)| (*i, s.rect)).collect();
+            for (from, to, arriving) in [(&places, &before, true), (&before, &places, false)] {
+                for pair in from.windows(2) {
+                    let [(i, left), (j, right)] = pair else { continue };
+                    let gap = right.x - left.right();
+                    if !(0.0..=10.).contains(&gap) || (left.cy() - right.cy()).abs() > 3. || to.windows(2).any(|p| p[0].0 == *i && p[1].0 == *j) {
+                        continue;
+                    }
+                    // A replacement in the same slot only needs one bridge.
+                    if !arriving && to.windows(2).any(|p| p[0].0 == *i || p[1].0 == *j) {
+                        continue;
+                    }
+                    let time = motion.popover().mul_f32(if arriving { 1.55 } else { 1.12 });
+                    if !time.is_zero() {
+                        let v = smooth_compose::play::join(&self.gfx, px(*left, self.scale), px(*right, self.scale), arriving, time)?;
+                        self.bars.Children()?.InsertAtBottom(&v)?;
+                        self.bridges.push((v, Instant::now() + time));
+                    }
+                }
+            }
+        }
         for (i, r) in &places {
             let what = panel.as_ref().map(|p| &p.what).filter(|_| grown.is_some_and(|(owner, _)| owner == *i)).cloned().unwrap_or(What::Island(*i));
             match old.iter().position(|b| b.0 == *i) {
@@ -324,7 +352,14 @@ impl Overlay {
                         c.stow()?;
                         s.glass.show()?;
                     } else {
-                        s.glass.pop_in(px(*r, self.scale).center_point(), motion.popover())?;
+                        let mut origin = px(*r, self.scale).center_point();
+                        if let Some(pill) = anchor.filter(|_| fluid && *i != Island::Pill) {
+                            let direction = (pill.cx() - r.cx()).signum();
+                            origin.0 += direction * r.w * 0.5 * self.scale;
+                            c.stow()?;
+                            c.enter(Away { x: direction * 12. * self.scale, y: 0., scale: 1. }, motion.retreat(), Duration::ZERO, motion.popover())?;
+                        }
+                        s.glass.pop_in(origin, motion.popover())?;
                         if !self.visible_bar.contains(i) {
                             self.visible_bar.push(*i);
                         }
@@ -337,6 +372,9 @@ impl Overlay {
         for (i, s) in old {
             s.glass.pop_out(motion.popover())?;
             let c = self.carriers.iter().position(|c| c.0 == i).map(|k| self.carriers.remove(k).1);
+            if let (Some(pill), Some(carrier)) = (anchor.filter(|_| fluid && i != Island::Pill), c.as_ref()) {
+                carrier.leave(Away { x: (pill.cx() - s.rect.cx()).signum() * 12. * self.scale, y: 0., scale: 1. }, motion.follow(), Duration::ZERO, motion.popover())?;
+            }
             self.visible_bar.retain(|x| *x != i);
             self.leaving.push((s, c));
         }
@@ -443,11 +481,9 @@ impl Overlay {
     }
     /// What is at a point, from the top layer down.
     pub fn hit(&self, _st: &State, x: f32, y: f32) -> Option<(Slot, Option<Place>)> {
-        let mut slots = vec![Slot::Menu, Slot::Sheet, Slot::Pop];
-        // An open panel covers its neighbours.
-        let (open, rest): (Vec<_>, Vec<_>) = self.bar.iter().filter(|b| self.visible_bar.contains(&b.0)).partition(|b| !matches!(b.1.what, What::Island(_)));
-        slots.extend(open.into_iter().chain(rest).map(|b| Slot::Bar(b.0)));
-        slots.into_iter().find_map(|s| {
+        // Keep expanded islands above neighbours without allocating on each move.
+        let slots = |open: bool| self.bar.iter().filter(move |(i, s)| self.visible_bar.contains(i) && matches!(s.what, What::Island(_)) != open).map(|(i, _)| Slot::Bar(*i));
+        [Slot::Menu, Slot::Sheet, Slot::Pop].into_iter().chain(slots(true)).chain(slots(false)).find_map(|s| {
             let f = self.surface(s)?;
             let (lx, ly) = f.local(x, y)?;
             Some((s, f.page.hit(lx, ly)))
@@ -516,6 +552,9 @@ impl Overlay {
         let was_visible = self.visible_bar.clone();
         let time = self.sync_bar_visibility(st, motion, from);
         if side == Side::Gone {
+            for (_, s) in &self.bar {
+                let _ = s.glass.reflect(None, false, None);
+            }
             self.ripples.clear();
             for slot in [Slot::Bar(Island::Pill), Slot::Bar(Island::Music), Slot::Bar(Island::Ai), Slot::Bar(Island::Shot), Slot::Pop, Slot::Sheet, Slot::Menu] {
                 if let Some(s) = self.surface(slot) {
@@ -544,14 +583,18 @@ impl Overlay {
         self.mask(st);
     }
     pub fn capture_hidden(&mut self, hidden: bool, game: bool) {
+        let hidden = hidden || game;
         if std::mem::replace(&mut self.capture_hidden, hidden) == hidden {
             return;
         }
-        if hidden || game {
+        if hidden {
+            for (_, s) in &self.bar {
+                let _ = s.glass.reflect(None, false, None);
+            }
             self.ripples.clear();
         }
-        win::visible(self.show, !hidden && !game && self.side != Side::Gone);
-        win::visible(self.input, !hidden && !game);
+        win::visible(self.show, !hidden && self.side != Side::Gone);
+        win::visible(self.input, !hidden);
     }
     fn wake(&mut self) {
         if self.capture_hidden {
@@ -675,11 +718,6 @@ impl Overlay {
         let screen = self.ripple_screen();
         self.ripples.land.pill_land(screen, r, radius, time);
     }
-    /// For games: not even the thread at the edge stays.
-    pub fn vanish(&self, gone: bool) {
-        win::visible(self.input, !gone);
-    }
-
     pub fn background_changed(&mut self, now: Instant) {
         self.optics.invalidate_quiet(now);
     }
@@ -765,6 +803,15 @@ impl Overlay {
                 };
             }
             keep
+        });
+        self.bridges.retain(|(v, t)| {
+            if active && self.side == Side::Here && !expanded && now < *t {
+                soon(Some(*t));
+                true
+            } else {
+                let _ = self.bars.Children().and_then(|c| c.Remove(v));
+                false
+            }
         });
         let panels = &self.panels;
         self.fading_drags.retain(|(v, t)| {

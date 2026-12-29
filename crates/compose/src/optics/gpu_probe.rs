@@ -63,7 +63,7 @@ impl Gpu {
 fn gpu_matches_cpu() -> Result<()> {
     for (w, h, k, dark) in [(243, 41, 1., true), (420, 428, 1., false), (630, 642, 1.5, true), (840, 856, 2., false)] {
         let spec = recipe(w, h, k, dark);
-        let gpu = Gpu::new(&spec)?;
+        let mut gpu = Gpu::new(&spec)?;
         let staging = gpu.staging()?;
         let mut actual = vec![0; (w * h * 4) as usize];
         let mut cpu = Lens::new(&spec);
@@ -107,7 +107,8 @@ fn present(tx: mpsc::Sender<IDXGISwapChain1>, bound: mpsc::Receiver<()>) -> Resu
     tx.send(chain.clone()).map_err(|_| Error::empty())?;
     bound.recv_timeout(Duration::from_secs(10)).map_err(|_| Error::empty())?;
     assert!(gpu.render(&raw, 1, &|| true)?.is_none());
-    let changed = input(spec.frame, 5);
+    let mut changed = raw.clone();
+    changed[spec.frame.stride() as usize * 200 + 18] ^= 255;
     assert!(gpu.render(&changed, 1, &|| false)?.is_none());
     assert_eq!(gpu.render(&changed, 1, &|| true)?.unwrap(), chain);
     assert_ne!(gpu.render(&raw, 2, &|| true)?.unwrap(), chain);

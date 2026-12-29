@@ -10,6 +10,7 @@ mod input;
 mod install;
 mod jobs;
 mod layout;
+mod media_host;
 mod ocr;
 mod overlay;
 mod pick;
@@ -46,6 +47,10 @@ fn main() {
     let args: Vec<String> = std::env::args().skip(1).collect();
     let arg = |i: usize| args.get(i).map_or("", |s| s.as_str());
     let first = arg(0);
+    if first == "--media-worker" {
+        media_host::run();
+        return;
+    }
     // Elevated collection, USB and the desktop are different process roles even in one file.
     if matches!(first, "--agent" | "--check-ai" | "--collector-worker" | "--autostart" | "--collector-parent" | "--studio" | "--relaunch" | "--handoff-from")
         || std::env::current_exe().ok().and_then(|p| p.file_stem().map(|s| s.eq_ignore_ascii_case("case-subscreen-agent"))).unwrap_or(false)

@@ -193,3 +193,69 @@ fn shine(v: &SpriteVisual, keys: &[(f32, f32)], time: Duration) -> Result<()> {
     a.SetDuration(span(time))?;
     v.StartAnimation(h!("Opacity"), &a)
 }
+
+// A short-lived meniscus between two circular ends. The distance field fades
+// inside each end so it needs neither a second desktop sample nor a shadow.
+fn neck(w: u32, h: u32, gap: f32) -> Rc<Bitmap> {
+    let r = h as f32 * 0.5;
+    let center = r + gap * 0.5;
+    let blend = 1.48 * r;
+    let mut bytes = Vec::with_capacity((w * h * 4) as usize);
+    for j in 0..h {
+        let y = j as f32 + 0.5 - r;
+        for i in 0..w {
+            let x = (i as f32 + 0.5 - w as f32 * 0.5).abs();
+            let a = (center - x).hypot(y) - r;
+            let b = (center + x).hypot(y) - r;
+            let d = a - (blend - (a - b).abs()).max(0.).powi(2) / (4. * blend);
+            let taper = ((w as f32 * 0.5 - x) / (0.62 * r)).min(1.);
+            let lip = (1. - d.abs() / 1.45).max(0.);
+            let light = (0.12 + 0.085 * y / r + lip * 0.59).clamp(0., 0.9);
+            let alpha = 255. * (0.5 - d).clamp(0., 1.) * taper * (0.64 - 0.18 * y / r);
+            bytes.extend_from_slice(&[(alpha * (light + 0.055)) as u8, (alpha * (light + 0.026)) as u8, (alpha * light) as u8, alpha as u8]);
+        }
+    }
+    Bitmap::new(w, h, bytes)
+}
+
+/// Layer behind the two neighbouring islands. Their input masks stay separate.
+pub fn join(gfx: &Rc<Gfx>, left: Rect, right: Rect, arriving: bool, time: Duration) -> Result<ContainerVisual> {
+    let gap = right.x - left.right();
+    let h = left.h.min(right.h).round().max(2.) as u32;
+    let w = (h as f32 * 1.32).ceil() as u32;
+    let b = neck(w, h, gap);
+    let layer = gfx.layer()?;
+    layer.paint(w as f32, h as f32, 1., |p| p.image(&b, p.area(), 0., 1.))?;
+    let v = gfx.compositor.CreateContainerVisual()?;
+    v.Children()?.InsertAtTop(&layer.visual)?;
+    let mid = Vector3 { X: w as f32 * 0.5, Y: h as f32 * 0.5, Z: 0. };
+    v.SetCenterPoint(mid)?;
+    v.SetOffset(Vector3 { X: (left.right() + right.x) * 0.5 - mid.X, Y: (left.cy() + right.cy()) * 0.5 - mid.Y, Z: 0. })?;
+    let peak = if arriving { 0.32 } else { 0.56 };
+    let a = gfx.compositor.CreateScalarKeyFrameAnimation()?;
+    a.InsertKeyFrame(0., if arriving { 0.72 } else { 0.08 })?;
+    a.InsertKeyFrame(peak, 1.)?;
+    a.InsertKeyFrame(1., 0.04)?;
+    a.SetDuration(span(time))?;
+    v.StartAnimation(h!("Scale.Y"), &a)?;
+    shine(&layer.visual, &[(0., 0.), (peak, 0.92), (0.76, 0.64), (1., 0.)], time)?;
+    Ok(v)
+}
+
+#[test]
+fn liquid_neck_is_symmetric_premultiplied_and_feathered() {
+    for (w, h, gap) in [(50, 38, 8.), (99, 75, 12.)] {
+        let b = neck(w, h, gap);
+        let pixel = |x: u32, y: u32| b.bgra.as_chunks::<4>().0[(y * w + x) as usize];
+        assert!(pixel(w / 2, h / 2)[3] > 100);
+        assert_eq!(pixel(w / 2, 0), [0; 4]);
+        assert!(pixel(0, h / 2)[3] < 10);
+        for y in 0..h {
+            for x in 0..w {
+                let p = pixel(x, y);
+                assert_eq!(p, pixel(w - 1 - x, y));
+                assert!(p[..3].iter().all(|&c| c <= p[3]));
+            }
+        }
+    }
+}

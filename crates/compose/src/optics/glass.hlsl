@@ -57,6 +57,8 @@ float luminance(float3 bgr) {
     return (0.2126*bgr.z + 0.7152*bgr.y + 0.0722*bgr.x) * (1.0/255.0);
 }
 
+int grey(int3 p) { return (p.x+2*p.y+p.z)/4; }
+
 [numthreads(16,16,1)]
 void lens(uint3 id : SV_DispatchThreadID) {
     uint w,h;
@@ -70,6 +72,20 @@ void lens(uint3 id : SV_DispatchThreadID) {
     int2 p = int2(tap.x & 65535, tap.x >> 16);
     int2 d = int2(tap.y & 255, (tap.y >> 8) & 255)-128;
     float mixAmount = ((tap.y >> 16) & 255)*(2.0/255.0);
+    if (any(d != 0)) {
+        int2 at = min(p,limit) >> 4;
+        int3 blurred = int3(middle[at].rgb);
+        int neutral = clamp(64 - (max(max(blurred.x,blurred.y),blurred.z)-min(min(blurred.x,blurred.y),blurred.z)),0,32);
+        if (neutral > 0) {
+            int base = grey(blurred);
+            int edge = abs(grey(source[at].rgb)-base);
+            edge = max(edge,abs(grey(source[clamp(p+d,0,limit)>>4].rgb)-base));
+            edge = max(edge,abs(grey(source[clamp(p-d,0,limit)>>4].rgb)-base));
+            int attenuation = clamp(edge-12,0,80)*neutral/32;
+            d = d * (256 - 3*attenuation) / 256;
+            mixAmount = max(mixAmount,attenuation*0.008);
+        }
+    }
     float3 col;
     if (mixAmount <= 0.01) col = disperse(source,p,d,limit);
     else if (mixAmount < 1.0) col = lerp(disperse(source,p,d,limit),disperse(middle,p,d,limit),mixAmount);

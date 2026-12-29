@@ -60,6 +60,20 @@ struct Device {
     params: ID3D11Buffer,
 }
 
+impl Drop for Device {
+    fn drop(&mut self) {
+        // Last owner on this worker. Release deferred bindings before returning
+        // driver allocations to the OS, especially on game and lock transitions.
+        unsafe {
+            self.ctx.ClearState();
+            self.ctx.Flush();
+            if let Ok(dxgi) = self.dev.cast::<IDXGIDevice3>() {
+                dxgi.Trim();
+            }
+        }
+    }
+}
+
 impl Device {
     fn get() -> Result<Rc<Self>> {
         thread_local! { static CURRENT: RefCell<Weak<Device>> = const { RefCell::new(Weak::new()) }; }
@@ -171,6 +185,31 @@ pub(super) struct Gpu {
     tone: Tone,
     chain: Option<(u64, IDXGISwapChain1)>,
     previous: Vec<u8>,
+    presented: bool,
+}
+
+// A changed scanline affects neighbouring blur samples. Bound the transfer
+// without clipping the compute passes, which still see the complete texture.
+fn changed_rows(previous: &[u8], raw: &[u8], pitch: usize) -> Option<std::ops::Range<usize>> {
+    if previous.len() != raw.len() {
+        return Some(0..raw.len() / pitch);
+    }
+    let mut rows = previous.chunks_exact(pitch).zip(raw.chunks_exact(pitch));
+    let first = rows.position(|(a, b)| a != b)?;
+    let end = rows.rposition(|(a, b)| a != b).map_or(first + 1, |last| first + last + 2);
+    Some(first..end)
+}
+
+#[test]
+fn dirty_band_includes_both_endpoints_and_preserves_an_unchanged_texture() {
+    let prev = [0u8; 32];
+    assert_eq!(changed_rows(&[], &prev, 4), Some(0..8));
+    assert_eq!(changed_rows(&prev, &prev, 4), None);
+    let mut next = prev;
+    next[9] = 255;
+    assert_eq!(changed_rows(&prev, &next, 4), Some(2..3));
+    next[31] = 1;
+    assert_eq!(changed_rows(&prev, &next, 4), Some(2..8));
 }
 
 impl Gpu {
@@ -204,17 +243,26 @@ impl Gpu {
             device.ctx.UpdateSubresource(&map.texture, 0, None, packed.as_ptr().cast(), width * 16, 0);
         }
         let (mid, deep) = blur_radii(h, recipe.scale);
-        Ok(Self { device, raw, map, work, levels, output, radii: [mid, deep], tone: recipe.tone, chain: None, previous: Vec::new() })
+        Ok(Self { device, raw, map, work, levels, output, radii: [mid, deep], tone: recipe.tone, chain: None, previous: Vec::new(), presented: false })
     }
 
-    fn compute(&self, raw: &[u8]) -> Result<()> {
+    fn compute(&mut self, raw: &[u8]) -> Result<()> {
         let d = &self.device;
-        if raw.len() != (self.raw.w * self.raw.h * 4) as usize {
+        let pitch = self.raw.w as usize * 4;
+        if raw.len() != pitch * self.raw.h as usize {
             return Err(Error::empty());
         }
+        let Some(rows) = changed_rows(&self.previous, raw, pitch) else {
+            return unsafe { d.dev.GetDeviceRemovedReason() };
+        };
+        let area = D3D11_BOX { left: 0, top: rows.start as u32, front: 0, right: self.raw.w, bottom: rows.end as u32, back: 1 };
+        let bytes = rows.start * pitch..rows.end * pitch;
         unsafe {
-            d.ctx.UpdateSubresource(&self.raw.texture, 0, None, raw.as_ptr().cast(), self.raw.w * 4, 0);
+            d.ctx.UpdateSubresource(&self.raw.texture, 0, Some(&area), raw[bytes.clone()].as_ptr().cast(), pitch as u32, 0);
         }
+        self.previous.resize(raw.len(), 0);
+        self.previous[bytes.clone()].copy_from_slice(&raw[bytes]);
+        self.presented = false;
         for (level, count) in [6, 4].into_iter().enumerate() {
             let mut src = if level == 1 { &self.levels[0] } else { &self.raw };
             for pass in 0..count {
@@ -236,16 +284,13 @@ impl Gpu {
 
     pub(super) fn render(&mut self, raw: &[u8], revision: u64, current: &dyn Fn() -> bool) -> Result<Option<IDXGISwapChain1>> {
         let same = self.chain.as_ref().is_some_and(|(v, _)| *v == revision);
-        if same && self.previous == raw {
-            unsafe {
-                self.device.dev.GetDeviceRemovedReason()?;
-            }
+        self.compute(raw)?;
+        if same && self.presented {
             return Ok(None);
         }
-        self.compute(raw)?;
         // A repositioned surface must never present into a previous view's swap chain.
         if !same {
-            self.previous.clear();
+            self.presented = false;
             self.chain = Some((revision, self.device.chain(self.output.w, self.output.h)?));
         }
         let chain = &self.chain.as_ref().unwrap().1;
@@ -264,8 +309,7 @@ impl Gpu {
             }
             status.ok()?;
         }
-        self.previous.clear();
-        self.previous.extend_from_slice(raw);
+        self.presented = true;
         Ok(Some(chain.clone()))
     }
 }
